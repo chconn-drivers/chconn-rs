@@ -173,7 +173,7 @@ fn fixtures_over_tcp_fragment_alike() {
 #[test]
 fn blocks_without_columns_over_tcp() {
     let block = b"\x01\x01\x01n\x05UInt8\x07";
-    let native = [b"\0\0".as_slice(), block, b"\0\0", block].concat();
+    let native = [b"\0\0".as_slice(), block, b"\x80\0\0", block].concat();
     let tcp = native_as_tcp(&native);
     assert_eq!(count_blocks(&tcp, true), Some(4));
     assert_eq!(tcp.windows(5).filter(|w| w == b"UInt8").count(), 2);
