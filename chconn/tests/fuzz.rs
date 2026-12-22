@@ -3,8 +3,8 @@
 //! piece and fed to the stream decoder in several chunkings.
 
 use chconn::__fuzz::{
-    decode_block_bytes, decode_compressed_fragmented, decode_packet, decode_shared_value,
-    decode_stream_fragmented, native_as_tcp,
+    count_blocks, decode_block_bytes, decode_compressed_fragmented, decode_packet,
+    decode_shared_value, decode_stream_fragmented, native_as_tcp,
 };
 
 const BLOCK_SEEDS: &[&[u8]] = &[
@@ -149,9 +149,15 @@ fn fixtures_decode_and_fragment_alike() {
 /// with the `String` layout of 54492.
 #[test]
 fn fixtures_over_tcp_fragment_alike() {
+    let mut malformed = 0;
     for native in fixtures() {
+        let Some(blocks) = count_blocks(&native, false) else {
+            malformed += 1;
+            continue;
+        };
+        assert!(blocks > 0);
         let tcp = native_as_tcp(&native);
-        decode_block_bytes(&tcp, true);
+        assert_eq!(count_blocks(&tcp, true), Some(blocks));
         for chunks in CHUNKINGS {
             let mut input = vec![chunks.len() as u8 | 0x10];
             input.extend_from_slice(chunks);
@@ -159,6 +165,8 @@ fn fixtures_over_tcp_fragment_alike() {
             decode_stream_fragmented(&input);
         }
     }
+    // lc_all_null.go and multi_block, which an old writer left malformed.
+    assert_eq!(malformed, 2);
 }
 
 /// Every seed decodes, and cut short at every length it is an error, never

@@ -38,9 +38,10 @@ fn snapshot(
 
 /// The blocks a Native file decodes to, re-encoded as the TCP protocol at
 /// [`CLIENT_REVISION`] frames them (in its `String` layout), for the
-/// targets that take `with_info`.
+/// targets that take `with_info`. Panics unless all of `native` decodes.
 pub fn native_as_tcp(native: &[u8]) -> Vec<u8> {
-    let (blocks, _) = one_shot(native, opts(false));
+    let (blocks, end) = one_shot(native, opts(false));
+    assert!(matches!(end, End::Complete), "{end:?}");
     let mut out = Vec::new();
     let mut r = Reader::new(native);
     let (mut cols, mut schema) = (Vec::new(), None);
@@ -55,6 +56,14 @@ pub fn native_as_tcp(native: &[u8]) -> Vec<u8> {
 /// re-encoding each decoded block. Must never panic.
 pub fn decode_block_bytes(data: &[u8], with_info: bool) {
     one_shot(data, opts(with_info));
+}
+
+/// How many blocks `data` holds, when all of it decodes.
+pub fn count_blocks(data: &[u8], with_info: bool) -> Option<usize> {
+    match one_shot(data, opts(with_info)) {
+        (blocks, End::Complete) => Some(blocks.len()),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]

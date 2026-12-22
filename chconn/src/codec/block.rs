@@ -408,7 +408,7 @@ fn decode_column(
         let mut in_rows = false;
         let read = col.read_prefix(r).and_then(|()| {
             in_rows = true;
-            read_rows(&mut col, r, rows, &kinds, &mut st, resumed)
+            read_rows(&mut col, r, rows, &kinds, &mut st, resumed, false)
         });
         return read.map_err(|e| {
             if in_rows && matches!(e, DecodeError::NeedMore(_)) {
@@ -482,7 +482,7 @@ fn decode_column(
     col.read_prefix(r)
         .and_then(|()| {
             in_rows = true;
-            read_rows(col, r, rows, &kinds, &mut st, resumed)
+            read_rows(col, r, rows, &kinds, &mut st, resumed, true)
         })
         .map_err(|e| {
             more.rows = in_rows && matches!(e, DecodeError::NeedMore(_));
@@ -1220,6 +1220,62 @@ mod tests {
             }
         }
         assert_eq!(encode(&cols), encode(&whole));
+    }
+
+    /// A skipped column's values are not spread over its rows, so it is not
+    /// held to what they would take.
+    #[test]
+    fn skip_does_not_expand() {
+        let rows = BLOCK_BUDGET / 8 + 1;
+        let mut sparse = vec![1, 1];
+        sparse.extend(groups(rows, &[7]));
+        sparse.extend(9u64.to_le_bytes());
+        let mut value = Vec::new();
+        put_uvarint(&mut value, 100_000);
+        value.extend(vec![b'x'; 100_000]);
+        let repeated = replicated(&[1, 4], &[], &vec![0; 1000], 1, 1, &value);
+        let mut tuple = vec![1, 0, 1, 0];
+        tuple.extend(groups(rows, &[7]));
+        tuple.extend(9u64.to_le_bytes());
+        tuple.extend(vec![1; rows]);
+        for (rows, ty, rest) in [
+            (rows, "UInt64", sparse),
+            (1000, "String", repeated),
+            (rows, "Tuple(UInt64, UInt8)", tuple),
+        ] {
+            let bytes = raw_block(rows, &[("c", ty, rest)]);
+            let e = decode_block_any(&mut Reader::new(&bytes), TCP, &mut Vec::new(), &mut None);
+            assert!(matches!(e, Err(DecodeError::Limit { .. })), "{ty}: {e:?}");
+            let mut r = Reader::new(&bytes);
+            assert_eq!(skip_block_resume(&mut r, TCP, &mut None), Ok(rows), "{ty}");
+            assert_eq!(r.remaining(), 0, "{ty}");
+        }
+    }
+
+    /// The budget is charged what the block holds in the end: not the sparse
+    /// values a replicated column is taken from, nor lists of runs.
+    #[test]
+    fn budget_refunds_what_is_dropped() {
+        let spent = |bytes: &[u8]| {
+            let mut r = Reader::new(bytes);
+            decode_block_any(&mut r, TCP, &mut Vec::new(), &mut None).unwrap();
+            r.budget.spent
+        };
+        let mut data = groups(1000, &[7]);
+        data.extend(9u64.to_le_bytes());
+        let rest = replicated(&[1, 5, 3, 0, 1, 3], &[], &[7, 1], 2, 1000, &data);
+        let bytes = raw_block(2, &[("a", "UInt64", rest)]);
+        assert_eq!(spent(&bytes), 2 * 8);
+        let mut data = Vec::new();
+        [1u64, 2, 3]
+            .iter()
+            .for_each(|e| data.extend(e.to_le_bytes()));
+        data.extend([1, 2, 3]);
+        let rest = replicated(&[1, 4], &[], &[2, 0, 2], 1, 3, &data);
+        assert_eq!(
+            spent(&raw_block(3, &[("a", "Array(UInt8)", rest)])),
+            3 * 8 + 3
+        );
     }
 
     /// A column that goes from the offsets form to the wire form gives a large

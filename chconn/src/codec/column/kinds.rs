@@ -44,6 +44,11 @@ impl Budget {
         self.spent = total;
         Ok(())
     }
+
+    /// Gives back what was charged for something no longer held.
+    pub(crate) fn refund(&mut self, bytes: usize) {
+        self.spent = self.spent.saturating_sub(bytes);
+    }
 }
 
 /// Rows `s..e` of a column, as `(s, e)`.
@@ -425,6 +430,7 @@ pub(crate) fn read_replicated(
     sparse: bool,
     st: &mut ReplicatedState,
     more: bool,
+    expand: bool,
 ) -> Result<(), DecodeError> {
     if u32::try_from(rows).is_err() {
         return Err(too_large(rows));
@@ -476,8 +482,11 @@ pub(crate) fn read_replicated(
             n as usize
         }
     };
-    let read = if sparse {
+    let before = r.budget.spent;
+    let read = if sparse && expand {
         read_sparse(col, r, n, &mut st.sparse, st.values_more)
+    } else if sparse {
+        read_values(col, r, n, &mut st.sparse, st.values_more)
     } else if st.values_more {
         col.read_more(r, n)
     } else {
@@ -488,10 +497,16 @@ pub(crate) fn read_replicated(
         return Err(e);
     }
     st.values_more = false;
+    if !expand {
+        return Ok(());
+    }
     if !sparse {
         col.expand_elements(n, &mut r.budget)?;
     }
+    // The values expanded are held only until the rows are taken from them.
+    let values = r.budget.spent - before;
     col.take_rows(&Pick::Rows(&st.idx), &mut r.budget)?;
+    r.budget.refund(values);
     release(&mut st.idx);
     Ok(())
 }
@@ -506,6 +521,8 @@ pub(crate) struct KindsState {
 
 /// Reads a column's `rows` rows as its `kinds` lay them out, going on from
 /// where the last read, which ran out of input, left `st` when `more`.
+/// Without `expand`, for a column that is skipped, the values are read and
+/// checked but not spread over the rows.
 pub(crate) fn read_rows(
     col: &mut dyn Column,
     r: &mut Reader<'_>,
@@ -513,20 +530,27 @@ pub(crate) fn read_rows(
     kinds: &Kinds,
     st: &mut KindsState,
     more: bool,
+    expand: bool,
 ) -> Result<(), DecodeError> {
     if kinds.replicated {
-        read_replicated(col, r, rows, kinds.sparse, &mut st.replicated, more)
-    } else if kinds.sparse {
+        read_replicated(col, r, rows, kinds.sparse, &mut st.replicated, more, expand)
+    } else if kinds.sparse && expand {
         read_sparse(col, r, rows, &mut st.sparse, more)
+    } else if kinds.sparse {
+        read_values(col, r, rows, &mut st.sparse, more)
     } else {
         read_part(col, r, rows, more)?;
-        col.expand_elements(rows, &mut r.budget)
+        if expand {
+            col.expand_elements(rows, &mut r.budget)?;
+        }
+        Ok(())
     }
 }
 
 /// For [`Column::take_rows`] of an `Array` or `Map` with cumulative end offsets
 /// `ends`: the new end offsets, charged to `budget`, and the runs of
-/// elements the inner columns keep.
+/// elements the inner columns keep. The runs are charged too, for
+/// [`refund_runs`] once the inner columns took them.
 pub(crate) fn take_ranges(
     ends: &[u64],
     pick: &Pick<'_>,
@@ -534,8 +558,18 @@ pub(crate) fn take_ranges(
 ) -> Result<(Vec<u64>, Vec<Run>), DecodeError> {
     let n = pick.len();
     budget.charge(n.saturating_mul(8))?;
+    // Counted first: as many as the rows, they can outweigh the ends.
+    let (mut count, mut last) = (0usize, None);
+    pick.runs(|s, e| {
+        let (start, end) = (if s == 0 { 0 } else { ends[s - 1] }, ends[e - 1]);
+        if start != end {
+            count += usize::from(last != Some(start));
+            last = Some(end);
+        }
+    });
+    budget.charge(count.saturating_mul(size_of::<Run>()))?;
     let mut new_ends = Vec::with_capacity(n);
-    let mut runs: Vec<Run> = Vec::new();
+    let mut runs: Vec<Run> = Vec::with_capacity(count);
     let mut total = 0u64;
     pick.runs(|s, e| {
         let start = if s == 0 { 0 } else { ends[s - 1] };
@@ -559,5 +593,11 @@ pub(crate) fn take_ranges(
             max: usize::MAX as u64,
         });
     }
+    debug_assert_eq!(runs.len(), count);
     Ok((new_ends, runs))
+}
+
+/// Refunds what [`take_ranges`] charged for `runs`, which are dropped.
+pub(crate) fn refund_runs(runs: Vec<Run>, budget: &mut Budget) {
+    budget.refund(runs.len() * size_of::<Run>());
 }
