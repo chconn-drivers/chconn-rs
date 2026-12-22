@@ -1,0 +1,11 @@
+error: `Row` does not support `#[serde(untagged)]`: it can change the order or shape serde reads the fields in, and columns map to fields by position
+ --> tests/ui/container_untagged.rs:7:9
+  |
+7 | #[serde(untagged)]
+  |         ^^^^^^^^
+
+error: #[serde(untagged)] can only be used on enums
+ --> tests/ui/container_untagged.rs:7:9
+  |
+7 | #[serde(untagged)]
+  |         ^^^^^^^^

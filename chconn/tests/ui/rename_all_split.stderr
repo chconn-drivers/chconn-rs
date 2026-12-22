@@ -1,0 +1,5 @@
+error: `Row` needs one column name: `serialize` and `deserialize` renames differ
+ --> tests/ui/rename_all_split.rs:8:9
+  |
+8 | #[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

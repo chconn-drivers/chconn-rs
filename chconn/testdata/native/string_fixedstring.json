@@ -1,0 +1,43 @@
+{
+  "blockRows": [
+    6
+  ],
+  "columns": [
+    {
+      "name": "s",
+      "type": "String",
+      "values": [
+        "",
+        "hello",
+        "héllo 世界",
+        "a\u0000b\n\"q\"",
+        "😀",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ]
+    },
+    {
+      "name": "fs4",
+      "type": "FixedString(4)",
+      "values": [
+        "00000000",
+        "61620000",
+        "61626364",
+        "ff000102",
+        "00000000",
+        "7a7a0000"
+      ]
+    },
+    {
+      "name": "fs1",
+      "type": "FixedString(1)",
+      "values": [
+        "00",
+        "61",
+        "80",
+        "ff",
+        "7a",
+        "00"
+      ]
+    }
+  ]
+}

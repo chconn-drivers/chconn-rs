@@ -1,0 +1,5 @@
+error: the row is read by position; list the fields instead of `flatten`
+  --> tests/ui/flatten_rejected.rs:14:13
+   |
+14 |     #[serde(flatten)]
+   |             ^^^^^^^

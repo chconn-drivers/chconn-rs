@@ -1,0 +1,316 @@
+//! `Dynamic` / `Dynamic(max_types=N)`: a `Variant` of the types its rows
+//! hold plus the shared variant, a `String` of values of the types beyond
+//! `max_types` (each a binary type then a binary value; see
+//! [`decode_shared`](super::decode_shared)).
+//!
+//! The prefix gives the serialization version: V1 (`1`) writes `max_types`
+//! then the type list, V2 (`2`) only the type list; then the Variant's
+//! prefix. The types are listed per block, so they can change between blocks.
+
+use super::shared::SHARED;
+use super::{AnyColumn, Column, Variant};
+use crate::codec::block::wire_error;
+use crate::codec::reader::Reader;
+use crate::codec::types::{ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse};
+use crate::codec::write::{put_string, put_uvarint};
+use crate::error::{DecodeError, Error};
+
+const V1: u64 = 1;
+const V2: u64 = 2;
+const FLATTENED: u64 = 3;
+
+/// A row of a [`Dynamic`] column.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum DynValue<'a> {
+    Null,
+    /// Row `row` of `col`, a column of type `ty`.
+    Typed {
+        ty: &'a ChType,
+        col: &'a AnyColumn,
+        row: usize,
+    },
+    /// A value of the shared variant, still binary-encoded with its type;
+    /// [`decode_shared`](super::decode_shared) decodes it.
+    Shared(&'a [u8]),
+}
+
+/// A `Dynamic` column: each row is NULL or a value of a type of its own.
+///
+/// Values read from the server are typed members (one column per type the
+/// block lists) or shared ones. [`push`](Self::push) adds a member for each
+/// new type and puts nothing in the shared variant; the first push after
+/// [`clear`](Column::clear) starts the type list over. A block may hold more
+/// types than `max_types`: the server moves the rest to the shared variant
+/// as it takes the block.
+#[derive(Debug, Clone)]
+pub struct Dynamic {
+    /// The type's `max_types` (32 when it gives none).
+    max_types: u32,
+    /// Each member's type; `None` for the shared variant.
+    types: Vec<Option<ChType>>,
+    variant: Variant,
+}
+
+/// The shared variant alone.
+fn shared_only() -> (Vec<Option<ChType>>, Variant) {
+    (
+        vec![None],
+        Variant::from_sorted(vec![(
+            SHARED.into(),
+            None,
+            AnyColumn::Str(Default::default()),
+        )]),
+    )
+}
+
+impl Dynamic {
+    pub(crate) fn new(max_types: Option<u32>) -> Self {
+        let (types, variant) = shared_only();
+        let max_types = max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES);
+        Self {
+            max_types,
+            types,
+            variant,
+        }
+    }
+
+    /// Row `i`. Panics when `i >= len()`.
+    pub fn get(&self, i: usize) -> DynValue<'_> {
+        let Some(d) = self.variant.discriminator(i) else {
+            return DynValue::Null;
+        };
+        let row = self.variant.offset(i);
+        let col = self.variant.variant(d);
+        match (&self.types[usize::from(d)], col) {
+            (Some(ty), col) => DynValue::Typed { ty, col, row },
+            (None, AnyColumn::Str(s)) => DynValue::Shared(s.get(row)),
+            (None, c) => unreachable!("the shared variant is a String column, not {c:?}"),
+        }
+    }
+
+    /// Appends a row of type `type_name` (any spelling the type parser
+    /// reads, e.g. `Array(UInt8)`): `f` pushes exactly one value to the
+    /// column of that type, which is added when the column has none yet.
+    ///
+    /// [`Error::Usage`] when the type is not one a Dynamic holds (Nullable,
+    /// Variant, Dynamic, Nothing), when a new type would be one more than
+    /// the 254 a block can list, or when `f` pushes some other number of
+    /// values;
+    /// [`Error::Unsupported`] when the type has no column. On error the
+    /// column is unchanged.
+    pub fn push(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.start_block();
+        if let Some(d) = self.member(type_name) {
+            return self.variant.push_at(d, f);
+        }
+        let ty = parse(type_name)
+            .map_err(|e| Error::Usage(format!("Dynamic cannot hold type {type_name}: {e}")))?;
+        let name = ty.to_string();
+        if let Some(d) = self.member(&name) {
+            return self.variant.push_at(d, f);
+        }
+        let barred = match &ty {
+            ChType::Nullable(_) => true,
+            ChType::LowCardinality(i) => matches!(**i, ChType::Nullable(_)),
+            ChType::Variant(_) | ChType::Dynamic { .. } | ChType::Nothing => true,
+            _ => false,
+        };
+        if barred {
+            return Err(Error::Usage(format!("Dynamic cannot hold type {name}")));
+        }
+        let held = self.types.len() - 1;
+        if held >= MAX_DYNAMIC_TYPES as usize {
+            return Err(Error::Usage(format!(
+                "a Dynamic block holds at most {MAX_DYNAMIC_TYPES} types; {name} would be one more"
+            )));
+        }
+        let col = AnyColumn::for_type(&ty)?;
+        let d = self.variant.insert_member(name, ty.clone(), col);
+        self.types.insert(d, Some(ty));
+        if let Err(e) = self.variant.push_at(d, f) {
+            let mut keep = vec![true; self.types.len()];
+            keep[d] = false;
+            self.variant.retain_members(&keep);
+            self.types.remove(d);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Appends a NULL row.
+    pub fn push_null(&mut self) {
+        self.start_block();
+        self.variant.push_null();
+    }
+
+    /// The typed member named `name`.
+    fn member(&self, name: &str) -> Option<usize> {
+        self.variant
+            .position(name)
+            .filter(|&d| self.types[d].is_some())
+    }
+
+    /// An empty column starts a block: its types are those pushed from now.
+    fn start_block(&mut self) {
+        if self.variant.is_empty() && self.types.len() > 1 {
+            (self.types, self.variant) = shared_only();
+        }
+    }
+}
+
+/// A type name from the list, its length bounded as the type parser's input.
+fn type_name<'a>(r: &mut Reader<'a>) -> Result<&'a str, DecodeError> {
+    let len = r.uvarint()?;
+    if len > MAX_LEN as u64 {
+        return Err(DecodeError::Limit {
+            what: "type string length",
+            value: len,
+            max: MAX_LEN as u64,
+        });
+    }
+    std::str::from_utf8(r.bytes(len as usize)?)
+        .map_err(|_| DecodeError::Corrupt("Dynamic type name is not UTF-8".into()))
+}
+
+#[allow(private_interfaces)]
+impl Column for Dynamic {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        let version = r.u64()?;
+        let max = match version {
+            V1 => {
+                let max = r.uvarint()?;
+                if max > u64::from(MAX_DYNAMIC_TYPES) {
+                    return Err(DecodeError::Limit {
+                        what: "Dynamic max_types",
+                        value: max,
+                        max: u64::from(MAX_DYNAMIC_TYPES),
+                    });
+                }
+                max
+            }
+            V2 => u64::from(self.max_types),
+            FLATTENED => {
+                return Err(DecodeError::Unsupported(
+                    "the flattened Dynamic serialization \
+                     (output_format_native_use_flattened_dynamic_and_json_serialization)"
+                        .into(),
+                ));
+            }
+            v => {
+                return Err(DecodeError::Corrupt(format!(
+                    "unknown Dynamic serialization version {v}"
+                )));
+            }
+        };
+        let n = r.uvarint()?;
+        if n > max {
+            return Err(DecodeError::Corrupt(format!(
+                "Dynamic lists {n} types, more than its max_types {max}"
+            )));
+        }
+        let mut members: Vec<(String, Option<ChType>, AnyColumn)> =
+            vec![(SHARED.into(), None, AnyColumn::Str(Default::default()))];
+        for _ in 0..n {
+            let name = type_name(r)?;
+            let ty = parse(name).map_err(wire_error)?;
+            let col = AnyColumn::for_type(&ty).map_err(wire_error)?;
+            members.push((name.into(), Some(ty), col));
+        }
+        // The server's order: by name, the shared variant among them.
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(w) = members.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(DecodeError::Corrupt(format!(
+                "Dynamic lists type {} twice",
+                w[0].0
+            )));
+        }
+        let mut types = Vec::with_capacity(members.len());
+        let mut cols = Vec::with_capacity(members.len());
+        for (name, t, c) in members {
+            types.push(t.clone());
+            cols.push((name, t, c));
+        }
+        let mut variant = Variant::from_sorted(cols);
+        variant.read_prefix(r)?;
+        self.types = types;
+        self.variant = variant;
+        Ok(())
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.variant.read(r, rows)
+    }
+
+    /// V1; as the server writes it, `max_types` is the number of types.
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        let n = (self.types.len() - 1) as u64;
+        w.extend_from_slice(&V1.to_le_bytes());
+        put_uvarint(w, n);
+        put_uvarint(w, n);
+        for (name, t) in self.variant.names().iter().zip(&self.types) {
+            if t.is_some() {
+                put_string(w, name.as_bytes());
+            }
+        }
+        self.variant.write_prefix(w);
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        self.variant.write(w);
+    }
+
+    /// NULL, as the server's default for a Dynamic.
+    fn push_default(&mut self) {
+        self.push_null();
+    }
+
+    fn len(&self) -> usize {
+        self.variant.len()
+    }
+
+    fn clear(&mut self) {
+        self.variant.clear();
+    }
+
+    /// Also drops the types left with no rows.
+    fn truncate(&mut self, rows: usize) {
+        self.variant.truncate(rows);
+        let keep: Vec<bool> = self
+            .types
+            .iter()
+            .enumerate()
+            .map(|(d, t)| t.is_none() || !self.variant.variant(d as u8).is_empty())
+            .collect();
+        if keep.contains(&false) {
+            self.variant.retain_members(&keep);
+            let mut it = keep.iter();
+            self.types.retain(|_| *it.next().unwrap());
+        }
+    }
+
+    fn consistent(&self) -> bool {
+        self.types.len() == self.variant.names().len() && self.variant.consistent()
+    }
+
+    fn encoded_len(&self) -> usize {
+        let names: usize = self.variant.names().iter().map(|n| n.len() + 10).sum();
+        8 + 20 + names + self.variant.encoded_len()
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::Dynamic { max_types }
+            if max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES) == self.max_types)
+    }
+
+    fn type_name(&self) -> String {
+        ChType::Dynamic {
+            max_types: Some(self.max_types).filter(|n| *n != DEFAULT_DYNAMIC_TYPES),
+        }
+        .to_string()
+    }
+}

@@ -1,0 +1,290 @@
+//! Typed columns and their wire encoding.
+
+mod any;
+mod array;
+mod dynamic;
+mod json;
+mod lowcard;
+mod map;
+mod nothing;
+mod nullable;
+mod num;
+mod shared;
+mod string;
+mod tuple;
+mod uuid;
+mod variant;
+
+pub use any::AnyColumn;
+pub use array::Array;
+pub use dynamic::{DynValue, Dynamic};
+pub use json::{Json, JsonRow, JsonValue};
+pub use lowcard::LowCardinality;
+pub use map::Map;
+pub use nothing::Nothing;
+pub use nullable::Nullable;
+pub use num::{FixedWidth, Num};
+pub use shared::decode_shared;
+#[cfg(test)]
+pub(crate) use string::SCANNED;
+pub use string::{FixedStr, Str};
+pub use tuple::{Tuple, TupleColumns};
+pub use uuid::Uuid;
+pub use variant::Variant;
+
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::error::DecodeError;
+
+/// A column of one ClickHouse type, decoded from and encoded to the native format.
+///
+/// The `read*`/`write*` methods are the crate's wire plumbing; use the typed
+/// accessors on each column instead. Sealed in practice: it can only be
+/// implemented inside chconn.
+// The wire methods take the crate-internal `Reader`/`DecodeError`.
+#[allow(private_interfaces)]
+pub trait Column: Send + Sync {
+    /// Reads bytes that precede the data (dictionaries, serialization state).
+    #[doc(hidden)]
+    fn read_prefix(&mut self, _r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
+    /// Replaces the contents with `rows` rows read from `r`.
+    ///
+    /// On error the reader position and the column contents are unspecified
+    /// (block decoding clears the column); the caller must retry decoding
+    /// from the start of the column.
+    #[doc(hidden)]
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError>;
+
+    /// [`read`](Column::read) again, after a read of this column from the
+    /// same place in shorter input ran out of it ([`DecodeError::NeedMore`]),
+    /// with only `read_more` calls that ran out too and `clear` since. A
+    /// column may go on from what those reads found rather than read it all
+    /// again. A `read` forgets it, also in parts of the column it does not
+    /// reach.
+    #[doc(hidden)]
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.read(r, rows)
+    }
+
+    /// Forgets what reads that ran out of input found for
+    /// [`read_more`](Column::read_more).
+    #[doc(hidden)]
+    fn forget_more(&mut self) {}
+
+    #[doc(hidden)]
+    fn write_prefix(&self, _w: &mut Vec<u8>) {}
+
+    #[doc(hidden)]
+    fn write(&self, w: &mut Vec<u8>);
+
+    /// Reads a LowCardinality dictionary of `rows` values. A `Nullable` column
+    /// holds its NULL at index 0 and puts no null map on the wire there.
+    #[doc(hidden)]
+    fn read_dict(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.read(r, rows)
+    }
+
+    /// [`read_more`](Column::read_more) for [`read_dict`](Column::read_dict);
+    /// a column with a `read_dict` of its own has this too.
+    #[doc(hidden)]
+    fn read_dict_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.read_more(r, rows)
+    }
+
+    #[doc(hidden)]
+    fn write_dict(&self, w: &mut Vec<u8>) {
+        self.write(w);
+    }
+
+    /// Whether this column is `Nullable` (its LowCardinality dictionary then keeps NULL at index 0).
+    #[doc(hidden)]
+    fn is_nullable(&self) -> bool {
+        false
+    }
+
+    /// Appends one default value (zero, empty, or NULL for `Nullable`).
+    #[doc(hidden)]
+    fn push_default(&mut self);
+
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops the rows but keeps the allocated capacity.
+    fn clear(&mut self);
+
+    /// [`clear`](Column::clear) after a read that ran out of input, keeping
+    /// what it and the reads of the parts before found, for
+    /// [`read_more`](Column::read_more).
+    #[doc(hidden)]
+    fn clear_for_more(&mut self) {
+        self.clear();
+    }
+
+    /// Drops every row from `rows` on; nothing if there are no more than
+    /// `rows`. Rolls back a row only partly appended (by the row insert).
+    #[doc(hidden)]
+    fn truncate(&mut self, rows: usize);
+
+    /// About how many bytes [`write`](Column::write) (with the prefix) would
+    /// produce: exact for fixed-width and `String` columns, never short by
+    /// more than a few bytes per row plus a constant (a `LowCardinality`
+    /// dictionary's bookkeeping). Sizes the row insert's blocks.
+    #[doc(hidden)]
+    fn encoded_len(&self) -> usize;
+
+    /// Whether the parts of this column agree on the row count (a `Tuple`'s
+    /// elements, a `Nullable`'s null map and values). The insert checks it
+    /// before writing.
+    #[doc(hidden)]
+    fn consistent(&self) -> bool {
+        true
+    }
+
+    /// Whether this column can hold values of the server-declared type `t`.
+    fn accepts(&self, t: &ChType) -> bool;
+
+    /// Name used in schema-mismatch errors, e.g. `Num<u64>`.
+    fn type_name(&self) -> String;
+}
+
+/// `col`'s [`Column::read`], or with `more` its [`Column::read_more`].
+fn read_part<C: Column + ?Sized>(
+    col: &mut C,
+    r: &mut Reader<'_>,
+    rows: usize,
+    more: bool,
+) -> Result<(), DecodeError> {
+    if more {
+        col.read_more(r, rows)
+    } else {
+        col.read(r, rows)
+    }
+}
+
+/// A fixed set of columns, as in a block's columns or a query's parameters.
+///
+/// Implemented for tuples of `&mut` columns (up to 16), `Vec<AnyColumn>`,
+/// `[AnyColumn]` and `Vec<&mut dyn Column>`. `get` and `get_mut` panic when
+/// `i >= count()`.
+pub trait ColumnSet: Send + Sync {
+    fn count(&self) -> usize;
+    fn get(&self, i: usize) -> &dyn Column;
+    fn get_mut(&mut self, i: usize) -> &mut dyn Column;
+}
+
+macro_rules! tuple_column_set {
+    ($n:expr; $(($idx:tt, $c:ident)),+) => {
+        impl<'a, $($c: Column),+> ColumnSet for ($(&'a mut $c,)+) {
+            fn count(&self) -> usize {
+                $n
+            }
+
+            fn get(&self, i: usize) -> &dyn Column {
+                match i {
+                    $($idx => &*self.$idx,)+
+                    _ => panic!("column {i} out of range ({} columns)", $n),
+                }
+            }
+
+            fn get_mut(&mut self, i: usize) -> &mut dyn Column {
+                match i {
+                    $($idx => &mut *self.$idx,)+
+                    _ => panic!("column {i} out of range ({} columns)", $n),
+                }
+            }
+        }
+    };
+}
+
+tuple_column_set!(1; (0, C0));
+tuple_column_set!(2; (0, C0), (1, C1));
+tuple_column_set!(3; (0, C0), (1, C1), (2, C2));
+tuple_column_set!(4; (0, C0), (1, C1), (2, C2), (3, C3));
+tuple_column_set!(5; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4));
+tuple_column_set!(6; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5));
+tuple_column_set!(7; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6));
+tuple_column_set!(8; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7));
+tuple_column_set!(
+    9; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8)
+);
+tuple_column_set!(
+    10; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9)
+);
+tuple_column_set!(
+    11; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10)
+);
+tuple_column_set!(
+    12; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10), (11, C11)
+);
+tuple_column_set!(
+    13; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10), (11, C11), (12, C12)
+);
+tuple_column_set!(
+    14; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10), (11, C11), (12, C12), (13, C13)
+);
+tuple_column_set!(
+    15; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10), (11, C11), (12, C12), (13, C13), (14, C14)
+);
+tuple_column_set!(
+    16; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8),
+    (9, C9), (10, C10), (11, C11), (12, C12), (13, C13), (14, C14), (15, C15)
+);
+
+impl ColumnSet for [AnyColumn] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn get(&self, i: usize) -> &dyn Column {
+        &self[i]
+    }
+
+    fn get_mut(&mut self, i: usize) -> &mut dyn Column {
+        &mut self[i]
+    }
+}
+
+impl ColumnSet for Vec<AnyColumn> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn get(&self, i: usize) -> &dyn Column {
+        &self[i]
+    }
+
+    fn get_mut(&mut self, i: usize) -> &mut dyn Column {
+        &mut self[i]
+    }
+}
+
+impl ColumnSet for Vec<&mut dyn Column> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn get(&self, i: usize) -> &dyn Column {
+        &*self[i]
+    }
+
+    fn get_mut(&mut self, i: usize) -> &mut dyn Column {
+        &mut *self[i]
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util;
+#[cfg(test)]
+mod tests;

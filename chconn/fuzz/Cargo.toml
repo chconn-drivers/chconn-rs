@@ -1,0 +1,53 @@
+[package]
+name = "chconn-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.chconn]
+path = ".."
+features = ["fuzzing", "lz4", "zstd"]
+
+[[bin]]
+name = "block_decode"
+path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_fragmented"
+path = "fuzz_targets/stream_fragmented.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compressed_block"
+path = "fuzz_targets/compressed_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_decode"
+path = "fuzz_targets/packet_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shared_value"
+path = "fuzz_targets/shared_value.rs"
+test = false
+doc = false
+bench = false
+
+# Built with nightly by cargo-fuzz; kept out of the main workspace.
+[workspace]

@@ -1,0 +1,487 @@
+//! `String` and `FixedString` columns.
+
+use super::Column;
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::codec::write::put_uvarint;
+use crate::error::{DecodeError, Error};
+
+/// A `String` column, kept in its wire form: each row is a uvarint length
+/// followed by its bytes. Decoding is one bulk copy plus a scan of the
+/// lengths, and encoding is one bulk copy.
+#[derive(Debug, Clone, Default)]
+pub struct Str {
+    pub(super) data: Wire,
+    /// Each row's byte range in `data`, without its length prefix. `u32`
+    /// halves their size; a column's data is at most 4 GiB.
+    pub(super) spans: Vec<(u32, u32)>,
+    /// The spans of the whole rows a read that ran out of input found, in
+    /// that input: [`read_more`](Column::read_more) goes on after them.
+    /// `clear` keeps them, as block decoding clears such a column.
+    found: Vec<(u32, u32)>,
+    /// The bytes of a whole column that [`clear_for_more`](Column::clear_for_more)
+    /// put aside, with its spans in `found`: `read_more` takes it back.
+    found_data: Option<Wire>,
+}
+
+/// The wire bytes of a [`Str`]. A decoded column whose bytes are valid UTF-8
+/// as a whole is kept as a `String`. A row of it is then valid UTF-8 exactly
+/// when its span starts and ends on character boundaries, which `str::get`
+/// checks, so `get_str` needs no per-row validation in the common case. A
+/// span can miss a boundary: in `02 'a' C2 | 80 01 'x'×128` the two-byte
+/// length `80 01` completes row 0's `C2`. `get_str` then falls back to
+/// validating the row, which reports it invalid.
+#[derive(Debug, Clone)]
+pub(super) enum Wire {
+    Bytes(Vec<u8>),
+    Utf8(String),
+    /// Bytes that are valid UTF-8 once their length prefixes of two bytes
+    /// or more (a row of 128 bytes or more), which never are, are zeroed:
+    /// they are, and the `Vec` keeps them, in order, for [`unmask`]. A
+    /// zero is a character of its own, so each row is then valid UTF-8.
+    Masked(String, Vec<u8>),
+}
+
+impl Default for Wire {
+    fn default() -> Self {
+        Wire::Bytes(Vec::new())
+    }
+}
+
+impl Wire {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Wire::Bytes(v) => v,
+            Wire::Utf8(s) | Wire::Masked(s, _) => s.as_bytes(),
+        }
+    }
+
+    /// The bytes as a `Vec`, giving up the UTF-8 mark; `spans` are the
+    /// rows', which locate a masked length prefix.
+    fn bytes_mut(&mut self, spans: &[(u32, u32)]) -> &mut Vec<u8> {
+        if let Wire::Masked(_, prefixes) = self {
+            let prefixes = std::mem::take(prefixes);
+            let mut v = self.take();
+            unmask(&mut v, spans, &prefixes);
+            *self = Wire::Bytes(v);
+        } else if let Wire::Utf8(_) = self {
+            *self = Wire::Bytes(self.take());
+        }
+        match self {
+            Wire::Bytes(v) => v,
+            _ => unreachable!("converted above"),
+        }
+    }
+
+    /// The allocation, for bytes that are about to be replaced.
+    fn take(&mut self) -> Vec<u8> {
+        match std::mem::take(self) {
+            Wire::Bytes(v) => v,
+            Wire::Utf8(s) | Wire::Masked(s, _) => s.into_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Wire::Bytes(v) => v.capacity(),
+            Wire::Utf8(s) | Wire::Masked(s, _) => s.capacity(),
+        }
+    }
+}
+
+/// `data`, the bytes of the rows at `spans`, as a [`Wire`]: `Utf8` when it
+/// is valid UTF-8, `Masked` when its rows are, and `Bytes` otherwise.
+/// `prefixes` is an allocation for the masked bytes.
+fn wire(data: Vec<u8>, spans: &[(u32, u32)], mut prefixes: Vec<u8>) -> Wire {
+    let mut data = match utf8(data) {
+        Ok(s) => return Wire::Utf8(s),
+        Err(data) => data,
+    };
+    prefixes.clear();
+    let mut prev = 0;
+    for &(start, end) in spans {
+        if start as usize - prev > 1 {
+            prefixes.extend_from_slice(&data[prev..start as usize]);
+            data[prev..start as usize].fill(0);
+        }
+        prev = end as usize;
+    }
+    if prefixes.is_empty() {
+        return Wire::Bytes(data);
+    }
+    match utf8(data) {
+        Ok(s) => Wire::Masked(s, prefixes),
+        Err(mut data) => {
+            unmask(&mut data, spans, &prefixes);
+            Wire::Bytes(data)
+        }
+    }
+}
+
+/// `data` as a `String` when it is valid UTF-8, checked with SIMD; the bytes
+/// back otherwise.
+fn utf8(data: Vec<u8>) -> Result<String, Vec<u8>> {
+    if simdutf8::basic::from_utf8(&data).is_err() {
+        return Err(data);
+    }
+    // SAFETY: `simdutf8` just checked that `data` is valid UTF-8.
+    #[allow(unsafe_code)]
+    Ok(unsafe { String::from_utf8_unchecked(data) })
+}
+
+/// Puts back into `data` the length prefixes [`wire`] zeroed.
+fn unmask(data: &mut [u8], spans: &[(u32, u32)], mut prefixes: &[u8]) {
+    let mut prev = 0;
+    for &(start, end) in spans {
+        let n = start as usize - prev;
+        if n > 1 {
+            data[prev..start as usize].copy_from_slice(&prefixes[..n]);
+            prefixes = &prefixes[n..];
+        }
+        prev = end as usize;
+    }
+}
+
+impl Str {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Row `i` as raw bytes. Panics when `i >= len()`.
+    #[inline]
+    pub fn get(&self, i: usize) -> &[u8] {
+        let (start, end) = self.spans[i];
+        &self.data.as_bytes()[start as usize..end as usize]
+    }
+
+    /// Row `i` as UTF-8; invalid bytes are an [`Error::Corrupt`] naming the row.
+    #[inline]
+    pub fn get_str(&self, i: usize) -> Result<&str, Error> {
+        if let Wire::Utf8(s) | Wire::Masked(s, _) = &self.data {
+            let (start, end) = self.spans[i];
+            if let Some(v) = s.get(start as usize..end as usize) {
+                return Ok(v);
+            }
+        }
+        self.validate(i)
+    }
+
+    /// Row `i` checked as UTF-8: out of line, so `get_str` stays small
+    /// enough to inline.
+    #[inline(never)]
+    fn validate(&self, i: usize) -> Result<&str, Error> {
+        #[cfg(test)]
+        VALIDATED.with(|n| n.set(n.get() + self.get(i).len()));
+        std::str::from_utf8(self.get(i)).map_err(|e| utf8_error(i, e))
+    }
+
+    /// Appends a row.
+    ///
+    /// # Panics
+    ///
+    /// If the column's bytes would pass 4 GiB; the column is then unchanged.
+    pub fn push(&mut self, s: &[u8]) {
+        // The length prefix is one byte per 7 bits of the length.
+        let prefix = (u64::BITS - (s.len() as u64 | 1).leading_zeros()).div_ceil(7) as usize;
+        let start = self.data.as_bytes().len() + prefix;
+        let span = (u32::try_from(start), u32::try_from(start + s.len()));
+        let (Ok(start), Ok(end)) = span else {
+            panic!("a Str column holds at most 4 GiB");
+        };
+        let data = self.data.bytes_mut(&self.spans);
+        put_uvarint(data, s.len() as u64);
+        data.extend_from_slice(s);
+        debug_assert_eq!(data.len(), end as usize);
+        self.spans.push((start, end));
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        self.push(s.as_bytes());
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let data = self.data.as_bytes();
+        self.spans
+            .iter()
+            .map(move |&(start, end)| &data[start as usize..end as usize])
+    }
+
+    /// Reads `rows` rows from `r`, going on after those `spans` holds.
+    fn read_rows(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        #[cfg(test)]
+        let before = self.spans.len();
+        // Every row takes at least its one-byte length.
+        let scanned = if rows > r.remaining() {
+            Err(DecodeError::NeedMore(rows - r.remaining()))
+        } else {
+            scan(&mut self.spans, r.rest(), rows)
+        };
+        #[cfg(test)]
+        SCANNED.with(|n| n.set(n.get() + self.spans.len() - before));
+        let pos = match scanned {
+            Ok(pos) => pos,
+            Err(e) => {
+                // The spans point into the input, not `data`. A read of
+                // more of it goes on after the whole rows they hold.
+                if let DecodeError::NeedMore(_) = e {
+                    self.found = std::mem::take(&mut self.spans);
+                }
+                self.clear();
+                return Err(e);
+            }
+        };
+        let prefixes = match &mut self.data {
+            Wire::Masked(_, p) => std::mem::take(p),
+            _ => Vec::new(),
+        };
+        let mut data = self.data.take();
+        data.clear();
+        data.extend_from_slice(r.bytes(pos)?);
+        self.data = wire(data, &self.spans, prefixes);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`Str::validate`] checked on this thread.
+    pub(super) static VALIDATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The rows [`scan`] found on this thread.
+    pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cold]
+fn utf8_error(i: usize, e: std::str::Utf8Error) -> Error {
+    Error::Corrupt(format!("row {i}: String is not valid UTF-8: {e}"))
+}
+
+/// Fills `spans` with the ranges of `rows` length-prefixed rows at the start
+/// of `src`, after those it already holds; returns the bytes they take. Rows
+/// ending past `u32::MAX` are [`DecodeError::Limit`], found from the lengths
+/// alone. Out of input, `spans` keeps the whole rows found.
+fn scan(spans: &mut Vec<(u32, u32)>, src: &[u8], rows: usize) -> Result<usize, DecodeError> {
+    let mut pos = spans.last().map_or(0, |&(_, end)| end as usize);
+    spans.reserve(rows.saturating_sub(spans.len()));
+    for _ in spans.len()..rows {
+        let (len, n) = match src.get(pos) {
+            Some(&b) if b < 0x80 => (usize::from(b), 1),
+            _ => {
+                let mut lr = Reader::new(&src[pos..]);
+                let len = lr.uvarint()?;
+                let len = usize::try_from(len)
+                    .map_err(|_| DecodeError::Corrupt("string length does not fit usize".into()))?;
+                (len, lr.position())
+            }
+        };
+        let start = pos + n;
+        let end = start.saturating_add(len);
+        let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end)) else {
+            return Err(DecodeError::Limit {
+                what: "String column bytes",
+                value: u64::try_from(end).unwrap_or(u64::MAX),
+                max: u64::from(u32::MAX),
+            });
+        };
+        if end > src.len() {
+            return Err(DecodeError::NeedMore(end - src.len()));
+        }
+        spans.push((start32, end32));
+        pos = end;
+    }
+    Ok(pos)
+}
+
+#[allow(private_interfaces)]
+impl Column for Str {
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.spans.clear();
+        self.forget_more();
+        self.read_rows(r, rows)
+    }
+
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.spans = std::mem::take(&mut self.found);
+        if let Some(data) = self.found_data.take() {
+            // The whole column, read before: its bytes are already in `data`.
+            r.bytes(data.as_bytes().len())?;
+            self.data = data;
+            return Ok(());
+        }
+        self.read_rows(r, rows)
+    }
+
+    fn forget_more(&mut self) {
+        self.found = Vec::new();
+        self.found_data = None;
+    }
+
+    fn clear_for_more(&mut self) {
+        if self.spans.is_empty() {
+            self.clear();
+        } else {
+            self.found = std::mem::take(&mut self.spans);
+            self.found_data = Some(std::mem::take(&mut self.data));
+        }
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        let at = w.len();
+        w.extend_from_slice(self.data.as_bytes());
+        if let Wire::Masked(_, prefixes) = &self.data {
+            unmask(&mut w[at..], &self.spans, prefixes);
+        }
+    }
+
+    fn push_default(&mut self) {
+        self.push(b"");
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn clear(&mut self) {
+        if let Wire::Masked(s, prefixes) = &mut self.data {
+            // Empty, it is still validly masked, and keeps the buffer of
+            // masked prefixes for the next read.
+            s.clear();
+            prefixes.clear();
+        } else {
+            let mut data = self.data.take();
+            data.clear();
+            self.data = Wire::Bytes(data);
+        }
+        self.spans.clear();
+    }
+
+    // The bytes past the last kept row even when no row is dropped.
+    fn truncate(&mut self, rows: usize) {
+        self.spans.truncate(rows);
+        // The next row's length prefix starts where the last kept row ends.
+        let end = self.spans.last().map_or(0, |&(_, end)| end as usize);
+        if end < self.data.as_bytes().len() {
+            self.data.bytes_mut(&self.spans).truncate(end);
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.data.as_bytes().len()
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::String)
+    }
+
+    fn type_name(&self) -> String {
+        "Str".into()
+    }
+}
+
+/// A `FixedString(n)` column (also backs `IPv6` with `n = 16`).
+#[derive(Debug, Clone)]
+pub struct FixedStr {
+    n: usize,
+    rows: usize,
+    pub(super) data: Vec<u8>,
+}
+
+impl FixedStr {
+    /// An empty column of `n`-byte rows.
+    ///
+    /// # Panics
+    /// When `n` is 0: a zero-width column has no bytes to tell its rows by.
+    pub fn new(n: usize) -> Self {
+        assert!(n > 0, "FixedString width must be at least 1");
+        Self {
+            n,
+            rows: 0,
+            data: Vec::new(),
+        }
+    }
+
+    /// Row `i`, always `n` bytes. Panics when `i >= len()`.
+    pub fn get(&self, i: usize) -> &[u8] {
+        assert!(i < self.rows, "row {i} out of range ({} rows)", self.rows);
+        &self.data[i * self.n..(i + 1) * self.n]
+    }
+
+    /// Appends a row. Panics unless `s.len() == n`: passing another width is a caller bug.
+    pub fn push(&mut self, s: &[u8]) {
+        assert_eq!(
+            s.len(),
+            self.n,
+            "FixedString({}) row must be {} bytes",
+            self.n,
+            self.n
+        );
+        self.data.extend_from_slice(s);
+        self.rows += 1;
+    }
+
+    /// Appends `s` padded with zero bytes to `n`, as ClickHouse stores a
+    /// shorter value; `false` (and nothing appended) when `s` is longer.
+    pub(crate) fn push_padded(&mut self, s: &[u8]) -> bool {
+        if s.len() > self.n {
+            return false;
+        }
+        self.data.extend_from_slice(s);
+        self.data.resize(self.data.len() + self.n - s.len(), 0);
+        self.rows += 1;
+        true
+    }
+}
+
+#[allow(private_interfaces)]
+impl Column for FixedStr {
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        let Some(bytes) = rows.checked_mul(self.n) else {
+            return Err(DecodeError::Corrupt("row count × width overflows".into()));
+        };
+        let src = r.bytes(bytes)?;
+        self.data.clear();
+        self.data.extend_from_slice(src);
+        self.rows = rows;
+        Ok(())
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        w.extend_from_slice(&self.data);
+    }
+
+    fn push_default(&mut self) {
+        self.data.resize(self.data.len() + self.n, 0);
+        self.rows += 1;
+    }
+
+    fn len(&self) -> usize {
+        self.rows
+    }
+
+    fn clear(&mut self) {
+        self.data.clear();
+        self.rows = 0;
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.rows = self.rows.min(rows);
+        self.data.truncate(self.rows * self.n);
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        match &*t.resolved() {
+            ChType::FixedString(n) => *n == self.n,
+            ChType::Ipv6 => self.n == 16,
+            _ => false,
+        }
+    }
+
+    fn type_name(&self) -> String {
+        format!("FixedStr({})", self.n)
+    }
+}

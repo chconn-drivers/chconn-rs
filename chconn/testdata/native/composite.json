@@ -1,0 +1,87 @@
+{
+  "blockRows": [
+    4
+  ],
+  "columns": [
+    {
+      "name": "n_u64",
+      "type": "Nullable(UInt64)",
+      "values": [
+        "\\N",
+        "0",
+        "18446744073709551615",
+        "\\N"
+      ]
+    },
+    {
+      "name": "n_str",
+      "type": "Nullable(String)",
+      "values": [
+        "a",
+        "\\N",
+        "",
+        "\\N"
+      ]
+    },
+    {
+      "name": "a_u8",
+      "type": "Array(UInt8)",
+      "values": [
+        "[]",
+        "[\"1\"]",
+        "[\"2\",\"3\",\"255\"]",
+        "[]"
+      ]
+    },
+    {
+      "name": "a_n_str",
+      "type": "Array(Nullable(String))",
+      "values": [
+        "[null]",
+        "[]",
+        "[\"x\",null,\"yz\"]",
+        "[\"\"]"
+      ]
+    },
+    {
+      "name": "a_a_str",
+      "type": "Array(Array(String))",
+      "values": [
+        "[]",
+        "[[]]",
+        "[[\"a\"],[\"b\",\"c\"]]",
+        "[[],[\"d\"]]"
+      ]
+    },
+    {
+      "name": "m",
+      "type": "Map(String, UInt64)",
+      "values": [
+        "[]",
+        "[[\"a\",\"1\"]]",
+        "[[\"z\",\"0\"],[\"b\",\"18446744073709551615\"]]",
+        "[[\"k\",\"7\"]]"
+      ]
+    },
+    {
+      "name": "t",
+      "type": "Tuple(String, UInt8)",
+      "values": [
+        "[\"\",\"0\"]",
+        "[\"a\",\"50\"]",
+        "[\"bc\",\"100\"]",
+        "[\"def\",\"150\"]"
+      ]
+    },
+    {
+      "name": "tn",
+      "type": "Tuple(a String, b Nullable(Int32))",
+      "values": [
+        "[\"\",null]",
+        "[\"q\",\"-1\"]",
+        "[\"qq\",\"2147483647\"]",
+        "[\"qqq\",null]"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,3528 @@
+use super::test_util::*;
+use super::*;
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::error::{DecodeError, Error};
+
+fn check_fixture(name: &str) {
+    let (native, fixture) = load_fixture(name);
+    let blocks = walk(&native);
+    check_blocks(&blocks, &fixture, usize::MAX);
+    assert_eq!(encode(&blocks), native, "{name} re-encodes byte-exact");
+}
+
+#[test]
+fn numeric_fixture() {
+    check_fixture("numeric");
+}
+
+#[test]
+fn string_fixedstring_fixture() {
+    check_fixture("string_fixedstring");
+}
+
+#[test]
+fn datetime_fixture() {
+    check_fixture("datetime");
+}
+
+#[test]
+fn uuid_ip_enum_fixture() {
+    check_fixture("uuid_ip_enum");
+}
+
+#[test]
+fn num_read_replaces_and_clear_keeps_capacity() {
+    let mut c = Num::<u32>::new();
+    c.push(9);
+    let bytes = [1, 0, 0, 0, 2, 0, 0, 0];
+    c.read(&mut Reader::new(&bytes), 2).unwrap();
+    assert_eq!(c.values(), &[1, 2]);
+    let cap = c.v.capacity();
+    assert!(cap >= 2);
+    c.clear();
+    assert_eq!((c.len(), c.v.capacity()), (0, cap));
+}
+
+#[test]
+fn clear_keeps_capacity_for_all_columns() {
+    let mut s = Str::new();
+    for i in 0..10 {
+        s.push_str(&"x".repeat(i + 1));
+    }
+    let (d, e) = (s.data.capacity(), s.spans.capacity());
+    assert!(d >= 55 && e >= 10);
+    s.clear();
+    assert_eq!((s.len(), s.data.capacity(), s.spans.capacity()), (0, d, e));
+
+    let mut f = FixedStr::new(4);
+    f.push(b"abcd");
+    f.push(b"efgh");
+    let cap = f.data.capacity();
+    assert!(cap >= 8);
+    f.clear();
+    assert_eq!((f.len(), f.data.capacity()), (0, cap));
+
+    let mut u = Uuid::new();
+    u.push([1; 16]);
+    u.push([2; 16]);
+    let cap = u.v.capacity();
+    assert!(cap >= 2);
+    u.clear();
+    assert_eq!((u.len(), u.v.capacity()), (0, cap));
+}
+
+#[test]
+fn row_count_width_overflow_is_corrupt() {
+    let mut r = Reader::new(&[]);
+    assert!(matches!(
+        Num::<u64>::new().read(&mut r, usize::MAX),
+        Err(DecodeError::Corrupt(m)) if m.contains("overflows")
+    ));
+    assert!(matches!(
+        FixedStr::new(16).read(&mut r, usize::MAX / 2),
+        Err(DecodeError::Corrupt(m)) if m.contains("overflows")
+    ));
+    assert!(matches!(
+        Uuid::new().read(&mut r, usize::MAX),
+        Err(DecodeError::Corrupt(m)) if m.contains("overflows")
+    ));
+}
+
+#[test]
+fn num_short_input_needs_more() {
+    let mut c = Num::<u64>::new();
+    let e = c.read(&mut Reader::new(&[0; 15]), 2).unwrap_err();
+    assert_eq!(e, DecodeError::NeedMore(1));
+}
+
+#[test]
+fn huge_row_claim_does_not_allocate() {
+    let mut c = Num::<u64>::new();
+    assert!(matches!(
+        c.read(&mut Reader::new(&[0; 4]), 1 << 40),
+        Err(DecodeError::NeedMore(_))
+    ));
+    let mut s = Str::new();
+    assert!(matches!(
+        s.read(&mut Reader::new(&[0; 4]), 1 << 40),
+        Err(DecodeError::NeedMore(_))
+    ));
+    let mut f = FixedStr::new(16);
+    assert!(matches!(
+        f.read(&mut Reader::new(&[0; 4]), 1 << 40),
+        Err(DecodeError::NeedMore(_))
+    ));
+}
+
+#[test]
+fn str_invalid_utf8_names_the_row() {
+    let mut s = Str::new();
+    s.push(b"ok");
+    s.push(&[0xff, 0xfe]);
+    assert_eq!(s.get_str(0).unwrap(), "ok");
+    let e = s.get_str(1).unwrap_err();
+    assert!(e.to_string().contains("row 1"), "{e}");
+}
+
+#[test]
+fn str_push_roundtrip() {
+    let mut s = Str::new();
+    s.push_str("a");
+    s.push_str("");
+    s.push(b"xyz");
+    assert_eq!(s.iter().collect::<Vec<_>>(), [&b"a"[..], b"", b"xyz"]);
+    let mut w = Vec::new();
+    s.write(&mut w);
+    assert_eq!(w, [1, b'a', 0, 3, b'x', b'y', b'z']);
+}
+
+#[test]
+fn str_read_multibyte_lengths_and_truncation() {
+    let rows: Vec<Vec<u8>> = [0, 1, 127, 128, 300, 20_000]
+        .iter()
+        .map(|&n| (0..n).map(|i| (i % 26) as u8 + b'a').collect())
+        .collect();
+    let mut src = Str::new();
+    rows.iter().for_each(|r| src.push(r));
+    let mut w = Vec::new();
+    src.write(&mut w);
+    w.push(0xaa); // a byte after the column stays unread
+    let mut s = Str::new();
+    let mut r = Reader::new(&w);
+    s.read(&mut r, rows.len()).unwrap();
+    assert_eq!(r.remaining(), 1);
+    assert_eq!(s.iter().collect::<Vec<_>>(), rows);
+    for cut in [w.len() - 2, w.len() - 20_001, 3, 1] {
+        assert!(
+            matches!(
+                Str::new().read(&mut Reader::new(&w[..cut]), rows.len()),
+                Err(DecodeError::NeedMore(_))
+            ),
+            "cut at {cut}"
+        );
+    }
+}
+
+#[test]
+#[should_panic]
+fn fixed_str_wrong_length_push_panics() {
+    FixedStr::new(4).push(b"abc");
+}
+
+#[test]
+fn uuid_wire_order() {
+    let mut u = Uuid::new();
+    let id = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
+    ];
+    u.push(id);
+    let mut w = Vec::new();
+    u.write(&mut w);
+    assert_eq!(w[..8], [8, 7, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(u.get(0), id);
+}
+
+#[test]
+fn accepts_matrix() {
+    assert!(Num::<i32>::new().accepts(&ChType::Decimal(9, 2)));
+    assert!(!Num::<i32>::new().accepts(&ChType::Decimal(10, 2)));
+    assert!(Num::<i64>::new().accepts(&ChType::Decimal(18, 2)));
+    assert!(Num::<i128>::new().accepts(&ChType::Decimal(38, 2)));
+    assert!(Num::<u8>::new().accepts(&ChType::Bool));
+    assert!(!Num::<u8>::new().accepts(&ChType::Int8));
+    assert!(Num::<u32>::new().accepts(&ChType::Ipv4));
+    assert!(FixedStr::new(16).accepts(&ChType::Ipv6));
+    assert!(!FixedStr::new(4).accepts(&ChType::FixedString(5)));
+    assert_eq!(Num::<u64>::new().type_name(), "Num<u64>");
+}
+
+#[test]
+fn low_cardinality_fixture() {
+    check_fixture("low_cardinality");
+}
+
+#[test]
+fn composite_fixture() {
+    check_fixture("composite");
+}
+
+#[test]
+fn typed_tuple_roundtrip() {
+    let mut t = Tuple::new((Str::new(), Nullable::new(Num::<i32>::new())));
+    {
+        let (s, n) = t.columns_mut();
+        s.push(b"a");
+        n.push_with(|c| c.push(1));
+        s.push(b"");
+        n.push_null();
+    }
+    t.push_default();
+    assert_eq!(t.len(), 3);
+    let mut prefix = Vec::new();
+    t.write_prefix(&mut prefix);
+    let mut w = Vec::new();
+    t.write(&mut w);
+    assert_eq!(t.encoded_len(), prefix.len() + w.len());
+
+    let mut back = Tuple::new((Str::new(), Nullable::new(Num::<i32>::new())));
+    back.read_prefix(&mut Reader::new(&prefix)).unwrap();
+    back.read(&mut Reader::new(&w), 3).unwrap();
+    assert_eq!(back.columns().0.get(0), b"a");
+    assert_eq!(back.columns().0.get(2), b"");
+    assert!(back.columns().1.is_null(1));
+    assert_eq!(back.columns().1.inner().values()[0], 1);
+    let mut w2 = Vec::new();
+    back.write(&mut w2);
+    assert_eq!(w2, w);
+
+    let named = |n: &str| {
+        ChType::Tuple(vec![
+            (Some(n.to_owned()), ChType::String),
+            (None, ChType::Nullable(Box::new(ChType::Int32))),
+        ])
+    };
+    assert!(t.accepts(&named("x")) && t.accepts(&named("y")));
+    assert!(!t.accepts(&ChType::Tuple(vec![(None, ChType::String)])));
+    assert!(!t.accepts(&ChType::Tuple(vec![
+        (None, ChType::Int32),
+        (None, ChType::Nullable(Box::new(ChType::Int32))),
+    ])));
+    assert!(!t.accepts(&ChType::String));
+    assert_eq!(t.type_name(), "Tuple<Str, Nullable<Num<i32>>>");
+
+    t.truncate(1);
+    assert_eq!((t.columns().0.len(), t.columns().1.len()), (1, 1));
+    t.clear();
+    assert_eq!(t.len(), 0);
+
+    assert!(matches!(
+        AnyColumn::for_type(&named("x")),
+        Ok(AnyColumn::Tuple(_))
+    ));
+    assert!(matches!(
+        AnyColumn::for_type(&ChType::Tuple(vec![])),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(Tuple::new(Vec::<AnyColumn>::new()).len(), 0);
+}
+
+#[test]
+fn tuple_unequal_elements_are_inconsistent_and_write_does_not_panic() {
+    let mut t = Tuple::new((Num::<u8>::new(), Nullable::new(Num::<u8>::new())));
+    assert!(t.consistent());
+    t.columns_mut().0.push(1);
+    t.columns_mut().0.push(2);
+    t.columns_mut().1.push_null();
+    assert!(!t.consistent());
+    t.write(&mut Vec::new());
+    t.columns_mut().1.push_null();
+    assert!(t.consistent());
+    // A null map out of step with its values.
+    t.columns_mut().1.inner_mut().push(9);
+    assert!(!t.consistent());
+    let mut a = Array::new(Tuple::new((Num::<u8>::new(), Num::<u8>::new())));
+    a.inner_mut().columns_mut().0.push(1);
+    assert!(!a.consistent());
+}
+
+#[test]
+fn map_entries_past_its_last_row_are_inconsistent() {
+    let mut m = Map::new(Num::<u8>::new(), Num::<u8>::new());
+    m.keys_mut().push(1);
+    m.values_mut().push(2);
+    m.push_row(1);
+    assert!(m.consistent());
+    // Entries appended without closing a row.
+    m.keys_mut().push(9);
+    m.values_mut().push(9);
+    assert!(!m.consistent());
+    m.push_row(1);
+    assert!(m.consistent());
+    // A key without its value.
+    m.keys_mut().push(3);
+    assert!(!m.consistent());
+    m.values_mut().push(4);
+    m.push_row(1);
+    // An inner column out of step with itself.
+    let mut m = Map::new(Num::<u8>::new(), Nullable::new(Num::<u8>::new()));
+    m.keys_mut().push(1);
+    m.values_mut().push_null();
+    m.push_row(1);
+    m.values_mut().inner_mut().push(9);
+    assert!(!m.consistent());
+}
+
+#[test]
+fn tuple_read_short_input_is_need_more() {
+    let mut t = Tuple::new((Num::<u32>::new(), Num::<u32>::new()));
+    let bytes = [0u8; 12];
+    assert!(matches!(
+        t.read(&mut Reader::new(&bytes), 2),
+        Err(DecodeError::NeedMore(_))
+    ));
+}
+
+#[test]
+fn map_offset_past_keys_is_corrupt() {
+    let offsets = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut m = Map::new(Num::<u8>::new(), Num::<u8>::new());
+    // A decreasing offset.
+    let mut bytes = offsets(&[2, 1]);
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+    assert!(matches!(
+        m.read(&mut Reader::new(&bytes), 2),
+        Err(DecodeError::Corrupt(_))
+    ));
+    // Offsets claiming more entries than the input holds.
+    let mut bytes = offsets(&[1, 3]);
+    bytes.extend_from_slice(&[1, 2]);
+    assert!(matches!(
+        m.read(&mut Reader::new(&bytes), 2),
+        Err(DecodeError::NeedMore(_))
+    ));
+    // Keys present but the values cut short.
+    let mut bytes = offsets(&[2]);
+    bytes.extend_from_slice(&[1, 2, 3]);
+    assert!(matches!(
+        m.read(&mut Reader::new(&bytes), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+    let huge = (1u64 << 40).to_le_bytes();
+    assert!(matches!(
+        m.read(&mut Reader::new(&huge), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+    assert!(matches!(
+        m.read(&mut Reader::new(&[]), usize::MAX),
+        Err(DecodeError::Corrupt(m)) if m.contains("overflows")
+    ));
+}
+
+#[test]
+fn map_push_row_range_truncate_and_accepts() {
+    let mut m = Map::new(Str::new(), Num::<u64>::new());
+    m.keys_mut().push(b"a");
+    m.values_mut().push(1);
+    m.push_row(1);
+    m.push_row(0);
+    m.keys_mut().push(b"b");
+    m.keys_mut().push(b"c");
+    m.values_mut().push(2);
+    m.values_mut().push(3);
+    m.push_row(2);
+    assert_eq!((m.range(0), m.range(1), m.range(2)), (0..1, 1..1, 1..3));
+    let mut w = Vec::new();
+    m.write(&mut w);
+    let mut back = Map::new(Str::new(), Num::<u64>::new());
+    back.read(&mut Reader::new(&w), 3).unwrap();
+    assert_eq!(back.values().values(), &[1, 2, 3]);
+    assert_eq!(back.encoded_len(), w.len());
+    m.truncate(1);
+    assert_eq!((m.len(), m.keys().len(), m.values().len()), (1, 1, 1));
+    m.push_default();
+    assert_eq!(m.range(1), 1..1);
+
+    let ty = ChType::Map(Box::new(ChType::String), Box::new(ChType::UInt64));
+    assert!(m.accepts(&ty));
+    assert!(!m.accepts(&ChType::Map(
+        Box::new(ChType::String),
+        Box::new(ChType::Int64)
+    )));
+    assert!(!m.accepts(&ChType::Array(Box::new(ChType::String))));
+    assert_eq!(m.type_name(), "Map<Str, Num<u64>>");
+    assert!(matches!(AnyColumn::for_type(&ty), Ok(AnyColumn::Map(_))));
+}
+
+#[test]
+#[should_panic(expected = "Map::push_row")]
+fn map_push_row_with_too_few_entries_panics() {
+    let mut m = Map::new(Num::<u8>::new(), Num::<u8>::new());
+    m.keys_mut().push(1);
+    m.push_row(1);
+}
+
+#[test]
+fn multi_block_fixture() {
+    let (native, fixture) = load_fixture("multi_block");
+    let prefix_at = go_zero_row_prefix_at(&native);
+    assert!(try_walk(&native).is_err(), "Go's 0-row prefix is rejected");
+    let mut clean = native.clone();
+    clean.drain(prefix_at..prefix_at + 8);
+
+    let blocks = walk(&clean);
+    check_blocks(&blocks, &fixture, usize::MAX);
+    assert_eq!(encode(&blocks), clean);
+}
+
+#[test]
+fn lc_all_null_go_block_is_truncated_and_full_encoding_roundtrips() {
+    let (go, fixture) = load_fixture("lc_all_null.go");
+    // chconn (Go) stops after the keys-version prefix for an all-null block.
+    assert!(try_walk(&go).err().unwrap().contains("NeedMore"));
+    let full = lc_all_null_full(&go);
+    let blocks = walk(&full);
+    check_blocks(&blocks, &fixture, usize::MAX);
+    assert_eq!(encode(&blocks), full);
+}
+
+fn lc_bytes(flags: u64, dict: &[&[u8]], keys: &[u8], count: u64) -> Vec<u8> {
+    let mut b = flags.to_le_bytes().to_vec();
+    b.extend_from_slice(&(dict.len() as u64).to_le_bytes());
+    for s in dict {
+        b.push(s.len() as u8);
+        b.extend_from_slice(s);
+    }
+    b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(keys);
+    b
+}
+
+const LC_FLAGS: u64 = 0x200;
+
+/// A dictionary size claim larger than the input is `NeedMore`, even for a
+/// dictionary whose entries read no bytes: nothing is sized by the claim.
+#[test]
+fn lowcard_huge_key_count_does_not_allocate() {
+    let mut b = LC_FLAGS.to_le_bytes().to_vec();
+    b.extend_from_slice(&u64::from(u32::MAX).to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(0);
+    let mut c = LowCardinality::new(Nullable::new(FixedStr::new(1)));
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+    let mut c = LowCardinality::new(Str::new());
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+}
+
+#[test]
+fn lowcard_dictionary_index_out_of_range_is_corrupt() {
+    let bytes = lc_bytes(LC_FLAGS, &[b"a"], &[0, 1], 2);
+    let mut c = LowCardinality::new(Str::new());
+    assert!(matches!(
+        c.read(&mut Reader::new(&bytes), 2),
+        Err(DecodeError::Corrupt(m)) if m.contains("out of range")
+    ));
+}
+
+#[test]
+fn lowcard_valid_block_reads_and_writes_back() {
+    let bytes = lc_bytes(LC_FLAGS | 0x400, &[b"a", b"bc"], &[1, 0, 1], 3);
+    let mut c = LowCardinality::new(Str::new());
+    c.read(&mut Reader::new(&bytes), 3).unwrap();
+    assert_eq!(c.keys(), &[1, 0, 1]);
+    assert_eq!(c.get(0), b"bc");
+    assert_eq!(c.key(1), 0);
+    let mut w = Vec::new();
+    c.write(&mut w);
+    assert_eq!(w, lc_bytes(LC_FLAGS | 0x400, &[b"a", b"bc"], &[1, 0, 1], 3));
+}
+
+#[test]
+fn lowcard_u64_key_beyond_u32_is_corrupt() {
+    let keys = (u64::from(u32::MAX) + 1).to_le_bytes();
+    let bytes = lc_bytes(LC_FLAGS | 3, &[b"a"], &keys, 1);
+    let mut c = LowCardinality::new(Str::new());
+    assert!(matches!(
+        c.read(&mut Reader::new(&bytes), 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn lowcard_u64_and_u32_and_u16_keys_widen() {
+    for (kind, width) in [(1u64, 2usize), (2, 4), (3, 8)] {
+        let mut keys = Vec::new();
+        for k in [1u64, 0] {
+            keys.extend_from_slice(&k.to_le_bytes()[..width]);
+        }
+        let bytes = lc_bytes(LC_FLAGS | kind, &[b"a", b"b"], &keys, 2);
+        let mut c = LowCardinality::new(Str::new());
+        c.read(&mut Reader::new(&bytes), 2).unwrap();
+        assert_eq!(c.keys(), &[1, 0], "kind {kind}");
+    }
+}
+
+#[test]
+fn lowcard_unsupported_and_bad_headers() {
+    let mut c = LowCardinality::new(Str::new());
+    // NeedGlobalDictionary
+    let b = lc_bytes(LC_FLAGS | 0x100, &[b"a"], &[0], 1);
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::Unsupported(_))
+    ));
+    // no HasAdditionalKeys
+    let b = lc_bytes(0, &[b"a"], &[0], 1);
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::Unsupported(_))
+    ));
+    // key width code 4
+    let b = lc_bytes(LC_FLAGS | 4, &[b"a"], &[0], 1);
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+    // index count disagrees with the row count
+    let b = lc_bytes(LC_FLAGS, &[b"a"], &[0, 0], 2);
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+    // wrong keys version in the prefix
+    let v = 2u64.to_le_bytes();
+    assert!(matches!(
+        c.read_prefix(&mut Reader::new(&v)),
+        Err(DecodeError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn lowcard_huge_claims_do_not_allocate() {
+    let mut c = LowCardinality::new(Str::new());
+    let mut b = LC_FLAGS.to_le_bytes().to_vec();
+    b.extend_from_slice(&(u64::from(u32::MAX)).to_le_bytes());
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+    let mut b = LC_FLAGS.to_le_bytes().to_vec();
+    b.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+    assert!(matches!(
+        c.read(&mut Reader::new(&b), 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+    let bytes = lc_bytes(LC_FLAGS, &[b"a"], &[], 1 << 40);
+    assert!(c.read(&mut Reader::new(&bytes), 1 << 40).is_err());
+}
+
+#[test]
+fn lowcard_push_dedups_and_roundtrips() {
+    let mut c = LowCardinality::new(Str::new());
+    for s in ["b", "a", "b", "b", "c", "a"] {
+        c.push(s.as_bytes());
+    }
+    assert_eq!(c.keys(), &[0, 1, 0, 0, 2, 1]);
+    assert_eq!(c.dict().len(), 3);
+    assert_eq!(c.get(4), b"c");
+    let mut w = Vec::new();
+    c.write_prefix(&mut w);
+    c.write(&mut w);
+    let mut back = LowCardinality::new(Str::new());
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 6).unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert_eq!(back.keys(), c.keys());
+    // Pushing after a decode keeps deduplicating against the decoded dictionary.
+    back.push(b"c");
+    back.push(b"z");
+    assert_eq!(back.keys()[6..], [2, 3]);
+}
+
+#[test]
+fn lowcard_any_push_bytes_and_null() {
+    let ty = crate::codec::types::parse("LowCardinality(Nullable(String))").unwrap();
+    let AnyColumn::LowCardinality(mut c) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!("not LowCardinality")
+    };
+    assert!(c.push_bytes(b"a"));
+    assert!(c.push_null());
+    assert!(c.push_bytes(b"b"));
+    assert!(c.push_bytes(b"a"));
+    assert!(c.push_null());
+    // Key 0 is NULL; "a" and "b" follow it.
+    assert_eq!(c.keys(), &[1, 0, 2, 1, 0]);
+    assert_eq!(c.dict().len(), 3);
+    let mut w = Vec::new();
+    c.write_prefix(&mut w);
+    c.write(&mut w);
+    let AnyColumn::LowCardinality(mut back) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 5).unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert_eq!(back.keys(), c.keys());
+
+    // A non-Nullable dictionary takes bytes but no NULL.
+    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
+    let AnyColumn::LowCardinality(mut c) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    assert!(!c.push_null());
+    assert!(c.push_bytes(b"x"));
+    assert_eq!(c.keys(), &[0]);
+    // Nor does a dictionary of another type take bytes.
+    let ty = crate::codec::types::parse("LowCardinality(UInt8)").unwrap();
+    let AnyColumn::LowCardinality(mut c) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    assert!(!c.push_bytes(b"x"));
+    assert!(!c.push_null());
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn lowcard_key_width_follows_dictionary_size() {
+    for (n, kind) in [(1usize, 0u8), (255, 0), (256, 1), (65_535, 1), (65_536, 2)] {
+        let mut c = LowCardinality::new(Str::new());
+        for i in 0..n {
+            c.push(format!("{i}").as_bytes());
+        }
+        let mut w = Vec::new();
+        c.write(&mut w);
+        assert_eq!(w[0], kind, "{n} keys");
+    }
+}
+
+#[test]
+fn nullable_push_and_roundtrip() {
+    let mut c = Nullable::new(Num::<u64>::new());
+    c.push_with(|i| i.push(7));
+    c.push_null();
+    c.push_with(|i| i.push(9));
+    assert_eq!(
+        (c.len(), c.is_null(0), c.is_null(1), c.is_null(2)),
+        (3, false, true, false)
+    );
+    assert_eq!(c.inner().values(), &[7, 0, 9]);
+    let mut w = Vec::new();
+    c.write(&mut w);
+    assert_eq!(w[..3], [0, 1, 0]);
+    let mut back = Nullable::new(Num::<u64>::new());
+    back.read(&mut Reader::new(&w), 3).unwrap();
+    assert_eq!(back.inner().values(), c.inner().values());
+    assert!(back.is_null(1));
+    back.clear();
+    assert!(back.is_empty() && back.inner().is_empty());
+}
+
+#[test]
+fn nullable_short_input_needs_more() {
+    let mut c = Nullable::new(Num::<u64>::new());
+    assert!(matches!(
+        c.read(&mut Reader::new(&[0, 0, 0]), 4),
+        Err(DecodeError::NeedMore(_))
+    ));
+    assert!(matches!(
+        c.read(&mut Reader::new(&[0; 3]), 1 << 40),
+        Err(DecodeError::NeedMore(_))
+    ));
+}
+
+#[test]
+fn array_push_with_and_roundtrip() {
+    let mut a = Array::new(Str::new());
+    assert_eq!(a.push_with(|s| s.push(b"x")), 1);
+    assert_eq!(a.push_with(|_| {}), 0);
+    assert_eq!(
+        a.push_with(|s| {
+            s.push(b"y");
+            s.push(b"z");
+        }),
+        2
+    );
+    assert_eq!((a.range(0), a.range(1), a.range(2)), (0..1, 1..1, 1..3));
+    assert_eq!(a.inner().get(2), b"z");
+    let mut w = Vec::new();
+    a.write(&mut w);
+    let mut back = Array::new(Str::new());
+    back.read(&mut Reader::new(&w), 3).unwrap();
+    assert_eq!(back.range(2), 1..3);
+    assert_eq!(back.inner().len(), 3);
+}
+
+#[test]
+fn array_bad_offsets() {
+    let mut off = Vec::new();
+    for v in [2u64, 1] {
+        off.extend_from_slice(&v.to_le_bytes());
+    }
+    off.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    let mut a = Array::new(Num::<u8>::new());
+    assert!(matches!(
+        a.read(&mut Reader::new(&off), 2),
+        Err(DecodeError::Corrupt(_))
+    ));
+    // The offsets claim more inner rows than the input can hold.
+    let huge = (1u64 << 40).to_le_bytes();
+    assert!(matches!(
+        a.read(&mut Reader::new(&huge), 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+    assert!(matches!(
+        a.read(&mut Reader::new(&[]), usize::MAX),
+        Err(DecodeError::Corrupt(m)) if m.contains("overflows")
+    ));
+}
+
+#[test]
+fn nested_prefix_order_array_of_lowcard() {
+    // Array(LowCardinality(String)): the LC keys-version prefix comes before the offsets.
+    let ty = crate::codec::types::parse("Array(LowCardinality(String))").unwrap();
+    let mut c = AnyColumn::for_type(&ty).unwrap();
+    let mut bytes = 1u64.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&2u64.to_le_bytes()); // offsets: [2]
+    bytes.extend_from_slice(&lc_bytes(LC_FLAGS | 0x400, &[b"p", b"q"], &[1, 0], 2));
+    let mut r = Reader::new(&bytes);
+    c.read_prefix(&mut r).unwrap();
+    c.read(&mut r, 1).unwrap();
+    assert_eq!(r.remaining(), 0);
+    let mut w = Vec::new();
+    c.write_prefix(&mut w);
+    c.write(&mut w);
+    assert_eq!(w, bytes);
+}
+
+#[test]
+fn for_type_maps_and_rejects() {
+    use crate::codec::types::parse;
+    for (t, want) in [
+        ("Int8", "Num<i8>"),
+        ("Bool", "Num<u8>"),
+        ("Date", "Num<u16>"),
+        ("Decimal(9, 2)", "Num<i32>"),
+        ("Decimal(18, 2)", "Num<i64>"),
+        ("Decimal(38, 2)", "Num<i128>"),
+        ("DateTime64(3)", "Num<i64>"),
+        ("IPv4", "Num<u32>"),
+        ("UInt128", "Num<u128>"),
+        ("Int256", "Num<chconn::types::I256>"),
+        ("Decimal(39, 2)", "Num<chconn::types::I256>"),
+        ("IPv6", "FixedStr(16)"),
+        ("FixedString(5)", "FixedStr(5)"),
+        ("String", "Str"),
+        ("UUID", "Uuid"),
+    ] {
+        let ty = parse(t).unwrap();
+        let c = AnyColumn::for_type(&ty).unwrap();
+        assert_eq!(c.type_name(), want, "{t}");
+        assert!(c.accepts(&ty));
+    }
+    let ty = parse("Array(Nullable(String))").unwrap();
+    let c = AnyColumn::for_type(&ty).unwrap();
+    assert!(c.accepts(&ty));
+    assert!(!c.accepts(&parse("Array(String)").unwrap()));
+    let ty = parse("LowCardinality(Nullable(String))").unwrap();
+    assert!(AnyColumn::for_type(&ty).unwrap().accepts(&ty));
+    let ty = parse("Map(String, Nullable(UInt8))").unwrap();
+    let c = AnyColumn::for_type(&ty).unwrap();
+    assert_eq!(c.type_name(), "Map<Str, Nullable<Num<u8>>>");
+    assert!(c.accepts(&ty));
+    let ty = parse("Map(String, Tuple(a UInt8, b String))").unwrap();
+    let c = AnyColumn::for_type(&ty).unwrap();
+    assert_eq!(c.type_name(), "Map<Str, Tuple<Num<u8>, Str>>");
+    assert!(c.accepts(&ty));
+}
+
+#[test]
+fn column_set_impls() {
+    let mut a = Num::<u8>::new();
+    let mut b = Str::new();
+    a.push(1);
+    b.push(b"x");
+    {
+        let mut set = (&mut a, &mut b);
+        assert_eq!(set.count(), 2);
+        assert_eq!(set.get(1).len(), 1);
+        set.get_mut(0).clear();
+    }
+    assert!(a.is_empty());
+
+    let mut v = vec![AnyColumn::U8(Num::new()), AnyColumn::Str(Str::new())];
+    assert_eq!(ColumnSet::count(&v), 2);
+    assert_eq!(v.get(1).type_name(), "Str");
+    v.get_mut(0).clear();
+    assert_eq!(ColumnSet::count(&v[..]), 2);
+
+    let mut c = Uuid::new();
+    let mut dynv: Vec<&mut dyn Column> = vec![&mut a, &mut c];
+    assert_eq!(dynv.count(), 2);
+    assert_eq!(dynv.get(1).type_name(), "Uuid");
+    dynv.get_mut(0).clear();
+
+    let (mut c1, mut c2, mut c3, mut c4) = (
+        Num::<u8>::new(),
+        Num::<u8>::new(),
+        Num::<u8>::new(),
+        Num::<u8>::new(),
+    );
+    let t4 = (&mut c1, &mut c2, &mut c3, &mut c4);
+    assert_eq!(t4.count(), 4);
+    assert_eq!(t4.get(3).type_name(), "Num<u8>");
+}
+
+#[test]
+#[should_panic]
+fn column_set_out_of_range_panics() {
+    let mut a = Num::<u8>::new();
+    let _ = (&mut a,).get(1);
+}
+
+#[test]
+fn lowcard_nullable_push_default_roundtrips_as_null() {
+    let mut c = LowCardinality::new(Nullable::new(Str::new()));
+    c.push_default();
+    c.push_default();
+    assert_eq!((c.keys(), c.dict().len()), (&[0, 0][..], 1));
+    let mut w = Vec::new();
+    c.write_prefix(&mut w);
+    c.write(&mut w);
+    let mut back = LowCardinality::new(Nullable::new(Str::new()));
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 2).unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert!((0..2).all(|i| back.dict().is_null(back.key(i))));
+}
+
+#[test]
+fn lowcard_repeated_push_default_does_not_grow_dictionary() {
+    let mut c = LowCardinality::new(Str::new());
+    for _ in 0..5 {
+        c.push_default();
+    }
+    assert_eq!((c.keys(), c.dict().len()), (&[0; 5][..], 1));
+    assert_eq!(c.get(3), b"");
+}
+
+#[test]
+fn str_get_str_after_read() {
+    let rows: [&[u8]; 5] = [b"ab", "é€😀".as_bytes(), b"", &[0x80; 200], b"z"];
+    // All valid UTF-8 (short rows): whole-buffer path.
+    let mut src = Str::new();
+    rows.iter().take(3).for_each(|r| src.push(r));
+    src.push(b"z");
+    let mut w = Vec::new();
+    src.write(&mut w);
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&w), 4).unwrap();
+    let got: Vec<&str> = (0..4).map(|i| s.get_str(i).unwrap()).collect();
+    assert_eq!(got, ["ab", "é€😀", "", "z"]);
+    // Pushing after a read keeps the rows and still validates per row.
+    s.push(&[0xff]);
+    assert_eq!(s.get_str(1).unwrap(), "é€😀");
+    assert!(s.get_str(4).unwrap_err().to_string().contains("row 4"));
+    // An invalid row (and a two-byte length prefix) makes the buffer invalid:
+    // each row is checked on its own.
+    let mut src = Str::new();
+    rows.iter().for_each(|r| src.push(r));
+    let mut w = Vec::new();
+    src.write(&mut w);
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&w), 5).unwrap();
+    assert_eq!(s.get_str(1).unwrap(), "é€😀");
+    assert_eq!(s.get_str(4).unwrap(), "z");
+    assert!(s.get_str(3).unwrap_err().to_string().contains("row 3"));
+}
+
+#[test]
+fn str_failed_read_leaves_an_empty_column() {
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&[1, b'a']), 1).unwrap();
+    let mut w = vec![5];
+    w.extend_from_slice(b"hello");
+    w.extend_from_slice(&[3, b'x']); // row 1 is short
+    assert!(matches!(
+        s.read(&mut Reader::new(&w), 2),
+        Err(DecodeError::NeedMore(2))
+    ));
+    assert_eq!(s.len(), 0);
+    assert_eq!(s.iter().count(), 0);
+    // A corrupt length fails the same way.
+    s.read(&mut Reader::new(&[1, b'a']), 1).unwrap();
+    let mut bad = vec![0xff; 10];
+    bad.push(0x02);
+    assert!(matches!(
+        s.read(&mut Reader::new(&bad), 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+    assert_eq!(s.len(), 0);
+}
+
+#[test]
+fn str_valid_buffer_with_a_split_character() {
+    // `02 'a' C2 | 80 01 'x'x128`: the whole buffer is valid UTF-8 because
+    // the length `80 01` completes row 0's `C2`, but row 0 alone is not.
+    let mut w = vec![2, b'a', 0xc2, 0x80, 0x01];
+    w.extend_from_slice(&[b'x'; 128]);
+    assert!(std::str::from_utf8(&w).is_ok());
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&w), 2).unwrap();
+    assert!(matches!(s.data, string::Wire::Utf8(_)));
+    assert!(s.get_str(0).unwrap_err().to_string().contains("row 0"));
+    assert_eq!(s.get_str(1).unwrap(), "x".repeat(128));
+}
+
+/// A row of 128 bytes or more has a length prefix of two bytes, which is
+/// not UTF-8. Valid rows are still checked once, when the column is read,
+/// not on every `get_str`; invalid ones fail as before, and the column
+/// writes back the bytes it read.
+#[test]
+fn str_long_valid_rows_are_not_validated_per_lookup() {
+    let long = "é".repeat(1 << 19); // 1 MiB
+    let mut src = Str::new();
+    src.push(b"y");
+    src.push(long.as_bytes());
+    let mut w = Vec::new();
+    src.write(&mut w);
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&w), 2).unwrap();
+    string::VALIDATED.with(|n| n.set(0));
+    for _ in 0..1000 {
+        assert_eq!(s.get_str(1).unwrap().len(), long.len());
+    }
+    assert_eq!(s.get_str(0).unwrap(), "y");
+    let validated = string::VALIDATED.with(|n| n.get());
+    assert!(validated < long.len(), "{validated} bytes validated");
+    let mut back = Vec::new();
+    s.write(&mut back);
+    assert_eq!(back, w);
+    // Rows pushed after the read keep the bytes before them.
+    s.push(b"z");
+    src.push(b"z");
+    let (mut back, mut want) = (Vec::new(), Vec::new());
+    s.write(&mut back);
+    src.write(&mut want);
+    assert_eq!(back, want);
+    assert_eq!(s.get_str(1).unwrap(), long);
+
+    // An invalid row is reported as before.
+    let mut src = Str::new();
+    src.push(b"\xff");
+    src.push(long.as_bytes());
+    let mut w = Vec::new();
+    src.write(&mut w);
+    s.read(&mut Reader::new(&w), 2).unwrap();
+    assert_eq!(
+        s.get_str(0).unwrap_err().to_string(),
+        "corrupt data: row 0: String is not valid UTF-8: \
+         invalid utf-8 sequence of 1 bytes from index 0"
+    );
+    assert_eq!(s.get_str(1).unwrap(), long);
+
+    // A length written in more bytes than it needs (5 as `85 00`) comes
+    // back as it was.
+    let mut w = vec![0x85, 0x00];
+    w.extend_from_slice(b"hello");
+    w.extend_from_slice(&[0x80, 0x01]);
+    w.extend_from_slice(&[b'x'; 128]);
+    s.read(&mut Reader::new(&w), 2).unwrap();
+    assert_eq!(s.get_str(0).unwrap(), "hello");
+    let mut back = Vec::new();
+    s.write(&mut back);
+    assert_eq!(back, w);
+}
+
+/// The bytes put aside for masked length prefixes are kept from block to
+/// block, as the rest of the column's allocations are.
+#[test]
+fn str_masked_prefixes_reuse_their_allocation() {
+    let long = [b'x'; 200];
+    let block = |longs: usize| {
+        let mut src = Str::new();
+        (0..longs).for_each(|_| src.push(&long));
+        let mut w = Vec::new();
+        src.write(&mut w);
+        w
+    };
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&block(16)), 16).unwrap();
+    s.read(&mut Reader::new(&block(1)), 1).unwrap();
+    let string::Wire::Masked(_, prefixes) = &s.data else {
+        panic!("not masked")
+    };
+    assert_eq!(prefixes.len(), 2);
+    assert!(prefixes.capacity() >= 32, "{}", prefixes.capacity());
+
+    // Also when the column is cleared between reads, as one in a Nullable is.
+    let block = |longs: usize| {
+        let mut src = Nullable::new(Str::new());
+        (0..longs).for_each(|_| src.push_with(|s| s.push(&long)));
+        let mut w = Vec::new();
+        src.write(&mut w);
+        w
+    };
+    let mut n = Nullable::new(Str::new());
+    n.read(&mut Reader::new(&block(16)), 16).unwrap();
+    n.read(&mut Reader::new(&block(1)), 1).unwrap();
+    let string::Wire::Masked(_, prefixes) = &n.inner().data else {
+        panic!("not masked")
+    };
+    assert!(prefixes.capacity() >= 32, "{}", prefixes.capacity());
+    assert_eq!(n.inner().get(0), long);
+}
+
+/// Spans are `u32`: string data past 4 GiB is a limit error, raised from
+/// the length claim alone, before the body arrives or anything is reserved.
+#[test]
+fn str_span_overflow_is_limit() {
+    let mut w = Vec::new();
+    crate::codec::write::put_uvarint(&mut w, 3);
+    w.extend_from_slice(b"abc");
+    // Starts past the first row, so it ends past u32::MAX.
+    crate::codec::write::put_uvarint(&mut w, u64::from(u32::MAX));
+    w.extend_from_slice(b"short body");
+    let mut s = Str::new();
+    let e = s.read(&mut Reader::new(&w), 2).unwrap_err();
+    assert!(
+        matches!(e, DecodeError::Limit { max, .. } if max == u64::from(u32::MAX)),
+        "{e:?}"
+    );
+    assert_eq!((s.len(), s.data.capacity()), (0, 0));
+}
+
+/// Every prefix width: the spans `push` computes before writing match the
+/// bytes it writes.
+#[test]
+fn str_push_spans_match_prefix_widths() {
+    let mut s = Str::new();
+    let lens = [0, 1, 127, 128, 16_383, 16_384, 2_097_152];
+    for &n in &lens {
+        s.push(&vec![b'x'; n]);
+    }
+    for (i, &n) in lens.iter().enumerate() {
+        assert_eq!(s.get(i).len(), n);
+    }
+    let mut w = Vec::new();
+    s.write(&mut w);
+    let mut back = Str::new();
+    back.read(&mut Reader::new(&w), lens.len()).unwrap();
+    assert!(
+        lens.iter()
+            .enumerate()
+            .all(|(i, &n)| back.get(i).len() == n)
+    );
+}
+
+#[test]
+fn fixed_str_zero_is_usage() {
+    assert!(matches!(
+        AnyColumn::for_type(&ChType::FixedString(0)),
+        Err(Error::Usage(_))
+    ));
+    // Nested too: the check is on the element type.
+    let nested = ChType::Nullable(Box::new(ChType::FixedString(0)));
+    assert!(matches!(AnyColumn::for_type(&nested), Err(Error::Usage(_))));
+    assert!(AnyColumn::for_type(&ChType::FixedString(1)).is_ok());
+    assert!(std::panic::catch_unwind(|| FixedStr::new(0)).is_err());
+}
+
+#[test]
+fn wide_decimal_fixture() {
+    check_fixture("wide_decimal");
+}
+
+#[test]
+fn i256_display_parse_extremes() {
+    use crate::types::{I256, U256};
+    let min = "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
+    let max = "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+    let umax = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    for (v, s) in [(I256::MIN, min), (I256::MAX, max)] {
+        assert_eq!(v.to_string(), s);
+        assert_eq!(s.parse::<I256>().unwrap(), v);
+    }
+    assert_eq!(U256::MAX.to_string(), umax);
+    assert_eq!(umax.parse::<U256>().unwrap(), U256::MAX);
+    assert_eq!(I256::from(0).to_string(), "0");
+    assert_eq!(I256::from(-1).to_string(), "-1");
+    assert_eq!(I256::from(-1).0, [0xff; 32]);
+    assert_eq!("-0".parse::<I256>().unwrap(), I256::from(0));
+    assert_eq!(U256::from(u128::MAX).to_string(), u128::MAX.to_string());
+    assert_eq!(i128::try_from(I256::from(i128::MIN)), Ok(i128::MIN));
+    assert!(i128::try_from(I256::MAX).is_err());
+    assert!(
+        i128::try_from(
+            "170141183460469231731687303715884105728"
+                .parse::<I256>()
+                .unwrap()
+        )
+        .is_err()
+    );
+
+    // One past each end, junk and empty input.
+    assert!(
+        "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+            .parse::<I256>()
+            .is_err()
+    );
+    assert!(
+        "-57896044618658097711785492504343953926634992332820282019728792003956564819969"
+            .parse::<I256>()
+            .is_err()
+    );
+    assert!(
+        "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+            .parse::<U256>()
+            .is_err()
+    );
+    assert!("-1".parse::<U256>().is_err());
+    assert!("".parse::<I256>().is_err() && "-".parse::<I256>().is_err());
+    assert!("12a".parse::<U256>().is_err());
+
+    // Signed numeric order, not byte order.
+    let (neg, zero, one) = (I256::from(-1), I256::from(0), I256::from(1));
+    assert!(neg < zero && zero < one && I256::MIN < I256::MAX && I256::MIN < neg);
+    assert!(U256::from(1) < U256::MAX);
+}
+
+#[test]
+fn wide_serde_lengths() {
+    use crate::types::U256;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::{Error, SeqDeserializer};
+    let ok: Result<U256, Error> =
+        serde::Deserialize::deserialize(SeqDeserializer::new([7u8; 32].into_iter()));
+    assert_eq!(ok.unwrap(), U256([7; 32]));
+    for n in [31usize, 33] {
+        let r: Result<U256, Error> =
+            serde::Deserialize::deserialize(SeqDeserializer::new(vec![7u8; n].into_iter()));
+        assert!(r.is_err(), "{n}");
+        let r: Result<U256, Error> =
+            serde::Deserialize::deserialize(vec![7u8; n].as_slice().into_deserializer());
+        assert!(r.is_err(), "{n} bytes");
+    }
+}
+
+#[test]
+fn bf16_rounding() {
+    use crate::types::Bf16;
+    assert_eq!(Bf16::from_f32(1.0), Bf16(0x3f80));
+    assert_eq!(Bf16::from_f32(1.0).to_f32(), 1.0);
+    // The low 16 bits are dropped, never rounded.
+    assert_eq!(Bf16::from_f32(f32::from_bits(0x3f80_8000)), Bf16(0x3f80));
+    assert_eq!(Bf16::from_f32(f32::from_bits(0x3f80_8001)), Bf16(0x3f80));
+    assert_eq!(Bf16::from_f32(f32::from_bits(0x3f80_ffff)), Bf16(0x3f80));
+    assert_eq!(Bf16::from_f32(f32::from_bits(0x3f81_8000)), Bf16(0x3f81));
+    assert_eq!(Bf16::from_f32(1.1), Bf16(0x3f8c));
+    assert_eq!(Bf16(0x3f8c).to_f32(), 1.09375);
+    assert!(Bf16::from_f32(f32::NAN).to_f32().is_nan());
+    assert!(
+        Bf16::from_f32(f32::from_bits(0x7f80_0001))
+            .to_f32()
+            .is_nan()
+    );
+    assert_eq!(Bf16::from_f32(f32::INFINITY), Bf16(0x7f80));
+    assert_eq!(Bf16::from_f32(f32::NEG_INFINITY), Bf16(0xff80));
+    assert_eq!(Bf16::from_f32(f32::MAX), Bf16(0x7f7f));
+}
+
+#[test]
+fn time_interval_simple_aggregate_columns() {
+    use crate::codec::types::{IntervalKind, parse};
+    use crate::types::{Bf16, I256, U256};
+
+    let cases = [
+        ("Time", 4usize),
+        ("Time64(3)", 8),
+        ("IntervalDay", 8),
+        ("SimpleAggregateFunction(sum, UInt64)", 8),
+        ("SimpleAggregateFunction(max, Int256)", 32),
+        ("Int256", 32),
+        ("UInt256", 32),
+        ("BFloat16", 2),
+        ("Decimal(76, 20)", 32),
+        ("Decimal(39, 0)", 32),
+    ];
+    for (name, width) in cases {
+        let ty = parse(name).unwrap();
+        let mut col = AnyColumn::for_type(&ty).unwrap();
+        assert!(col.accepts(&ty), "{name}");
+        let bytes: Vec<u8> = (0..3 * width).map(|i| (i * 7 + 1) as u8).collect();
+        col.read(&mut Reader::new(&bytes), 3).unwrap();
+        assert_eq!(col.len(), 3, "{name}");
+        let mut out = Vec::new();
+        col.write(&mut out);
+        assert_eq!(out, bytes, "{name}");
+        assert_eq!(col.encoded_len(), bytes.len());
+    }
+    assert!(matches!(
+        AnyColumn::for_type(&ChType::Interval(IntervalKind::Year)),
+        Ok(AnyColumn::I64(_))
+    ));
+    assert!(matches!(
+        AnyColumn::for_type(&ChType::Time),
+        Ok(AnyColumn::I32(_))
+    ));
+
+    // A typed column encodes and decodes to the same values.
+    let mut c = Num::<I256>::new();
+    c.push(I256::from(-5));
+    c.push(I256::MIN);
+    let mut w = Vec::new();
+    c.write(&mut w);
+    let mut d = Num::<I256>::new();
+    d.read(&mut Reader::new(&w), 2).unwrap();
+    assert_eq!(d.values(), c.values());
+    let mut c = Num::<U256>::new();
+    c.push(U256::MAX);
+    let mut w = Vec::new();
+    c.write(&mut w);
+    let mut d = Num::<U256>::new();
+    d.read(&mut Reader::new(&w), 1).unwrap();
+    assert_eq!(d.values(), &[U256::MAX]);
+    let mut c = Num::<Bf16>::new();
+    c.push(Bf16::from_f32(1.5));
+    let mut w = Vec::new();
+    c.write(&mut w);
+    assert_eq!(w, [0xc0, 0x3f]);
+
+    // Schema checks see through SimpleAggregateFunction.
+    let saf = parse("SimpleAggregateFunction(sum, Int64)").unwrap();
+    assert!(Num::<i64>::new().accepts(&saf));
+    assert!(!Num::<i32>::new().accepts(&saf));
+    assert!(
+        AnyColumn::for_type(&parse("Array(SimpleAggregateFunction(sum, Int64))").unwrap())
+            .unwrap()
+            .accepts(&parse("Array(SimpleAggregateFunction(sum, Int64))").unwrap())
+    );
+    // Every typed column that accepts a type accepts it inside one.
+    let saf = |t: &str| parse(&format!("SimpleAggregateFunction(any, {t})")).unwrap();
+    let cols: [(&dyn Column, &str); 9] = [
+        (&Str::new(), "String"),
+        (&FixedStr::new(3), "FixedString(3)"),
+        (&FixedStr::new(16), "IPv6"),
+        (&Uuid::new(), "UUID"),
+        (&Nothing::new(), "Nothing"),
+        (&Nullable::new(Str::new()), "Nullable(String)"),
+        (&LowCardinality::new(Str::new()), "LowCardinality(String)"),
+        (
+            &Map::new(Str::new(), Num::<u8>::new()),
+            "Map(String, UInt8)",
+        ),
+        (&Array::new(Uuid::new()), "Array(UUID)"),
+    ];
+    for (c, t) in cols {
+        assert!(c.accepts(&parse(t).unwrap()), "{t}");
+        assert!(c.accepts(&saf(t)), "{t}");
+    }
+}
+
+#[test]
+fn time64_precision_is_bounded() {
+    assert!(matches!(
+        AnyColumn::for_type(&ChType::Time64(9)),
+        Ok(AnyColumn::I64(_))
+    ));
+    match AnyColumn::for_type(&ChType::Time64(10)) {
+        Err(Error::Unsupported(m)) => assert!(m.contains("Time64"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn nothing_roundtrip() {
+    let mut c = Nothing::new();
+    c.push();
+    c.push_default();
+    c.push();
+    assert_eq!(c.len(), 3);
+    let mut w = Vec::new();
+    c.write(&mut w);
+    assert_eq!(w, [0x30; 3]);
+    assert_eq!(c.encoded_len(), 3);
+
+    // Any placeholder byte is accepted on read.
+    let mut d = Nothing::new();
+    let mut r = Reader::new(&[0x30, 0, 0xff]);
+    d.read(&mut r, 3).unwrap();
+    assert_eq!(d.len(), 3);
+    d.truncate(1);
+    assert_eq!(d.len(), 1);
+    d.clear();
+    assert!(d.is_empty());
+
+    // Too few bytes, and a huge claim, fail without allocating.
+    assert!(matches!(
+        d.read(&mut Reader::new(&[0; 2]), 3),
+        Err(DecodeError::NeedMore(_))
+    ));
+    assert!(matches!(
+        d.read(&mut Reader::new(&[0; 4]), 1 << 40),
+        Err(DecodeError::NeedMore(_))
+    ));
+
+    assert!(c.accepts(&ChType::Nothing));
+    assert!(!c.accepts(&ChType::UInt8));
+    assert_eq!(c.type_name(), "Nothing");
+    for t in ["Nothing", "Nullable(Nothing)", "Array(Nothing)"] {
+        let t = crate::codec::types::parse(t).unwrap();
+        assert!(AnyColumn::for_type(&t).unwrap().accepts(&t), "{t}");
+    }
+}
+
+#[test]
+fn for_type_builds_json() {
+    use crate::codec::types::parse;
+    for t in [
+        "JSON",
+        "JSON(a UInt8)",
+        "Array(JSON)",
+        "Nullable(JSON)",
+        "JSON(max_dynamic_paths=3, max_dynamic_types=2, `a.b` Array(String), SKIP c, SKIP REGEXP 'x')",
+    ] {
+        let t = parse(t).unwrap();
+        let c = AnyColumn::for_type(&t).unwrap();
+        assert!(c.accepts(&t), "{t}");
+    }
+    let AnyColumn::Json(j) =
+        AnyColumn::for_type(&parse("JSON(b UInt8, a String)").unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(j.type_name(), "JSON(a String, b UInt8)");
+    assert!(!j.accepts(&parse("JSON(a String)").unwrap()));
+    assert!(!j.accepts(&parse("JSON(max_dynamic_paths=1, a String, b UInt8)").unwrap()));
+    // A typed path with no column is that type's error.
+    assert!(matches!(
+        AnyColumn::for_type(&parse("JSON(a Tuple())").unwrap()),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+fn variant_of(ty: &str) -> Variant {
+    match AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap() {
+        AnyColumn::Variant(v) => *v,
+        c => panic!("{ty}: {c:?}"),
+    }
+}
+
+/// Row `i` as `Type value`, or `NULL`.
+fn variant_cell(v: &Variant, i: usize) -> String {
+    let Some(d) = v.discriminator(i) else {
+        return "NULL".into();
+    };
+    let o = v.offset(i);
+    match v.variant(d) {
+        AnyColumn::I8(n) => format!("Int8 {}", n.values()[o]),
+        AnyColumn::U8(n) => format!("UInt8 {}", n.values()[o]),
+        AnyColumn::I64(n) => format!("Int64 {}", n.values()[o]),
+        AnyColumn::U64(n) => format!("UInt64 {}", n.values()[o]),
+        AnyColumn::Str(s) => format!("String {}", s.get_str(o).unwrap()),
+        AnyColumn::Array(a) => match a.inner() {
+            AnyColumn::U8(n) => format!("Array(UInt8) {:?}", &n.values()[a.range(o)]),
+            AnyColumn::LowCardinality(l) => {
+                let AnyColumn::Str(dict) = l.dict() else {
+                    panic!("dictionary {:?}", l.dict())
+                };
+                let items: Vec<_> = a
+                    .range(o)
+                    .map(|j| dict.get_str(l.key(j)).unwrap())
+                    .collect();
+                format!("Array(LowCardinality(String)) {items:?}")
+            }
+            c => panic!("array of {c:?}"),
+        },
+        AnyColumn::LowCardinality(l) => {
+            let AnyColumn::Str(dict) = l.dict() else {
+                panic!("dictionary {:?}", l.dict())
+            };
+            format!("LowCardinality(String) {}", dict.get_str(l.key(o)).unwrap())
+        }
+        c => panic!("no cell form for {c:?}"),
+    }
+}
+
+fn variant_cells(v: &Variant) -> Vec<String> {
+    (0..v.len()).map(|i| variant_cell(v, i)).collect()
+}
+
+#[test]
+fn variant_push_by_type_name() {
+    let mut v = variant_of("Variant(String, Int64, Array(UInt8))");
+    v.push("Int64", |c| {
+        let AnyColumn::I64(n) = c else { panic!() };
+        n.push(-2);
+        Ok(())
+    })
+    .unwrap();
+    v.push_null();
+    v.push("Array(UInt8)", |c| {
+        let AnyColumn::Array(a) = c else { panic!() };
+        a.push_with(|c| {
+            let AnyColumn::U8(n) = c else { panic!() };
+            n.push(1);
+            n.push(2);
+        });
+        Ok(())
+    })
+    .unwrap();
+    v.push("String", |c| {
+        let AnyColumn::Str(s) = c else { panic!() };
+        s.push_str("s");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        variant_cells(&v),
+        ["Int64 -2", "NULL", "Array(UInt8) [1, 2]", "String s"]
+    );
+    let ds: Vec<_> = (0..4).map(|i| v.discriminator(i)).collect();
+    assert_eq!(ds, [Some(1), None, Some(0), Some(2)]);
+
+    // An unknown member names the type; a failed or wrong push is rolled back.
+    let e = v.push("UInt8", |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(&e, Error::Usage(m) if m.contains("UInt8")),
+        "{e:?}"
+    );
+    let e = v
+        .push("Int64", |c| {
+            let AnyColumn::I64(n) = c else { panic!() };
+            n.push(7);
+            Err(Error::Usage("no".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(&e, Error::Usage(m) if m == "no"), "{e:?}");
+    let e = v.push("String", |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(&e, Error::Usage(m) if m.contains("from 1 to 1")),
+        "{e:?}"
+    );
+    let e = v
+        .push("Int64", |c| {
+            let AnyColumn::I64(n) = c else { panic!() };
+            n.push(7);
+            n.push(8);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::Usage(m) if m.contains("from 1 to 3")),
+        "{e:?}"
+    );
+    assert_eq!(v.len(), 4);
+    let lens: Vec<_> = (0..3).map(|d| v.variant(d).len()).collect();
+    assert_eq!(lens, [1, 1, 1]);
+    assert!(v.consistent());
+}
+
+#[test]
+fn variant_roundtrips_through_prefix_and_data() {
+    let ty = crate::codec::types::parse("Variant(String, Array(LowCardinality(String)))").unwrap();
+    let mut v = variant_of("Variant(String, Array(LowCardinality(String)))");
+    v.push("Array(LowCardinality(String))", |c| {
+        let AnyColumn::Array(a) = c else { panic!() };
+        a.push_with(|c| {
+            let AnyColumn::LowCardinality(l) = c else {
+                panic!()
+            };
+            for x in [b"a", b"a", b"b"] {
+                assert!(l.push_bytes(x));
+            }
+        });
+        Ok(())
+    })
+    .unwrap();
+    v.push("String", |c| {
+        let AnyColumn::Str(s) = c else { panic!() };
+        s.push_str("x");
+        Ok(())
+    })
+    .unwrap();
+    v.push_default();
+    let mut w = Vec::new();
+    v.write_prefix(&mut w);
+    v.write(&mut w);
+    // Basic discriminators mode, then the LowCardinality keys version.
+    assert_eq!(w[..16], [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(
+        v.encoded_len() >= w.len() - 16,
+        "{} vs {}",
+        v.encoded_len(),
+        w.len()
+    );
+    let AnyColumn::Variant(mut back) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 3).unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert_eq!(variant_cells(&back), variant_cells(&v));
+    assert_eq!(
+        variant_cells(&back),
+        [
+            r#"Array(LowCardinality(String)) ["a", "a", "b"]"#,
+            "String x",
+            "NULL"
+        ]
+    );
+    let AnyColumn::Array(a) = back.variant(0) else {
+        panic!()
+    };
+    let AnyColumn::LowCardinality(l) = a.inner() else {
+        panic!()
+    };
+    let AnyColumn::Str(dict) = l.dict() else {
+        panic!()
+    };
+    assert_eq!(l.keys(), &[0, 0, 1]);
+    assert_eq!(dict.iter().collect::<Vec<_>>(), [&b"a"[..], b"b"]);
+    assert!(back.accepts(&ty));
+    assert!(AnyColumn::Variant(back.clone()).accepts(&ty));
+    assert!(!back.accepts(&crate::codec::types::parse("Variant(String, Array(String))").unwrap()));
+    assert!(!back.accepts(&crate::codec::types::parse("Variant(String)").unwrap()));
+    assert!(!back.accepts(&ChType::String));
+    assert_eq!(back.type_name(), "Variant<Array<LowCardinality<Str>>, Str>");
+}
+
+#[test]
+fn variant_truncate_and_clear() {
+    let mut v = variant_of("Variant(UInt8, String)");
+    let u8_ = |x| {
+        move |c: &mut AnyColumn| {
+            let AnyColumn::U8(n) = c else { panic!() };
+            n.push(x);
+            Ok(())
+        }
+    };
+    let str_ = |x: &'static str| {
+        move |c: &mut AnyColumn| {
+            let AnyColumn::Str(s) = c else { panic!() };
+            s.push_str(x);
+            Ok(())
+        }
+    };
+    v.push("UInt8", u8_(1)).unwrap();
+    v.push("String", str_("a")).unwrap();
+    v.push_null();
+    v.push("String", str_("b")).unwrap();
+    assert_eq!(
+        (0..4).map(|i| v.offset(i)).collect::<Vec<_>>(),
+        [0, 0, 0, 1]
+    );
+    v.truncate(2);
+    assert_eq!(variant_cells(&v), ["UInt8 1", "String a"]);
+    assert_eq!((v.variant(0).len(), v.variant(1).len()), (1, 1));
+    // Truncating to the current length keeps every row and value.
+    v.truncate(2);
+    assert_eq!(variant_cells(&v), ["UInt8 1", "String a"]);
+    v.clear();
+    assert_eq!((v.len(), v.variant(0).len(), v.variant(1).len()), (0, 0, 0));
+}
+
+#[test]
+fn variant_read_offsets_and_inconsistent_member() {
+    let mut v = variant_of("Variant(UInt8)");
+    v.read(&mut Reader::new(&[0, 255, 0, 5, 6]), 3).unwrap();
+    assert!(v.consistent());
+    assert_eq!(variant_cells(&v), ["UInt8 5", "NULL", "UInt8 6"]);
+    assert_eq!((v.offset(0), v.offset(1), v.offset(2)), (0, 0, 1));
+
+    // A member that is inconsistent itself: a Tuple row with one element.
+    let mut v = variant_of("Variant(Tuple(UInt8, String))");
+    v.push("Tuple(UInt8, String)", |c| {
+        let AnyColumn::Tuple(t) = c else { panic!() };
+        let AnyColumn::U8(n) = &mut t.columns_mut()[0] else {
+            panic!()
+        };
+        n.push(1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!v.consistent());
+    v.truncate(0);
+    assert!(v.consistent());
+}
+
+#[test]
+fn variant_bad_discriminator_is_corrupt() {
+    let mut v = variant_of("Variant(UInt8)");
+    v.read(&mut Reader::new(&[0, 255, 9]), 2).unwrap();
+    assert!(matches!(
+        v.read(&mut Reader::new(&[1, 7]), 2),
+        Err(DecodeError::Corrupt(m)) if m.contains("discriminator 1")
+    ));
+    // The failed read leaves an empty column, not stale rows.
+    assert_eq!((v.len(), v.variant(0).len()), (0, 0));
+    assert!(v.consistent());
+    // Short input: the discriminators, then a member's rows.
+    assert!(matches!(
+        v.read(&mut Reader::new(&[0]), 2),
+        Err(DecodeError::NeedMore(1))
+    ));
+    assert!(matches!(
+        v.read(&mut Reader::new(&[0, 0, 7]), 2),
+        Err(DecodeError::NeedMore(1))
+    ));
+    let e = v
+        .read_prefix(&mut Reader::new(&1u64.to_le_bytes()))
+        .unwrap_err();
+    assert!(
+        matches!(&e, DecodeError::Unsupported(m)
+            if m == "compact Variant discriminators are not supported \
+                     (servers send the basic mode in Native)"),
+        "{e:?}"
+    );
+    assert!(matches!(Error::from(e), Error::Unsupported(_)));
+    assert!(matches!(
+        v.read_prefix(&mut Reader::new(&2u64.to_le_bytes())),
+        Err(DecodeError::Corrupt(_))
+    ));
+    assert!(matches!(
+        v.read_prefix(&mut Reader::new(&[0; 7])),
+        Err(DecodeError::NeedMore(1))
+    ));
+}
+
+/// Where `name`'s data starts in a Native block: just after its name and type.
+fn column_data_at(native: &[u8], name: &str, ty: &str) -> usize {
+    let mut head = Vec::new();
+    crate::codec::write::put_string(&mut head, name.as_bytes());
+    crate::codec::write::put_string(&mut head, ty.as_bytes());
+    let at = native.windows(head.len()).position(|w| w == head).unwrap();
+    at + head.len()
+}
+
+/// Reads column `name` of `rows` rows from the fixture; checks it ends where
+/// the column `next` begins (or the data ends) and writes back byte-exact.
+fn fixture_variant_column(
+    native: &[u8],
+    name: &str,
+    ty: &str,
+    next: Option<&str>,
+    rows: usize,
+) -> AnyColumn {
+    let start = column_data_at(native, name, ty);
+    let mut col = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+    let mut r = Reader::new(&native[start..]);
+    col.read_prefix(&mut r).unwrap();
+    col.read(&mut r, rows).unwrap();
+    let end = start + r.position();
+    match next {
+        Some(next) => {
+            let mut next_head = Vec::new();
+            crate::codec::write::put_string(&mut next_head, next.as_bytes());
+            assert!(
+                native[end..].starts_with(&next_head),
+                "{name} ends before {next}"
+            );
+        }
+        None => assert_eq!(end, native.len(), "{name} ends the data"),
+    }
+    assert_eq!(col.len(), rows);
+    assert!(col.consistent());
+    let mut w = Vec::new();
+    col.write_prefix(&mut w);
+    col.write(&mut w);
+    assert_eq!(w, native[start..end], "{name} re-encodes byte-exact");
+    col
+}
+
+#[test]
+fn variant_dynamic_json_fixture_variant() {
+    let native = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/native/variant_dynamic_json.native"),
+    )
+    .unwrap();
+    let v = fixture_variant_column(
+        &native,
+        "v",
+        "Variant(Array(UInt8), String, UInt64)",
+        Some("d"),
+        6,
+    );
+    let AnyColumn::Variant(v) = &v else { panic!() };
+    assert_eq!(
+        variant_cells(v),
+        [
+            "NULL",
+            "String hello",
+            "UInt64 18446744073709551615",
+            "Array(UInt8) [1, 2, 3]",
+            "UInt64 0",
+            "UInt64 0",
+        ]
+    );
+    let av = fixture_variant_column(&native, "av", "Array(Variant(Int8, String))", Some("td"), 6);
+    let AnyColumn::Array(av) = &av else { panic!() };
+    let AnyColumn::Variant(inner) = av.inner() else {
+        panic!()
+    };
+    let rows: Vec<Vec<String>> = (0..6)
+        .map(|i| av.range(i).map(|j| variant_cell(inner, j)).collect())
+        .collect();
+    let want: [&[&str]; 6] = [&[], &["String a", "NULL"], &["Int8 5"], &[], &[], &[]];
+    assert_eq!(rows, want);
+}
+
+fn read_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("testdata/native/{name}.native")),
+    )
+    .unwrap()
+}
+
+/// The server's `SELECT toUInt8(number) AS id, <'a' | 'b' | number * 1000 |
+/// NULL>::Variant(LowCardinality(String), UInt64) AS v FROM numbers(7)`.
+#[test]
+fn variant_lowcard_fixture() {
+    let native = read_fixture("variant_lowcard");
+    let v = fixture_variant_column(
+        &native,
+        "v",
+        "Variant(LowCardinality(String), UInt64)",
+        None,
+        7,
+    );
+    let AnyColumn::Variant(v) = &v else { panic!() };
+    assert_eq!(
+        variant_cells(v),
+        [
+            "LowCardinality(String) a",
+            "UInt64 1000",
+            "NULL",
+            "LowCardinality(String) b",
+            "UInt64 4000",
+            "NULL",
+            "LowCardinality(String) a",
+        ]
+    );
+}
+
+/// Decodes `block` (an `id` column, then the Variant `v`) whole, then fed to
+/// the stream decoder one byte at a time, with and without committing
+/// finished columns; both give the same rows.
+fn variant_block_byte_by_byte(block: &[u8], rows: usize) {
+    block_byte_by_byte(block, rows, |c| {
+        let AnyColumn::Variant(v) = c else { panic!() };
+        variant_cells(v)
+    });
+}
+
+/// Decodes `block` whole, then fed to the stream decoder one byte at a time,
+/// with and without committing finished columns; `cells` of column 1 must
+/// agree.
+fn block_byte_by_byte(block: &[u8], rows: usize, cells: fn(&AnyColumn) -> Vec<String>) {
+    use crate::codec::block::{BlockOpts, decode_block_any, decode_block_any_resume};
+    use crate::codec::stream::StreamDecoder;
+    const NATIVE: BlockOpts = BlockOpts {
+        revision: 0,
+        with_info: false,
+    };
+    let (mut whole, mut schema) = (Vec::new(), None);
+    assert_eq!(
+        decode_block_any(&mut Reader::new(block), NATIVE, &mut whole, &mut schema),
+        Ok(rows)
+    );
+    let want = cells(&whole[1]);
+
+    for commit in [false, true] {
+        let mut d = StreamDecoder::new();
+        let (mut cols, mut schema, mut partial) = (Vec::new(), None, None);
+        let mut got = None;
+        for b in block {
+            d.buffer_mut().extend_from_slice(&[*b]);
+            d.mark_idle();
+            if let Some(rows) = d
+                .try_decode(|r| {
+                    decode_block_any_resume(r, NATIVE, &mut cols, &mut schema, &mut partial)
+                })
+                .unwrap()
+            {
+                got = Some(rows);
+            }
+            if let (true, Some(p)) = (commit, partial.as_mut()) {
+                d.commit(p.commit());
+            }
+        }
+        assert_eq!(got, Some(rows), "commit {commit}");
+        assert!(d.buffer_mut().is_empty());
+        assert_eq!(cells(&cols[1]), want, "commit {commit}");
+    }
+}
+
+/// The `variant_dynamic_json` fixture's `id` and `v` columns as a block of
+/// their own, and the whole `variant_lowcard` fixture.
+#[test]
+fn variant_fixture_byte_by_byte() {
+    let native = read_fixture("variant_dynamic_json");
+    let mut end_head = Vec::new();
+    crate::codec::write::put_string(&mut end_head, b"d");
+    crate::codec::write::put_string(&mut end_head, b"Dynamic(max_types=2)");
+    let end = native
+        .windows(end_head.len())
+        .position(|w| w == end_head)
+        .unwrap();
+    assert_eq!(native[..2], [7, 6]);
+    let mut block = vec![2, 6];
+    block.extend_from_slice(&native[2..end]);
+    variant_block_byte_by_byte(&block, 6);
+
+    variant_block_byte_by_byte(&read_fixture("variant_lowcard"), 7);
+}
+
+// ---- Dynamic and shared values ----
+
+/// Row `i` of any column, for comparing; Variant and Dynamic rows carry
+/// their type, shared values are decoded.
+fn any_cell(c: &AnyColumn, i: usize) -> String {
+    let join = |v: Vec<String>| v.join(", ");
+    match c {
+        AnyColumn::I8(n) => n.values()[i].to_string(),
+        AnyColumn::U8(n) | AnyColumn::Bool(n) => n.values()[i].to_string(),
+        AnyColumn::I16(n) => n.values()[i].to_string(),
+        AnyColumn::U16(n) => n.values()[i].to_string(),
+        AnyColumn::I32(n) => n.values()[i].to_string(),
+        AnyColumn::U32(n) => n.values()[i].to_string(),
+        AnyColumn::I64(n) => n.values()[i].to_string(),
+        AnyColumn::U64(n) => n.values()[i].to_string(),
+        AnyColumn::F64(n) => n.values()[i].to_string(),
+        AnyColumn::Bf16(n) => n.values()[i].to_string(),
+        AnyColumn::Str(s) => String::from_utf8_lossy(s.get(i)).into_owned(),
+        AnyColumn::FixedStr(s) => String::from_utf8_lossy(s.get(i)).into_owned(),
+        AnyColumn::Nothing(_) => "NULL".into(),
+        AnyColumn::Nullable(n) if n.is_null(i) => "NULL".into(),
+        AnyColumn::Nullable(n) => any_cell(n.inner(), i),
+        AnyColumn::LowCardinality(l) => any_cell(l.dict(), l.key(i)),
+        AnyColumn::Array(a) => format!(
+            "[{}]",
+            join(a.range(i).map(|j| any_cell(a.inner(), j)).collect())
+        ),
+        AnyColumn::Map(m) => format!(
+            "{{{}}}",
+            join(
+                m.range(i)
+                    .map(|j| format!("{}: {}", any_cell(m.keys(), j), any_cell(m.values(), j)))
+                    .collect()
+            )
+        ),
+        AnyColumn::Tuple(t) => format!(
+            "({})",
+            join(t.columns().iter().map(|c| any_cell(c, i)).collect())
+        ),
+        AnyColumn::Variant(v) => match v.discriminator(i) {
+            None => "NULL".into(),
+            Some(d) => format!(
+                "{} {}",
+                v.names()[usize::from(d)],
+                any_cell(v.variant(d), v.offset(i))
+            ),
+        },
+        AnyColumn::Dynamic(d) => dyn_cell(d, i),
+        AnyColumn::Json(j) => json_cell(j, i),
+        c => panic!("no cell form for {c:?}"),
+    }
+}
+
+fn dyn_cell(d: &Dynamic, i: usize) -> String {
+    match d.get(i) {
+        DynValue::Null => "NULL".into(),
+        DynValue::Typed { ty, col, row } => format!("{ty} {}", any_cell(col, row)),
+        DynValue::Shared(b) => {
+            let (ty, col) = decode_shared(b).unwrap();
+            assert_eq!(col.len(), 1);
+            format!("{ty} {}", any_cell(&col, 0))
+        }
+    }
+}
+
+fn dyn_cells(c: &AnyColumn) -> Vec<String> {
+    let AnyColumn::Dynamic(d) = c else {
+        panic!("not a Dynamic: {c:?}")
+    };
+    (0..d.len()).map(|i| dyn_cell(d, i)).collect()
+}
+
+fn dynamic_of(ty: &str) -> Dynamic {
+    match AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap() {
+        AnyColumn::Dynamic(d) => *d,
+        c => panic!("{ty}: {c:?}"),
+    }
+}
+
+/// Writes prefix and data, reads them back into a new column of `ty`.
+fn dyn_roundtrip(d: &Dynamic, ty: &str) -> (Vec<u8>, Dynamic) {
+    let mut w = Vec::new();
+    d.write_prefix(&mut w);
+    d.write(&mut w);
+    let mut out = dynamic_of(ty);
+    let mut r = Reader::new(&w);
+    out.read_prefix(&mut r).unwrap();
+    out.read(&mut r, d.len()).unwrap();
+    assert_eq!(r.remaining(), 0);
+    (w, out)
+}
+
+fn le64(n: u64) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn wire_str(s: &[u8]) -> Vec<u8> {
+    let mut w = Vec::new();
+    crate::codec::write::put_string(&mut w, s);
+    w
+}
+
+/// Reads prefix and `rows` rows of `bytes` into a Dynamic of `ty`.
+fn read_dynamic(ty: &str, bytes: &[u8], rows: usize) -> Result<Dynamic, DecodeError> {
+    let mut d = dynamic_of(ty);
+    let mut r = Reader::new(bytes);
+    d.read_prefix(&mut r)?;
+    d.read(&mut r, rows)?;
+    assert_eq!(r.remaining(), 0, "all of the input read");
+    Ok(d)
+}
+
+#[test]
+fn dynamic_push_adds_a_member_per_type_in_server_order() {
+    let mut d = dynamic_of("Dynamic");
+    let s = |v: &'static str| {
+        move |c: &mut AnyColumn| {
+            let AnyColumn::Str(s) = c else { panic!() };
+            s.push_str(v);
+            Ok(())
+        }
+    };
+    d.push("String", s("a")).unwrap();
+    d.push("Int64", |c| {
+        let AnyColumn::I64(n) = c else { panic!() };
+        n.push(1);
+        Ok(())
+    })
+    .unwrap();
+    d.push_null();
+    d.push("Array(Nullable(Int8))", |c| {
+        let AnyColumn::Array(a) = c else { panic!() };
+        a.push_with(|inner| {
+            let AnyColumn::Nullable(n) = inner else {
+                panic!()
+            };
+            n.push_null();
+            n.push_with(|v| {
+                let AnyColumn::I8(v) = v else { panic!() };
+                v.push(1);
+            });
+        });
+        Ok(())
+    })
+    .unwrap();
+    // Any spelling the parser reads finds the member.
+    d.push("String", s("b")).unwrap();
+    d.push(" String ", s("c")).unwrap();
+    let want = [
+        "String a",
+        "Int64 1",
+        "NULL",
+        "Array(Nullable(Int8)) [NULL, 1]",
+        "String b",
+        "String c",
+    ];
+    let cells = |d: &Dynamic| -> Vec<String> { (0..d.len()).map(|i| dyn_cell(d, i)).collect() };
+    assert_eq!(cells(&d), want);
+    assert!(d.consistent());
+
+    // Types it cannot hold, and a failing or miscounting `f`, change nothing.
+    for t in ["NoSuchType", "SharedVariant"] {
+        assert!(
+            matches!(d.push(t, |_| Ok(())), Err(Error::Unsupported(_))),
+            "{t}"
+        );
+    }
+    for t in [
+        "Nullable(Int32)",
+        "LowCardinality(Nullable(String))",
+        "Variant(String)",
+        "Dynamic",
+        "Nothing",
+        "Array(",
+    ] {
+        assert!(
+            matches!(d.push(t, |_| Ok(())), Err(Error::Usage(m)) if m.contains("Dynamic cannot hold")),
+            "{t}"
+        );
+    }
+    assert!(matches!(
+        d.push("UInt8", |_| Err(Error::Usage("no".into()))),
+        Err(Error::Usage(m)) if m == "no"
+    ));
+    assert!(matches!(d.push("UInt8", |_| Ok(())), Err(Error::Usage(_))));
+    assert!(matches!(d.push("String", |_| Ok(())), Err(Error::Usage(_))));
+    assert_eq!(cells(&d), want);
+    assert!(d.consistent());
+
+    let (bytes, out) = dyn_roundtrip(&d, "Dynamic");
+    assert_eq!(cells(&out), want);
+    // V1, max_types and count both 3 (as the server writes them), the types
+    // in the server's order, Variant's mode.
+    let mut prefix = le64(1);
+    prefix.extend([3, 3]);
+    for t in ["Array(Nullable(Int8))", "Int64", "String"] {
+        prefix.extend(wire_str(t.as_bytes()));
+    }
+    prefix.extend(le64(0));
+    assert_eq!(bytes[..prefix.len()], prefix);
+    // Discriminators: SharedVariant sorts between Int64 and String.
+    assert_eq!(bytes[prefix.len()..prefix.len() + 6], [3, 1, 255, 0, 3, 3]);
+    assert_eq!(out.type_name(), "Dynamic");
+    assert!(out.accepts(&ChType::Dynamic { max_types: None }));
+    assert!(out.accepts(&ChType::Dynamic {
+        max_types: Some(32)
+    }));
+    assert!(!out.accepts(&ChType::Dynamic { max_types: Some(3) }));
+
+    // After clear the type list starts over; a truncate drops emptied types.
+    d.clear();
+    d.push("Int64", |c| {
+        let AnyColumn::I64(n) = c else { panic!() };
+        n.push(7);
+        Ok(())
+    })
+    .unwrap();
+    d.push("String", s("x")).unwrap();
+    d.truncate(1);
+    let (bytes, out) = dyn_roundtrip(&d, "Dynamic");
+    assert_eq!(cells(&out), ["Int64 7"]);
+    let mut prefix = le64(1);
+    prefix.extend([1, 1]);
+    prefix.extend(wire_str(b"Int64"));
+    assert!(bytes.starts_with(&prefix), "{bytes:?}");
+}
+
+/// A block may hold more types than `max_types` (the server moves the rest
+/// to the shared variant), up to the 254 its discriminators can name.
+#[test]
+fn dynamic_push_past_max_types() {
+    let mut d = dynamic_of("Dynamic(max_types=1)");
+    let int = |v: i64| {
+        move |c: &mut AnyColumn| {
+            let AnyColumn::I64(n) = c else { panic!() };
+            n.push(v);
+            Ok(())
+        }
+    };
+    d.push("Int64", int(1)).unwrap();
+    d.push("String", |c| {
+        let AnyColumn::Str(s) = c else { panic!() };
+        s.push_str("x");
+        Ok(())
+    })
+    .unwrap();
+    d.push("Int64", int(2)).unwrap();
+    assert_eq!(d.type_name(), "Dynamic(max_types=1)");
+    let (bytes, out) = dyn_roundtrip(&d, "Dynamic(max_types=1)");
+    assert_eq!(
+        (0..out.len())
+            .map(|i| dyn_cell(&out, i))
+            .collect::<Vec<_>>(),
+        ["Int64 1", "String x", "Int64 2"]
+    );
+    assert_eq!(bytes[8..10], [2, 2]);
+
+    let mut d = dynamic_of("Dynamic(max_types=0)");
+    d.push("Int64", int(1)).unwrap();
+    d.push_null();
+    assert_eq!(dyn_roundtrip(&d, "Dynamic(max_types=0)").0[8..10], [1, 1]);
+
+    let mut d = dynamic_of("Dynamic");
+    let fixed = |n: usize| {
+        move |c: &mut AnyColumn| {
+            let AnyColumn::FixedStr(s) = c else { panic!() };
+            s.push(&vec![b'a'; n]);
+            Ok(())
+        }
+    };
+    for n in 1..=254 {
+        d.push(&format!("FixedString({n})"), fixed(n)).unwrap();
+    }
+    let e = d.push("FixedString(255)", fixed(255)).unwrap_err();
+    assert!(
+        matches!(&e, Error::Usage(m) if m.contains("at most 254 types")),
+        "{e}"
+    );
+    assert_eq!(d.len(), 254);
+    assert!(d.consistent());
+}
+
+#[test]
+fn dynamic_reads_v2_and_rejects_flattened() {
+    // Variant(Int8, SharedVariant): rows Int8 -2, then NULL.
+    let mut v2 = le64(2);
+    v2.push(1);
+    v2.extend(wire_str(b"Int8"));
+    v2.extend(le64(0));
+    v2.extend([0, 255, 0xfe]);
+    let d = read_dynamic("Dynamic", &v2, 2).unwrap();
+    assert_eq!(
+        (0..2).map(|i| dyn_cell(&d, i)).collect::<Vec<_>>(),
+        ["Int8 -2", "NULL"]
+    );
+    // Written back as V1.
+    let (bytes, _) = dyn_roundtrip(&d, "Dynamic");
+    assert_eq!(bytes[..10], [1, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+
+    let mut d = dynamic_of("Dynamic");
+    let e = d.read_prefix(&mut Reader::new(&le64(3))).unwrap_err();
+    assert!(
+        matches!(&e, DecodeError::Unsupported(m)
+            if m.contains("output_format_native_use_flattened_dynamic_and_json_serialization")),
+        "{e:?}"
+    );
+    assert!(matches!(Error::from(e), Error::Unsupported(_)));
+    assert!(matches!(
+        d.read_prefix(&mut Reader::new(&le64(4))),
+        Err(DecodeError::Corrupt(_))
+    ));
+}
+
+/// A V1 Dynamic of no types of its own: every row is in the shared variant.
+fn all_shared(values: &[Vec<u8>]) -> Vec<u8> {
+    let mut w = le64(1);
+    w.extend([0, 0]);
+    w.extend(le64(0));
+    w.extend(std::iter::repeat_n(0, values.len()));
+    for v in values {
+        w.extend(wire_str(v));
+    }
+    w
+}
+
+#[test]
+fn dynamic_reads_values_from_the_shared_variant() {
+    let s = |v: &[u8]| wire_str(v);
+    let cat = |parts: &[&[u8]]| parts.concat();
+    let values: Vec<Vec<u8>> = vec![
+        cat(&[&[0x0a], &[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]]),
+        cat(&[&[0x15], &s(b"hi")]),
+        vec![0x1e, 0x23, 0x09, 2, 0, 5, 0, 0, 0, 1],
+        cat(&[
+            &[0x2c],
+            &s(b"Point"),
+            &1.5f64.to_le_bytes(),
+            &0f64.to_le_bytes(),
+        ]),
+        cat(&[&[0x17, 1], &s(b"a"), &[0xff, 0xff]]),
+        cat(&[&[0x12], &s(b"UTC"), &[1, 0, 0, 0]]),
+        vec![0x22, 0x06, 3, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x2a, 2, 0x09, 0x15, 0, 7, 0, 0, 0],
+        // Variant members given out of order still find their values.
+        cat(&[&[0x2a, 2, 0x15, 0x09, 0], &s(b"q")]),
+        cat(&[&[0x20, 2], &s(b"x"), &[0x01], &s(b"y"), &[0x2d, 9, 1]]),
+        cat(&[&[0x27, 0x15, 0x02, 1], &s(b"k"), &[4, 0]]),
+        vec![0x16, 2, 0x61, 0x62],
+        vec![0x19, 9, 2, 0x83, 0xff, 0xff, 0xff],
+        cat(&[&[0x26, 0x23, 0x15, 0], &s(b"lc")]),
+        vec![0x26, 0x23, 0x15, 1],
+        cat(&[&[0x1e, 0x26, 0x15, 2], &s(b"a"), &s(b"b")]),
+        cat(&[&[0x2f, 1], &s(b"n"), &[0x01, 2, 3, 4]]),
+        vec![0x1e, 0x00, 3],
+        cat(&[&[0x2b, 0x20, 0x15], &s(b"in")]),
+        vec![0x32, 0xff, 0xff, 0xff, 0xff],
+        vec![0x34, 3, 5, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x31, 0x80, 0x3f],
+        vec![0x00],
+    ];
+    let d = read_dynamic("Dynamic(max_types=0)", &all_shared(&values), values.len()).unwrap();
+    let got: Vec<String> = (0..d.len()).map(|i| dyn_cell(&d, i)).collect();
+    assert_eq!(
+        got,
+        [
+            "Int64 -2",
+            "String hi",
+            "Array(Nullable(Int32)) [5, NULL]",
+            "Point (1.5, 0)",
+            "Enum8('a' = -1) -1",
+            "DateTime('UTC') 1",
+            "IntervalDay 3",
+            "Variant(Int32, String) Int32 7",
+            "Variant(String, Int32) String q",
+            "Tuple(x UInt8, y Bool) (9, 1)",
+            "Map(String, UInt16) {k: 4}",
+            "FixedString(2) ab",
+            "Decimal(9, 2) -125",
+            "LowCardinality(Nullable(String)) lc",
+            "LowCardinality(Nullable(String)) NULL",
+            "Array(LowCardinality(String)) [a, b]",
+            "Array(Tuple(n UInt8)) [(3), (4)]",
+            "Array(Nothing) [NULL, NULL, NULL]",
+            "Dynamic String in",
+            "Time -1",
+            "Time64(3) 5",
+            "BFloat16 1",
+            "Nothing NULL",
+        ]
+    );
+    // Shared values are read back unchanged.
+    let (bytes, _) = dyn_roundtrip(&d, "Dynamic(max_types=0)");
+    assert_eq!(bytes, all_shared(&values));
+}
+
+#[test]
+fn shared_value_unknown_type_is_unsupported() {
+    let unsupported = |b: &[u8], name: &str| {
+        let e = decode_shared(b).unwrap_err();
+        assert!(
+            matches!(&e, Error::Unsupported(m) if m.contains(name)),
+            "{b:?}: {e}"
+        );
+    };
+    unsupported(&[0x25, 0], "AggregateFunction");
+    unsupported(&[0x2e, 0], "SimpleAggregateFunction");
+    unsupported(&[0x21], "Set");
+    unsupported(&[0x24], "Function");
+    unsupported(&[0x36, 0x0d, 4], "binary type 0x36");
+    unsupported(&[0x33], "binary type 0x33");
+    unsupported(&[0xff], "binary type 0xff");
+    unsupported(&[0x1e, 0x1f, 0, 0], "Tuple()");
+    let mut custom = vec![0x2c];
+    custom.extend(wire_str(b"Foo(1)"));
+    unsupported(&custom, "Foo(1)");
+    // A JSON path of a type with no column.
+    unsupported(
+        &[0x30, 0, 0x80, 0x08, 0x20, 0, 0, 0, 1, 1, b'a', 0x25, 0],
+        "AggregateFunction",
+    );
+    // A Dynamic type is named with its max_types unless it is the default.
+    for (bytes, name) in [
+        (&[0x1e, 0x2b, 0x20, 0][..], "Array(Dynamic)"),
+        (&[0x1e, 0x2b, 0x05, 0][..], "Array(Dynamic(max_types=5))"),
+    ] {
+        let (t, col) = decode_shared(bytes).unwrap();
+        assert_eq!(t.to_string(), name);
+        assert_eq!(any_cell(&col, 0), "[]");
+    }
+}
+
+/// A precision or scale the server never sends is an error, as in a type name.
+#[test]
+fn shared_value_precision_and_scale_out_of_range_are_corrupt() {
+    for b in [
+        &[0x13, 10][..],                  // DateTime64(10)
+        &[0x14, 10, 3, b'U', b'T', b'C'], // DateTime64(10, 'UTC')
+        &[0x34, 10],                      // Time64(10)
+        &[0x19, 0, 0],                    // Decimal32 of no digits
+        &[0x19, 10, 0],                   // Decimal32 of 10 digits
+        &[0x1a, 12, 13],                  // scale past precision
+        &[0x1c, 77, 0],                   // Decimal256 of 77 digits
+        &[0x1a, 9, 2],                    // Decimal64 of 9 digits, a Decimal32's
+        &[0x1b, 18, 2],                   // Decimal128 of 18 digits
+        &[0x1c, 38, 2],                   // Decimal256 of 38 digits
+    ] {
+        let e = decode_shared(b).unwrap_err();
+        assert!(
+            matches!(&e, Error::Corrupt(m) if m.contains("invalid binary type")),
+            "{b:?}: {e}"
+        );
+    }
+}
+
+/// A FixedString wider than the server allows (0xFFFFFF) is an error, not a
+/// panic or an allocation of its width.
+#[test]
+fn shared_value_fixed_string_too_wide_is_an_error() {
+    use crate::codec::write::{put_string, put_uvarint};
+    for n in [1u64 << 63, 1 << 40, 0x0100_0000] {
+        for tags in [&[0x23, 0x16][..], &[0x26, 0x23, 0x16]] {
+            // Nullable(FixedString(n)) and LowCardinality(Nullable(..)): NULL.
+            let mut b = tags.to_vec();
+            put_uvarint(&mut b, n);
+            b.push(1);
+            let e = decode_shared(&b).unwrap_err();
+            assert!(matches!(e, Error::Limit { .. }), "{n}: {e}");
+        }
+        // The same type by name.
+        let mut b = vec![0x2c];
+        put_string(&mut b, format!("Nullable(FixedString({n}))").as_bytes());
+        b.push(1);
+        let e = decode_shared(&b).unwrap_err();
+        assert!(matches!(e, Error::Limit { .. }), "{n}: {e}");
+    }
+    let mut b = vec![0x16];
+    put_uvarint(&mut b, 0xFF_FFFF);
+    assert!(matches!(
+        decode_shared(&b),
+        Err(Error::Corrupt(m)) if m.contains("truncated")
+    ));
+}
+
+#[test]
+fn shared_value_hostile_input_is_an_error() {
+    let corrupt = |b: &[u8]| {
+        let e = decode_shared(b).unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{b:?}: {e}");
+    };
+    let huge = [0x80, 0x80, 0x80, 0x80, 0x80, 0x20]; // 2^40
+    corrupt(&[]);
+    corrupt(&[0x0a, 1]); // Int64 of one byte
+    corrupt(&[0x07, 1, 2]); // bytes after the value
+    corrupt(&[0x1e, 0x07, 5, 1]); // 5 elements, 1 byte
+    corrupt(&[&[0x1e, 0x00][..], &huge].concat()); // Array(Nothing)
+    corrupt(&[&[0x27, 0x00, 0x00][..], &huge].concat()); // Map(Nothing, Nothing)
+    corrupt(&[&[0x15][..], &huge].concat()); // a String longer than the value
+    corrupt(&[&[0x17][..], &huge].concat()); // Enum8 values
+    corrupt(&[&[0x1f][..], &huge].concat()); // Tuple elements
+    corrupt(&[0x2a, 1, 0x07, 1]); // Variant discriminator past its members
+    corrupt(&[0x22, 11, 0, 0, 0, 0, 0, 0, 0, 0]); // Interval kind
+    corrupt(&[0x2b, 255]); // Dynamic(max_types=255)
+    corrupt(&[0x2b, 0x20, 0x15, 5, b'a']); // a short value inside a Dynamic
+    assert!(matches!(
+        decode_shared(&[0x1e, 0x00, 3]),
+        Ok((ChType::Array(_), _))
+    ));
+
+    // Nesting past 32, in the type and through Dynamic values, is a Limit.
+    let limit = |b: &[u8]| {
+        let e = decode_shared(b).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::Limit {
+                    what: "type nesting depth",
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    };
+    let mut deep = vec![0x1e; 40];
+    deep.extend([0x07, 0]);
+    limit(&deep);
+    let mut deep: Vec<u8> = std::iter::repeat_n([0x2b, 0x20], 40).flatten().collect();
+    deep.extend([0x07, 1]);
+    limit(&deep);
+    let mut deep: Vec<u8> = vec![0x2c];
+    let name = format!("{}UInt8{}", "Array(".repeat(40), ")".repeat(40));
+    deep.extend(wire_str(name.as_bytes()));
+    limit(&deep);
+}
+
+#[test]
+fn dynamic_hostile_prefix_is_an_error() {
+    let v1 = |max: u8, names: &[&[u8]]| {
+        let mut w = le64(1);
+        w.push(max);
+        w.push(names.len() as u8);
+        for n in names {
+            w.extend(wire_str(n));
+        }
+        w.extend(le64(0));
+        w
+    };
+    let read = |b: &[u8]| {
+        let mut d = dynamic_of("Dynamic");
+        d.read_prefix(&mut Reader::new(b))
+    };
+    // max_types past the server's 254, or fewer than the types listed.
+    let mut w = le64(1);
+    w.extend([0xff, 0x01, 0]);
+    assert!(matches!(read(&w), Err(DecodeError::Limit { .. })));
+    assert!(matches!(
+        read(&v1(1, &[b"Int8", b"String"])),
+        Err(DecodeError::Corrupt(m)) if m.contains("more than its max_types")
+    ));
+    let mut w = le64(2);
+    w.extend([0xff, 0x01]);
+    assert!(matches!(read(&w), Err(DecodeError::Corrupt(_))));
+    // A name longer than the type parser takes, or nested past 32.
+    let mut w = le64(1);
+    w.extend([2, 1]);
+    w.extend([0x80, 0x80, 0x80, 0x80, 0x80, 0x20]);
+    assert!(matches!(
+        read(&w),
+        Err(DecodeError::Limit {
+            what: "type string length",
+            ..
+        })
+    ));
+    let deep = format!("{}UInt8{}", "Array(".repeat(40), ")".repeat(40));
+    assert!(matches!(
+        read(&v1(1, &[deep.as_bytes()])),
+        Err(DecodeError::Limit {
+            what: "type nesting depth",
+            ..
+        })
+    ));
+    assert!(matches!(
+        read(&v1(2, &[b"Int8", b"Int8"])),
+        Err(DecodeError::Corrupt(m)) if m.contains("twice")
+    ));
+    assert!(matches!(
+        read(&v1(1, &[b"Tuple()"])),
+        Err(DecodeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        read(&v1(1, &[b"Int8("])),
+        Err(DecodeError::Corrupt(_))
+    ));
+    // Short input while streaming is NeedMore, at every cut.
+    let full = v1(2, &[b"Int8", b"String"]);
+    for cut in 0..full.len() {
+        assert!(
+            matches!(read(&full[..cut]), Err(DecodeError::NeedMore(_))),
+            "cut {cut}"
+        );
+    }
+    assert_eq!(read(&full), Ok(()));
+    // A shared variant cell cut short is NeedMore; a discriminator past the
+    // members is Corrupt.
+    let values = vec![vec![0x15, 2, b'h', b'i']];
+    let block = all_shared(&values);
+    for cut in 0..block.len() {
+        assert!(
+            matches!(
+                read_dynamic("Dynamic(max_types=0)", &block[..cut], 1),
+                Err(DecodeError::NeedMore(_))
+            ),
+            "cut {cut}"
+        );
+    }
+    let mut bad = block.clone();
+    bad[18] = 1;
+    assert!(matches!(
+        read_dynamic("Dynamic(max_types=0)", &bad, 1),
+        Err(DecodeError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn dynamic_types_change_between_blocks() {
+    // Block A: Int64 1, String x, NULL.
+    let mut a = le64(1);
+    a.extend([2, 2]);
+    a.extend(wire_str(b"Int64"));
+    a.extend(wire_str(b"String"));
+    a.extend(le64(0));
+    a.extend([0, 2, 255]); // Int64, SharedVariant, String
+    a.extend(le64(1));
+    a.extend(wire_str(b"x"));
+    // Block B: Float64 2.5, shared String z, Array(UInt8) [1, 2], NULL.
+    let mut b = le64(1);
+    b.extend([2, 2]);
+    b.extend(wire_str(b"Array(UInt8)"));
+    b.extend(wire_str(b"Float64"));
+    b.extend(le64(0));
+    b.extend([1, 2, 0, 255]); // Array(UInt8), Float64, SharedVariant
+    b.extend(le64(2));
+    b.extend([1, 2]);
+    b.extend(2.5f64.to_le_bytes());
+    b.extend(wire_str(&[0x15, 1, b'z']));
+
+    let mut d = dynamic_of("Dynamic");
+    let encode = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let cells = |d: &Dynamic| (0..d.len()).map(|i| dyn_cell(d, i)).collect::<Vec<_>>();
+    for (bytes, rows, want) in [
+        (&a, 3, &["Int64 1", "String x", "NULL"][..]),
+        (
+            &b,
+            4,
+            &["Float64 2.5", "String z", "Array(UInt8) [1, 2]", "NULL"][..],
+        ),
+        (&a, 3, &["Int64 1", "String x", "NULL"][..]),
+    ] {
+        let mut r = Reader::new(bytes);
+        d.read_prefix(&mut r).unwrap();
+        d.read(&mut r, rows).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(cells(&d), want);
+        assert!(d.consistent());
+        // Nothing of the block before: the same bytes back.
+        assert_eq!(encode(&d), *bytes);
+    }
+}
+
+/// The server's `shared_json_dynamic` fixture: Dynamic(max_types=0) columns
+/// whose values are all in the shared variant.
+#[test]
+fn shared_json_dynamic_fixture() {
+    let native = read_fixture("shared_json_dynamic");
+    let d = fixture_variant_column(&native, "d", "Dynamic(max_types=0)", Some("dj"), 1);
+    assert_eq!(
+        dyn_cells(&d),
+        ["Map(String, Dynamic) {k: String v, n: NULL}"]
+    );
+    let dj = fixture_variant_column(&native, "dj", "Dynamic(max_types=0)", None, 1);
+    let AnyColumn::Dynamic(dj) = &dj else {
+        panic!()
+    };
+    let DynValue::Shared(_) = dj.get(0) else {
+        panic!("{:?}", dj.get(0))
+    };
+    assert_eq!(
+        dyn_cell(dj, 0),
+        "JSON(max_dynamic_paths=0, t UInt8) {t: UInt8 5, u: String w}"
+    );
+    let j = fixture_variant_column(&native, "j", "JSON(max_dynamic_paths=0)", Some("d"), 1);
+    // Both paths in shared data: an Array(JSON) of values whose paths are
+    // in their own shared data, and an Int64.
+    assert_eq!(
+        any_cell(&j, 0),
+        "{a: Array(JSON(max_dynamic_types=16, max_dynamic_paths=0)) \
+         [{b: Int64 1}, {c: Array(Nullable(String)) [x]}], d.e: Int64 1}"
+    );
+}
+
+#[test]
+fn variant_dynamic_json_fixture_dynamic() {
+    let native = read_fixture("variant_dynamic_json");
+    let d = fixture_variant_column(&native, "d", "Dynamic(max_types=2)", Some("j"), 6);
+    assert_eq!(
+        dyn_cells(&d),
+        [
+            "NULL",
+            "Int64 42",
+            "String text",
+            "Array(Int64) [1, 2]",
+            "Bool 1",
+            "Date 18262",
+        ]
+    );
+    let td = fixture_variant_column(&native, "td", "Tuple(x Int8, y Dynamic)", Some("mj"), 6);
+    let cells: Vec<String> = (0..6).map(|i| any_cell(&td, i)).collect();
+    assert_eq!(
+        cells,
+        [
+            "(1, NULL)",
+            "(-1, String s)",
+            "(2, Float64 3.25)",
+            "(0, Array(String) [u])",
+            "(0, NULL)",
+            "(0, NULL)",
+        ]
+    );
+}
+
+/// The `variant_dynamic_json` fixture's `id` and `d` columns as a block of
+/// their own, and the `shared_json_dynamic` fixture's `d` alone.
+#[test]
+fn dynamic_fixture_byte_by_byte() {
+    let native = read_fixture("variant_dynamic_json");
+    let head = |name: &str, ty: &str| {
+        let mut h = wire_str(name.as_bytes());
+        h.extend(wire_str(ty.as_bytes()));
+        native.windows(h.len()).position(|w| w == h).unwrap()
+    };
+    let v = head("v", "Variant(Array(UInt8), String, UInt64)");
+    let d = head("d", "Dynamic(max_types=2)");
+    let j = head("j", "JSON(max_dynamic_paths=2, `a.b` UInt32)");
+    let mut block = vec![2, 6];
+    block.extend_from_slice(&native[2..v]);
+    block.extend_from_slice(&native[d..j]);
+    block_byte_by_byte(&block, 6, dyn_cells);
+
+    // `id` from the first fixture (one row of 0) before the other's `d`.
+    let shared = read_fixture("shared_json_dynamic");
+    let at = |name: &[u8]| {
+        let h = wire_str(name);
+        shared.windows(h.len()).position(|w| w == h).unwrap()
+    };
+    let (d, dj) = (at(b"d"), at(b"dj"));
+    let mut block = vec![2, 1];
+    block.extend(wire_str(b"id"));
+    block.extend(wire_str(b"UInt8"));
+    block.push(0);
+    block.extend_from_slice(&shared[d..dj]);
+    block_byte_by_byte(&block, 1, dyn_cells);
+}
+
+#[test]
+fn dynamic_push_into_a_read_block_reads_back() {
+    // A read block of one type with max_types 1, as the server writes it.
+    let mut b = le64(1);
+    b.extend([1, 1]);
+    b.extend(wire_str(b"Int64"));
+    b.extend(le64(0));
+    b.push(0); // Int64, SharedVariant
+    b.extend(le64(5));
+    let mut d = read_dynamic("Dynamic", &b, 1).unwrap();
+    d.push("String", |c| {
+        let AnyColumn::Str(s) = c else { panic!() };
+        s.push_str("x");
+        Ok(())
+    })
+    .unwrap();
+    d.push_null();
+    let (bytes, out) = dyn_roundtrip(&d, "Dynamic");
+    assert_eq!(bytes[8..10], [2, 2]);
+    assert_eq!(
+        (0..out.len())
+            .map(|i| dyn_cell(&out, i))
+            .collect::<Vec<_>>(),
+        ["Int64 5", "String x", "NULL"]
+    );
+}
+
+#[test]
+fn shared_value_elements_of_no_bytes_are_bounded_as_a_whole() {
+    use crate::codec::write::put_uvarint;
+    let started = std::time::Instant::now();
+    // Array(Array(Nothing)): 300 elements of 2^20 each, a whole value of a
+    // few hundred bytes; each count alone is within the 2^20 cap.
+    let mut b = vec![0x1e, 0x1e, 0x00];
+    put_uvarint(&mut b, 300);
+    for _ in 0..300 {
+        put_uvarint(&mut b, 1 << 20);
+    }
+    assert!(b.len() < 1500);
+    assert!(matches!(
+        decode_shared(&b),
+        Err(Error::Corrupt(m)) if m == "binary value has more elements than its bytes allow"
+    ));
+    // Map(Nothing, Map(Nothing, Nothing)), nested the same way.
+    let mut b = vec![0x27, 0x00, 0x27, 0x00, 0x00];
+    put_uvarint(&mut b, 300);
+    for _ in 0..300 {
+        put_uvarint(&mut b, 1 << 19);
+    }
+    assert!(matches!(decode_shared(&b), Err(Error::Corrupt(_))));
+    // Array(Tuple(Nothing)) nested in an Array.
+    let mut b = vec![0x1e, 0x1e, 0x1f, 1, 0x00];
+    put_uvarint(&mut b, 1000);
+    for _ in 0..1000 {
+        put_uvarint(&mut b, 1 << 12);
+    }
+    assert!(matches!(decode_shared(&b), Err(Error::Corrupt(_))));
+    // Array(Tuple(Nothing x 20)) and Map(Tuple(Nothing x 10), Tuple(Nothing
+    // x 10)): 2^20 elements, each filling 20 slots.
+    for types in [
+        [&[0x1e, 0x1f, 20][..], &[0; 20]].concat(),
+        [&[0x27, 0x1f, 10][..], &[0; 10], &[0x1f, 10], &[0; 10]].concat(),
+    ] {
+        let mut b = types;
+        put_uvarint(&mut b, 1 << 20);
+        let e = decode_shared(&b).map(|_| ()).unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Within the budget it still decodes.
+    let mut b = vec![0x1e, 0x1e, 0x00, 2, 3, 4];
+    let (_, col) = decode_shared(&b).unwrap();
+    assert_eq!(
+        any_cell(&col, 0),
+        "[[NULL, NULL, NULL], [NULL, NULL, NULL, NULL]]"
+    );
+    b.push(0);
+    assert!(decode_shared(&b).is_err());
+}
+
+// ---- JSON ----
+
+/// Row `i` of a JSON column: each path with a value, sorted, with its type.
+fn json_cell(j: &Json, i: usize) -> String {
+    let mut paths: Vec<String> = j.paths().map(String::from).collect();
+    paths.extend(
+        j.shared(i)
+            .map(|(p, _)| String::from_utf8_lossy(p).into_owned()),
+    );
+    paths.sort();
+    let cells: Vec<String> = paths
+        .iter()
+        .filter_map(|p| match j.get(p, i) {
+            JsonValue::Null => None,
+            JsonValue::Typed { ty, col, row } => Some(format!("{p}: {ty} {}", any_cell(col, row))),
+            JsonValue::Shared(b) => {
+                let (ty, col) = decode_shared(b).unwrap();
+                Some(format!("{p}: {ty} {}", any_cell(&col, 0)))
+            }
+        })
+        .collect();
+    format!("{{{}}}", cells.join(", "))
+}
+
+fn json_cells(c: &AnyColumn) -> Vec<String> {
+    let AnyColumn::Json(j) = c else {
+        panic!("not a JSON: {c:?}")
+    };
+    (0..j.len()).map(|i| json_cell(j, i)).collect()
+}
+
+fn json_of(ty: &str) -> Json {
+    match AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap() {
+        AnyColumn::Json(j) => *j,
+        c => panic!("{ty}: {c:?}"),
+    }
+}
+
+fn json_bytes(j: &Json) -> Vec<u8> {
+    let mut w = Vec::new();
+    j.write_prefix(&mut w);
+    j.write(&mut w);
+    w
+}
+
+/// Reads prefix and `rows` rows of `bytes` into a JSON column of `ty`.
+fn read_json(ty: &str, bytes: &[u8], rows: usize) -> Result<Json, DecodeError> {
+    let mut j = json_of(ty);
+    let mut r = Reader::new(bytes);
+    j.read_prefix(&mut r)?;
+    j.read(&mut r, rows)?;
+    assert_eq!(r.remaining(), 0, "all of the input read");
+    Ok(j)
+}
+
+/// Writes prefix and data, reads them back into a new column of the same type.
+fn json_roundtrip(j: &Json) -> (Vec<u8>, Json) {
+    let bytes = json_bytes(j);
+    let out = read_json(&j.type_name(), &bytes, j.len()).unwrap();
+    assert!(out.consistent());
+    (bytes, out)
+}
+
+fn json_rows(j: &Json) -> Vec<String> {
+    (0..j.len()).map(|i| json_cell(j, i)).collect()
+}
+
+fn int64(v: i64) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> {
+    move |c| {
+        let AnyColumn::I64(n) = c else {
+            panic!("{c:?}")
+        };
+        n.push(v);
+        Ok(())
+    }
+}
+
+fn string(v: &str) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> + '_ {
+    move |c| {
+        let AnyColumn::Str(s) = c else {
+            panic!("{c:?}")
+        };
+        s.push_str(v);
+        Ok(())
+    }
+}
+
+#[test]
+fn json_push_rows_typed_and_dynamic_paths() {
+    let mut j = json_of("JSON(a.b UInt32, n Nullable(String))");
+    j.push_row(|r| {
+        r.typed("a.b", |c| {
+            let AnyColumn::U32(n) = c else { panic!() };
+            n.push(7);
+            Ok(())
+        })?;
+        r.dynamic("a.c", "String", string("x"))?;
+        r.typed("n", |c| {
+            let AnyColumn::Nullable(n) = c else { panic!() };
+            n.push_with(|c| {
+                let AnyColumn::Str(s) = c else { panic!() };
+                s.push_str("y");
+            });
+            Ok(())
+        })?;
+        r.dynamic("d", "Array(Int64)", |c| {
+            let AnyColumn::Array(a) = c else { panic!() };
+            a.push_with(|c| {
+                let AnyColumn::I64(n) = c else { panic!() };
+                n.extend_from_slice(&[1, 2]);
+            });
+            Ok(())
+        })
+    })
+    .unwrap();
+    j.push_row(|_| Ok(())).unwrap();
+    j.push_default();
+    j.push_row(|r| {
+        r.typed("a.b", |c| {
+            let AnyColumn::U32(n) = c else { panic!() };
+            n.push(3);
+            Ok(())
+        })?;
+        r.dynamic("e.f.g", "Bool", |c| {
+            let AnyColumn::Bool(n) = c else { panic!() };
+            n.push(0);
+            Ok(())
+        })
+    })
+    .unwrap();
+    let want = [
+        "{a.b: UInt32 7, a.c: String x, d: Array(Int64) [1, 2], n: Nullable(String) y}",
+        "{a.b: UInt32 0, n: Nullable(String) NULL}",
+        "{a.b: UInt32 0, n: Nullable(String) NULL}",
+        "{a.b: UInt32 3, e.f.g: Bool 0, n: Nullable(String) NULL}",
+    ];
+    assert_eq!(json_rows(&j), want);
+    assert_eq!(
+        j.paths().collect::<Vec<_>>(),
+        ["a.b", "n", "a.c", "d", "e.f.g"]
+    );
+    assert!(j.consistent());
+    let (bytes, out) = json_roundtrip(&j);
+    assert_eq!(json_rows(&out), want);
+    // What chconn-ts writes for the same rows.
+    let ts = "\
+         0000000000000000030303612e63016405652e662e6701000000000000000101\
+         06537472696e670000000000000000010000000000000001010c417272617928\
+         496e7436342900000000000000000100000000000000010104426f6f6c000000\
+         00000000000700000000000000000000000300000000010101017900000001ff\
+         ffff017800ffffff020000000000000001000000000000000200000000000000\
+         ffffff0000000000000000000000000000000000000000000000000000000000\
+         0000000000\
+         ";
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, ts);
+    // V1, max_dynamic_paths and the count both 3, the paths sorted.
+    let mut head = le64(0);
+    head.extend([3, 3]);
+    for p in [&b"a.c"[..], b"d", b"e.f.g"] {
+        head.extend(wire_str(p));
+    }
+    assert!(bytes.starts_with(&head), "{bytes:?}");
+    assert!(matches!(j.get("missing", 0), JsonValue::Null));
+}
+
+#[test]
+fn json_push_errors_leave_the_column_unchanged() {
+    let mut j = json_of("JSON(t Int64)");
+    j.push_row(|r| r.dynamic("x", "String", string("a")))
+        .unwrap();
+    let before = json_bytes(&j);
+    let fail = |c: &mut AnyColumn| -> Result<(), Error> {
+        let AnyColumn::I64(n) = c else { panic!() };
+        n.push(9);
+        Err(Error::Usage("no".into()))
+    };
+    // A failing value after others: a new path, a new type of an existing
+    // path, and a typed value.
+    let e = j.push_row(|r| {
+        r.dynamic("y", "Int64", int64(1))?;
+        r.dynamic("x", "Int64", int64(2))?;
+        r.typed("t", int64(3))?;
+        r.dynamic("z", "Int64", fail)
+    });
+    assert!(matches!(e, Err(Error::Usage(m)) if m == "no"));
+    let e = j.push_row(|r| {
+        r.dynamic("y", "Int64", int64(1))?;
+        r.typed("t", fail)
+    });
+    assert!(matches!(e, Err(Error::Usage(m)) if m == "no"));
+    // Two values pushed for one typed path.
+    let e = j.push_row(|r| {
+        r.typed("t", |c| {
+            let AnyColumn::I64(n) = c else { panic!() };
+            n.extend_from_slice(&[1, 2]);
+            Ok(())
+        })
+    });
+    assert!(matches!(e, Err(Error::Usage(_))));
+    // Given twice, a typed path as dynamic, an unknown typed path.
+    let e = j.push_row(|r| {
+        r.dynamic("y", "Int64", int64(1))?;
+        r.dynamic("y", "Int64", int64(1))
+    });
+    assert!(matches!(e, Err(Error::Usage(m)) if m.contains("twice")));
+    let e = j.push_row(|r| {
+        r.typed("t", int64(1))?;
+        r.typed("t", int64(1))
+    });
+    assert!(matches!(e, Err(Error::Usage(m)) if m.contains("twice")));
+    let e = j.push_row(|r| r.dynamic("t", "Int64", int64(1)));
+    assert!(matches!(e, Err(Error::Usage(m)) if m.contains("typed path")));
+    let e = j.push_row(|r| r.typed("u", int64(1)));
+    assert!(
+        matches!(&e, Err(Error::Schema { column, expected, got })
+            if column == "u" && expected == "typed path u" && got == "JSON(t Int64)"),
+        "{e:?}"
+    );
+    assert_eq!(j.len(), 1);
+    assert!(j.consistent());
+    assert_eq!(json_bytes(&j), before, "nothing left behind");
+    j.push_row(|r| r.dynamic("x", "String", string("b")))
+        .unwrap();
+    let (bytes, out) = json_roundtrip(&j);
+    assert_eq!(
+        json_rows(&out),
+        ["{t: Int64 0, x: String a}", "{t: Int64 0, x: String b}"]
+    );
+    // Path x's Dynamic lists only String, and no path y or z was kept.
+    assert!(!bytes.windows(5).any(|w| w == b"Int64"));
+    assert_eq!(out.paths().collect::<Vec<_>>(), ["t", "x"]);
+}
+
+/// A block may hold more dynamic paths than `max_dynamic_paths` (the server
+/// moves the rest to the shared data), up to the 10000 it can list.
+#[test]
+fn json_push_past_max_dynamic_paths() {
+    let mut j = json_of("JSON(max_dynamic_paths=2, t Int64)");
+    j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(1))?;
+        r.dynamic("b", "Int64", int64(2))
+    })
+    .unwrap();
+    j.push_row(|r| {
+        r.typed("t", int64(5))?;
+        r.dynamic("a", "Int64", int64(3))?;
+        r.dynamic("c", "Int64", int64(4))
+    })
+    .unwrap();
+    assert!(j.consistent());
+    let (_, out) = json_roundtrip(&j);
+    assert_eq!(
+        json_rows(&out),
+        [
+            "{a: Int64 1, b: Int64 2, t: Int64 0}",
+            "{a: Int64 3, c: Int64 4, t: Int64 5}"
+        ]
+    );
+
+    let mut z = json_of("JSON");
+    let e = z.push_row(|r| {
+        for i in 0..=10000 {
+            r.dynamic(&format!("p{i:05}"), "Int64", int64(1))?;
+        }
+        Ok(())
+    });
+    assert!(
+        matches!(&e, Err(Error::Usage(m)) if m.contains("at most 10000 dynamic paths")),
+        "{e:?}"
+    );
+    assert_eq!(z.len(), 0);
+    assert!(z.consistent());
+}
+
+#[test]
+fn json_push_orders_paths_by_utf8_bytes() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| {
+        r.dynamic("\u{10000}", "Int64", int64(1))?;
+        r.dynamic("\u{feff}a", "Int64", int64(2))?;
+        r.dynamic("a", "Int64", int64(3))?;
+        r.dynamic("", "Int64", int64(4))
+    })
+    .unwrap();
+    assert_eq!(
+        j.paths().collect::<Vec<_>>(),
+        ["", "a", "\u{feff}a", "\u{10000}"]
+    );
+    let (_, out) = json_roundtrip(&j);
+    assert_eq!(
+        json_rows(&out),
+        ["{: Int64 4, a: Int64 3, \u{feff}a: Int64 2, \u{10000}: Int64 1}"]
+    );
+}
+
+#[test]
+fn json_cleared_column_starts_its_paths_over() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| r.dynamic("a", "Int64", int64(1))).unwrap();
+    j.clear();
+    j.push_row(|r| r.dynamic("b", "Int64", int64(2))).unwrap();
+    let (bytes, out) = json_roundtrip(&j);
+    assert!(!bytes.windows(2).any(|w| w == [1, b'a']));
+    assert_eq!(json_rows(&out), ["{b: Int64 2}"]);
+}
+
+#[test]
+fn json_rejects_the_string_flattened_and_unknown_serializations() {
+    for (v, want) in [
+        (1, "output_format_native_write_json_as_string"),
+        (
+            3,
+            "output_format_native_use_flattened_dynamic_and_json_serialization",
+        ),
+        (4, "object_serialization_version"),
+    ] {
+        let e = read_json("JSON", &le64(v), 0).unwrap_err();
+        assert!(
+            matches!(&e, DecodeError::Unsupported(m) if m.contains(want)),
+            "{v}: {e:?}"
+        );
+    }
+    assert!(matches!(
+        read_json("JSON", &le64(5), 0),
+        Err(DecodeError::Corrupt(m)) if m.contains("version 5")
+    ));
+}
+
+/// The server's `SELECT '{"a":1}'::JSON AS j` with
+/// `output_format_native_write_json_as_string=1`: the type stays `JSON`, the
+/// prefix's version is 1 and each row is a String.
+#[test]
+fn json_as_string_is_rejected_with_setting() {
+    let mut block = vec![1, 1];
+    block.extend(wire_str(b"j"));
+    block.extend(wire_str(b"JSON"));
+    block.extend(le64(1));
+    block.extend(wire_str(br#"{"a":1}"#));
+    let (mut cols, mut schema) = (Vec::new(), None);
+    let e = crate::codec::block::decode_block_any(
+        &mut Reader::new(&block),
+        crate::codec::block::BlockOpts {
+            revision: 0,
+            with_info: false,
+        },
+        &mut cols,
+        &mut schema,
+    )
+    .unwrap_err();
+    let e = Error::from(e);
+    assert!(
+        matches!(&e, Error::Unsupported(m) if m.contains("output_format_native_write_json_as_string")),
+        "{e}"
+    );
+}
+
+#[test]
+fn json_reads_v2_and_a_skip_regexp() {
+    // V2, no paths, one row of empty shared data.
+    let mut b = le64(2);
+    b.push(0);
+    b.extend(le64(0));
+    let ty = "JSON(SKIP REGEXP '(?i)foo')";
+    let j = read_json(ty, &b, 1).unwrap();
+    assert_eq!(json_rows(&j), ["{}"]);
+    assert_eq!(j.type_name(), ty);
+    // Written back as V1.
+    let mut v1 = le64(0);
+    v1.extend([0, 0]);
+    v1.extend(le64(0));
+    assert_eq!(json_bytes(&j), v1);
+}
+
+/// A V1 JSON column of `paths` (each a Dynamic of one Int64 row) and one
+/// row of shared data `shared`.
+fn json_block(paths: &[(&str, i64)], shared: &[(&str, &[u8])]) -> Vec<u8> {
+    let paths: Vec<(&[u8], i64)> = paths.iter().map(|(p, v)| (p.as_bytes(), *v)).collect();
+    let shared: Vec<(&[u8], &[u8])> = shared.iter().map(|(p, v)| (p.as_bytes(), *v)).collect();
+    json_block_bytes(&paths, &shared)
+}
+
+/// [`json_block`] with path names as bytes.
+fn json_block_bytes(paths: &[(&[u8], i64)], shared: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut b = le64(0);
+    b.extend([paths.len() as u8, paths.len() as u8]);
+    for (p, _) in paths {
+        b.extend(wire_str(p));
+    }
+    for _ in paths {
+        b.extend(le64(1));
+        b.extend([1, 1]);
+        b.extend(wire_str(b"Int64"));
+        b.extend(le64(0));
+    }
+    for (_, v) in paths {
+        b.push(0); // Int64, before SharedVariant
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(le64(shared.len() as u64));
+    for (p, _) in shared {
+        b.extend(wire_str(p));
+    }
+    for (_, v) in shared {
+        b.extend(wire_str(v));
+    }
+    b
+}
+
+/// The server stores path names that are not UTF-8 (sent back as they came
+/// in); they read with U+FFFD and write back as their bytes.
+#[test]
+fn json_reads_paths_that_are_not_utf8() {
+    let block = json_block_bytes(&[(b"a", 1), (b"\xff", 7)], &[(b"b\xfe", &[0x15, 1, b'u'])]);
+    let mut j = read_json("JSON", &block, 1).unwrap();
+    assert!(j.consistent());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["a", "\u{fffd}"]);
+    let row = "{a: Int64 1, b\u{fffd}: String u, \u{fffd}: Int64 7}";
+    assert_eq!(json_rows(&j), [row]);
+    assert_eq!(json_bytes(&j), block, "written back byte-exact");
+    // A push by the name goes to that path, which keeps its bytes.
+    j.push_row(|r| r.dynamic("\u{fffd}", "Int64", int64(8)))
+        .unwrap();
+    let bytes = json_bytes(&j);
+    assert_eq!(bytes[..14], block[..14], "the paths' bytes");
+    let out = read_json("JSON", &bytes, 2).unwrap();
+    assert_eq!(json_rows(&out), [row, "{\u{fffd}: Int64 8}"]);
+}
+
+#[test]
+fn json_paths_change_between_blocks() {
+    let a = json_block(&[("x", 1), ("y", 2)], &[("s", &[0x15, 1, b'u'])]);
+    let b = json_block(&[("z", 3)], &[]);
+    let mut j = json_of("JSON");
+    for (bytes, want, paths) in [
+        (&a, "{s: String u, x: Int64 1, y: Int64 2}", &["x", "y"][..]),
+        (&b, "{z: Int64 3}", &["z"][..]),
+        (&a, "{s: String u, x: Int64 1, y: Int64 2}", &["x", "y"][..]),
+    ] {
+        let mut r = Reader::new(bytes);
+        j.read_prefix(&mut r).unwrap();
+        j.read(&mut r, 1).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(json_rows(&j), [want]);
+        assert_eq!(j.paths().collect::<Vec<_>>(), paths);
+        assert!(j.consistent());
+        assert_eq!(json_bytes(&j), *bytes, "nothing of the block before");
+    }
+    assert!(matches!(j.get("x", 0), JsonValue::Typed { .. }));
+    assert!(matches!(j.get("s", 0), JsonValue::Shared(_)));
+    assert!(matches!(j.get("z", 0), JsonValue::Null));
+}
+
+#[test]
+fn json_hostile_prefix_is_an_error() {
+    let v1 = |n: u64, names: &[&[u8]]| {
+        let mut w = le64(0);
+        crate::codec::write::put_uvarint(&mut w, n);
+        crate::codec::write::put_uvarint(&mut w, n);
+        for p in names {
+            w.extend(wire_str(p));
+        }
+        w
+    };
+    let read = |ty: &str, b: &[u8]| json_of(ty).read_prefix(&mut Reader::new(b));
+    let corrupt = |ty: &str, b: &[u8], what: &str| {
+        let e = read(ty, b).unwrap_err();
+        assert!(
+            matches!(&e, DecodeError::Corrupt(m) if m.contains(what)),
+            "{e:?}"
+        );
+    };
+    // More paths than max_dynamic_paths, before any is read: V1's own, or
+    // V2's from the type (1024 by default).
+    let mut short = v1(2, &[]);
+    short[8] = 1;
+    corrupt("JSON", &short, "more than its max_dynamic_paths 1");
+    let mut v2 = le64(2);
+    crate::codec::write::put_uvarint(&mut v2, 1025);
+    corrupt("JSON", &v2, "more than its max_dynamic_paths 1024");
+    let mut none = le64(0);
+    crate::codec::write::put_uvarint(&mut none, 0);
+    crate::codec::write::put_uvarint(&mut none, 1 << 40);
+    corrupt("JSON", &none, "max_dynamic_paths 0");
+    // V1's max_dynamic_paths is bounded by the server's.
+    assert!(matches!(
+        read("JSON", &v1(10001, &[])),
+        Err(DecodeError::Limit { max: 10000, .. })
+    ));
+    // Out of order, repeated, typed, not UTF-8.
+    corrupt("JSON", &v1(2, &[b"b", b"a"]), "out of order");
+    corrupt("JSON", &v1(2, &[b"a", b"a"]), "repeated");
+    corrupt("JSON(a UInt8)", &v1(1, &[b"a"]), "typed path");
+    // Paths that read as one path once bytes not UTF-8 are U+FFFD.
+    corrupt("JSON", &v1(2, &[b"\xfe", b"\xff"]), "same path \u{fffd}");
+    corrupt(
+        "JSON",
+        &v1(2, &["\u{fffd}".as_bytes(), b"\xff"]),
+        "same path",
+    );
+    // A path longer than a type string may be.
+    let mut w = v1(1, &[]);
+    w.extend([0x80, 0x80, 0x80, 0x80, 0x80, 0x20]);
+    assert!(matches!(
+        read("JSON", &w),
+        Err(DecodeError::Limit {
+            what: "JSON path length",
+            ..
+        })
+    ));
+    // Cut anywhere, it is NeedMore.
+    let full = json_block(&[("x", 1), ("y", 2)], &[("s", &[0x15, 1, b'u'])]);
+    for cut in 0..full.len() {
+        let mut j = json_of("JSON");
+        let mut r = Reader::new(&full[..cut]);
+        let res = j.read_prefix(&mut r).and_then(|()| j.read(&mut r, 1));
+        assert!(
+            matches!(res, Err(DecodeError::NeedMore(_))),
+            "cut {cut}: {res:?}"
+        );
+    }
+    // Shared data claiming more entries than there are bytes.
+    let mut b = json_block(&[], &[]);
+    b.truncate(b.len() - 8);
+    b.extend(le64(1 << 40));
+    assert!(matches!(
+        read_json("JSON", &b, 1),
+        Err(DecodeError::NeedMore(_))
+    ));
+}
+
+/// The `variant_dynamic_json` fixture's JSON columns.
+#[test]
+fn variant_dynamic_json_fixture_json() {
+    let native = read_fixture("variant_dynamic_json");
+    let j = fixture_variant_column(
+        &native,
+        "j",
+        "JSON(max_dynamic_paths=2, `a.b` UInt32)",
+        Some("av"),
+        6,
+    );
+    assert_eq!(
+        json_cells(&j),
+        [
+            "{a.b: UInt32 0}",
+            "{a.b: UInt32 7, c: String x, e: Array(Nullable(Int64)) [1, 2]}",
+            "{a.b: UInt32 0, c: String y, f: Float64 1.5, g: Bool 1, h.i: String deep}",
+            "{a.b: UInt32 0}",
+            "{a.b: UInt32 0, z: Int64 -5}",
+            "{a.b: UInt32 0}",
+        ]
+    );
+    let mj = fixture_variant_column(&native, "mj", "Map(String, JSON)", None, 6);
+    let cells: Vec<String> = (0..6).map(|i| any_cell(&mj, i)).collect();
+    assert_eq!(
+        cells,
+        [
+            "{}",
+            "{k: {p: Int64 1}}",
+            "{a: {}, b: {q: String z}}",
+            "{}",
+            "{}",
+            "{}",
+        ]
+    );
+}
+
+/// The `variant_dynamic_json` fixture's `id` and `j` columns as a block of
+/// their own, and the `shared_json_dynamic` fixture's `j` after an `id`.
+#[test]
+fn json_fixture_byte_by_byte() {
+    let native = read_fixture("variant_dynamic_json");
+    let head = |native: &[u8], name: &str, ty: &str| {
+        let mut h = wire_str(name.as_bytes());
+        h.extend(wire_str(ty.as_bytes()));
+        native.windows(h.len()).position(|w| w == h).unwrap()
+    };
+    let v = head(&native, "v", "Variant(Array(UInt8), String, UInt64)");
+    let j = head(&native, "j", "JSON(max_dynamic_paths=2, `a.b` UInt32)");
+    let av = head(&native, "av", "Array(Variant(Int8, String))");
+    let mut block = vec![2, 6];
+    block.extend_from_slice(&native[2..v]);
+    block.extend_from_slice(&native[j..av]);
+    block_byte_by_byte(&block, 6, json_cells);
+
+    let shared = read_fixture("shared_json_dynamic");
+    let j = head(&shared, "j", "JSON(max_dynamic_paths=0)");
+    let d = head(&shared, "d", "Dynamic(max_types=0)");
+    let mut block = vec![2, 1];
+    block.extend(wire_str(b"id"));
+    block.extend(wire_str(b"UInt8"));
+    block.push(0);
+    block.extend_from_slice(&shared[j..d]);
+    block_byte_by_byte(&block, 1, json_cells);
+}
+
+#[test]
+fn shared_json_values() {
+    let decode = |b: &[u8]| {
+        let (t, col) = decode_shared(b).unwrap();
+        format!("{t} {}", any_cell(&col, 0))
+    };
+    // JSON(t UInt8) holding {"t": 5}.
+    assert_eq!(
+        decode(&[
+            0x30, 0, 0x80, 0x08, 0x20, 1, 1, b't', 0x01, 0, 0, 1, 1, b't', 5
+        ]),
+        "JSON(t UInt8) {t: UInt8 5}"
+    );
+    // An empty Array(JSON(...)) named as the server names it.
+    let mut json = vec![0x1e, 0x30, 0, 0x80, 0x02, 0x10, 0, 1];
+    json.extend(wire_str(b"a.b"));
+    json.push(1);
+    json.extend(wire_str(b"x"));
+    json.push(0);
+    assert_eq!(
+        decode(&json),
+        "Array(JSON(max_dynamic_types=16, max_dynamic_paths=256, SKIP `a.b`, SKIP REGEXP 'x')) []"
+    );
+    // A typed Tuple path, a NULL path (left out), other paths in any order.
+    let mut b = vec![0x30, 0, 0x80, 0x08, 0x20, 1];
+    b.extend(wire_str(b"t"));
+    b.extend([0x20, 2]);
+    b.extend(wire_str(b"type"));
+    b.push(0x15);
+    b.extend(wire_str(b"value"));
+    b.extend([0x01, 0, 0]);
+    b.push(4); // paths
+    b.extend(wire_str(b"z"));
+    b.extend([0x07, 0xfe]);
+    b.extend(wire_str(b"n"));
+    b.push(0x00);
+    b.extend(wire_str(b"t"));
+    b.extend(wire_str(b"x"));
+    b.push(2);
+    b.extend(wire_str(b"a"));
+    b.extend([0x1e, 0x15, 1, 1, b'q']);
+    assert_eq!(
+        decode(&b),
+        "JSON(t Tuple(type String, value UInt8)) \
+         {a: Array(String) [q], t: Tuple(type String, value UInt8) (x, 2), z: Int8 -2}"
+    );
+    // Array(Nullable(JSON(t UInt8))): a NULL gives the typed path's default.
+    let mut b = vec![
+        0x1e, 0x23, 0x30, 0, 0x80, 0x08, 0x20, 1, 1, b't', 0x01, 0, 0,
+    ];
+    b.extend([2, 1, 0, 1, 1, b't', 9]);
+    assert_eq!(
+        decode(&b),
+        "Array(Nullable(JSON(t UInt8))) [NULL, {t: UInt8 9}]"
+    );
+}
+
+#[test]
+fn shared_json_hostile_values_are_errors() {
+    let corrupt = |b: &[u8], what: &str| {
+        let e = decode_shared(b).unwrap_err();
+        assert!(
+            matches!(&e, Error::Corrupt(m) if m.contains(what)),
+            "{b:?}: {e}"
+        );
+    };
+    let json = [0x30, 0, 0x80, 0x08, 0x20, 1, 1, b't', 0x01, 0, 0];
+    corrupt(
+        &[&json[..], &[0x80, 0x80, 0x80, 0x80, 0x80, 0x20]].concat(),
+        "JSON paths",
+    );
+    corrupt(
+        &[&json[..], &[2, 1, b't', 1, 1, b't', 2]].concat(),
+        "path t twice",
+    );
+    corrupt(
+        &[&json[..], &[2, 1, b'a', 0x07, 1, 1, b'a', 0x07, 2]].concat(),
+        "path a twice",
+    );
+    corrupt(&[&json[..], &[1, 1, b'a', 0x0a, 1]].concat(), "truncated");
+    // A path nested past 32 through JSON values is a Limit.
+    let mut deep = Vec::new();
+    for _ in 0..40 {
+        deep.extend([0x30, 0, 0, 0, 0, 0, 0, 1, 1, b'a']);
+    }
+    deep.extend([0x07, 1]);
+    assert!(matches!(
+        decode_shared(&deep),
+        Err(Error::Limit {
+            what: "type nesting depth",
+            ..
+        })
+    ));
+    // Many typed paths times many rows: their defaults spend from the
+    // value's budget, so it fails fast instead of laying out 2^32 cells.
+    let started = std::time::Instant::now();
+    let mut b = vec![0x1e, 0x30, 0, 0x80, 0x08, 0x20];
+    crate::codec::write::put_uvarint(&mut b, 4096);
+    for k in 0..4096u32 {
+        b.extend(wire_str(format!("{k:04}").as_bytes()));
+        b.push(0x00); // Nothing: no bytes per value
+    }
+    b.extend([0, 0]);
+    crate::codec::write::put_uvarint(&mut b, 1 << 20);
+    b.resize(b.len() + (1 << 20), 0); // 2^20 rows of no paths
+    let e = decode_shared(&b).unwrap_err();
+    assert!(
+        matches!(&e, Error::Corrupt(m) if m.contains("more elements than")),
+        "{e}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn shared_json_paths_that_are_not_utf8() {
+    let decode = |b: &[u8]| {
+        let (t, col) = decode_shared(b).unwrap();
+        format!("{t} {}", any_cell(&col, 0))
+    };
+    let json = [0x30, 0, 0x80, 0x08, 0x20, 1, 1, b't', 0x01, 0, 0];
+    assert_eq!(
+        decode(&[&json[..], &[1, 1, 0xff, 0x07, 3]].concat()),
+        "JSON(t UInt8) {t: UInt8 0, \u{fffd}: Int8 3}"
+    );
+    for (paths, what) in [
+        (
+            &[1, 0xfe, 0x07, 1, 1, 0xff, 0x07, 2][..],
+            "same path \u{fffd}",
+        ),
+        (
+            &[1, 0xff, 0x07, 1, 3, 0xef, 0xbf, 0xbd, 0x07, 2][..],
+            "same path",
+        ),
+    ] {
+        let mut b = json.to_vec();
+        b.push(2);
+        b.extend(paths);
+        let e = decode_shared(&b).unwrap_err();
+        assert!(matches!(&e, Error::Corrupt(m) if m.contains(what)), "{e}");
+    }
+}
+
+/// A scalar default is charged by its Native bytes in 8-byte cells: NULLs
+/// of a wide FixedString, JSON rows without one, and the dictionary default
+/// of a nullable LowCardinality.
+#[test]
+fn shared_scalar_defaults_are_charged_by_width() {
+    use crate::codec::write::put_uvarint;
+    let over = |b: &[u8]| {
+        let Err(e) = decode_shared(b) else {
+            panic!("decoded a value of {} bytes", b.len());
+        };
+        assert!(
+            matches!(&e, Error::Corrupt(m) if m.contains("more elements")),
+            "{e}"
+        );
+    };
+    let wide = |b: &mut Vec<u8>, n: u64| {
+        b.push(0x16);
+        put_uvarint(b, n);
+    };
+    // Array(Nullable(FixedString(2^20))): 50 NULLs of a byte each.
+    let mut b = vec![0x1e, 0x23];
+    wide(&mut b, 1 << 20);
+    b.push(50);
+    b.extend([1; 50]);
+    over(&b);
+    // Array(JSON(a FixedString(2^20))): 50 rows without `a`.
+    let mut b = vec![0x1e, 0x30, 0, 0x80, 0x08, 0x20, 1, 1, b'a'];
+    wide(&mut b, 1 << 20);
+    b.extend([0, 0, 50]);
+    b.extend([0; 50]);
+    over(&b);
+    // LowCardinality(Nullable(FixedString(0xFFFFFF))): its dictionary
+    // starts with a default.
+    let mut b = vec![0x26, 0x23];
+    wide(&mut b, 0xFF_FFFF);
+    b.push(1);
+    over(&b);
+
+    // Many NULLs of a narrow type: Array(Nullable(Int64)), 500000 NULLs.
+    let mut b = vec![0x1e, 0x23, 0x0a];
+    put_uvarint(&mut b, 500_000);
+    b.resize(b.len() + 500_000, 1);
+    let (_, col) = decode_shared(&b).unwrap();
+    let AnyColumn::Array(a) = &col else { panic!() };
+    assert_eq!(a.range(0), 0..500_000);
+    // A few NULLs of a FixedString, and a wide one with its bytes.
+    let (_, col) = decode_shared(&[0x1e, 0x23, 0x16, 4, 3, 1, 1, 1]).unwrap();
+    assert_eq!(any_cell(&col, 0), "[NULL, NULL, NULL]");
+    let mut b = vec![0x23];
+    wide(&mut b, 1 << 20);
+    b.push(0);
+    b.resize(b.len() + (1 << 20), b'x');
+    decode_shared(&b).unwrap();
+}
+
+/// A default is charged by its cells, not as one: NULLs of a wide Tuple and
+/// JSON rows without a wide typed path.
+#[test]
+fn shared_defaults_are_charged_by_width() {
+    use crate::codec::write::put_uvarint;
+    let tuple = |k: usize| {
+        let mut t = vec![0x1f];
+        put_uvarint(&mut t, k as u64);
+        t.resize(t.len() + k, 0x01); // UInt8
+        t
+    };
+    let rows = |b: &mut Vec<u8>, n: usize, each: u8| {
+        put_uvarint(b, n as u64);
+        b.resize(b.len() + n, each);
+    };
+    let started = std::time::Instant::now();
+    // Array(Nullable(Tuple(UInt8 x 1000))): 50000 NULLs of a byte each.
+    let mut b = vec![0x1e, 0x23];
+    b.extend(tuple(1000));
+    rows(&mut b, 50000, 1);
+    let e = decode_shared(&b).unwrap_err();
+    assert!(
+        matches!(&e, Error::Corrupt(m) if m.contains("more elements")),
+        "{e}"
+    );
+    // Array(JSON(t Tuple(UInt8 x 1000))): 50000 empty objects.
+    let mut b = vec![0x1e, 0x30, 0, 0x80, 0x08, 0x20, 1, 1, b't'];
+    b.extend(tuple(1000));
+    b.extend([0, 0]);
+    rows(&mut b, 50000, 0);
+    let e = decode_shared(&b).unwrap_err();
+    assert!(
+        matches!(&e, Error::Corrupt(m) if m.contains("more elements")),
+        "{e}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // Wide values with their bytes, and a few NULLs, still decode.
+    let mut b = vec![0x1e];
+    b.extend(tuple(1000));
+    put_uvarint(&mut b, 3);
+    b.extend((0..3000).map(|i| i as u8));
+    let (_, col) = decode_shared(&b).unwrap();
+    let AnyColumn::Array(a) = &col else { panic!() };
+    assert_eq!(a.range(0), 0..3);
+    let mut b = vec![0x1e, 0x23];
+    b.extend(tuple(1000));
+    put_uvarint(&mut b, 12);
+    b.extend([1; 10]);
+    b.push(0);
+    b.extend([7; 1000]);
+    b.push(1);
+    let (_, col) = decode_shared(&b).unwrap();
+    let AnyColumn::Array(a) = &col else { panic!() };
+    assert_eq!(a.range(0), 0..12);
+    let AnyColumn::Nullable(n) = a.inner() else {
+        panic!()
+    };
+    assert!(n.is_null(0) && !n.is_null(10) && n.is_null(11));
+}

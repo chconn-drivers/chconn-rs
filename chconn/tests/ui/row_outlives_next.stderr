@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `cur` as mutable more than once at a time
+  --> tests/ui/row_outlives_next.rs:15:18
+   |
+14 |     let first = cur.next().await?.unwrap();
+   |                 --- first mutable borrow occurs here
+15 |     let second = cur.next().await?.unwrap();
+   |                  ^^^ second mutable borrow occurs here
+16 |     println!("{} {}", first.s, second.s);
+   |                       ------- first borrow later used here

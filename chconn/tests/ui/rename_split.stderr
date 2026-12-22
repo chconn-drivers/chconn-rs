@@ -1,0 +1,11 @@
+error: `Row` needs one column name: `serialize` and `deserialize` renames differ
+ --> tests/ui/rename_split.rs:9:38
+  |
+9 |     #[serde(rename(serialize = "a"), rename(deserialize = "b"))]
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Row` needs one column name: `serialize` and `deserialize` renames differ
+  --> tests/ui/rename_split.rs:16:13
+   |
+16 |     #[serde(rename(deserialize = "b"))]
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^

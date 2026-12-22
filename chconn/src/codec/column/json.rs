@@ -1,0 +1,495 @@
+//! `JSON(...)`: an object per row, stored as typed paths (declared in the
+//! type, a column each), dynamic paths (a [`Dynamic`] each, listed per block
+//! in the prefix) and shared data (`Map(String, String)`: per row, paths past
+//! `max_dynamic_paths` and their values, each a binary type then a binary
+//! value; see [`decode_shared`](super::decode_shared)).
+//!
+//! The prefix gives the serialization version: V1 (`0`) writes
+//! `max_dynamic_paths` then the dynamic paths, V2 (`2`) only the paths; then
+//! the typed paths' prefixes, the dynamic paths' prefixes and the shared
+//! data's. The data follows in the same order.
+
+use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str};
+use crate::codec::reader::Reader;
+use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
+use crate::codec::write::{put_string, put_uvarint};
+use crate::error::{DecodeError, Error};
+
+const V1: u64 = 0;
+const STRING: u64 = 1;
+const V2: u64 = 2;
+const FLATTENED: u64 = 3;
+const V3: u64 = 4;
+
+/// The value of a path in a row of a [`Json`] column.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum JsonValue<'a> {
+    /// The row has no value for the path.
+    Null,
+    /// Row `row` of `col`, a column of type `ty`.
+    Typed {
+        ty: &'a ChType,
+        col: &'a AnyColumn,
+        row: usize,
+    },
+    /// A value of the shared data or of a dynamic path's shared variant,
+    /// still binary-encoded with its type;
+    /// [`decode_shared`](super::decode_shared) decodes it.
+    Shared(&'a [u8]),
+}
+
+impl<'a> From<DynValue<'a>> for JsonValue<'a> {
+    fn from(v: DynValue<'a>) -> Self {
+        match v {
+            DynValue::Null => JsonValue::Null,
+            DynValue::Typed { ty, col, row } => JsonValue::Typed { ty, col, row },
+            DynValue::Shared(b) => JsonValue::Shared(b),
+        }
+    }
+}
+
+/// A `JSON` column.
+///
+/// Values read from the server are in typed paths, dynamic paths (listed per
+/// block) or shared data. [`push_row`](Self::push_row) adds a dynamic path
+/// for each new path name and puts nothing in the shared data; the first
+/// push after [`clear`](Column::clear) starts the dynamic paths over. A block
+/// may hold more dynamic paths than `max_dynamic_paths`: the server moves
+/// the rest to the shared data as it takes the block.
+#[derive(Debug, Clone)]
+pub struct Json {
+    params: JsonParams,
+    /// A column per typed path, in `params.typed_paths` order.
+    typed: Vec<AnyColumn>,
+    /// Sorted by path bytes, as the server lists them.
+    dynamic: Vec<DynPath>,
+    shared: Map<Str, Str>,
+}
+
+/// A dynamic path and its column.
+#[derive(Debug, Clone)]
+struct DynPath {
+    /// The path, with `U+FFFD` for bytes that are not UTF-8.
+    name: String,
+    /// The path's bytes when they are not UTF-8; written back as they came.
+    raw: Option<Vec<u8>>,
+    col: Dynamic,
+}
+
+impl DynPath {
+    fn bytes(&self) -> &[u8] {
+        self.raw.as_deref().unwrap_or(self.name.as_bytes())
+    }
+}
+
+impl Json {
+    pub(crate) fn new(params: &JsonParams) -> Result<Self, Error> {
+        let typed = params
+            .typed_paths
+            .iter()
+            .map(|(_, t)| AnyColumn::for_type(t))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            params: params.clone(),
+            typed,
+            dynamic: Vec::new(),
+            shared: Map::new(Str::new(), Str::new()),
+        })
+    }
+
+    /// The typed paths, then the dynamic paths of the block, in wire order.
+    /// Paths only in the shared data are not listed.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        let typed = self.params.typed_paths.iter().map(|(p, _)| p.as_str());
+        typed.chain(self.dynamic.iter().map(|p| p.name.as_str()))
+    }
+
+    /// The paths and values of row `i`'s shared data, as bytes. Panics when
+    /// `i >= len()`.
+    pub fn shared(&self, i: usize) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.shared
+            .range(i)
+            .map(|j| (self.shared.keys().get(j), self.shared.values().get(j)))
+    }
+
+    /// The value of `path` in row `i`: from a typed path, else a dynamic
+    /// path, else the row's shared data. [`JsonValue::Null`] when the row
+    /// has none. Panics when `i >= len()`.
+    pub fn get(&self, path: &str, i: usize) -> JsonValue<'_> {
+        assert!(i < self.len(), "row {i} out of range ({} rows)", self.len());
+        if let Some(k) = self.typed_index(path) {
+            return JsonValue::Typed {
+                ty: &self.params.typed_paths[k].1,
+                col: &self.typed[k],
+                row: i,
+            };
+        }
+        if let Ok(k) = self.dynamic_index(path) {
+            return self.dynamic[k].col.get(i).into();
+        }
+        // A path that is not UTF-8 matches its name with U+FFFD.
+        self.shared(i)
+            .find(|(p, _)| {
+                *p == path.as_bytes()
+                    || (std::str::from_utf8(p).is_err() && String::from_utf8_lossy(p) == path)
+            })
+            .map_or(JsonValue::Null, |(_, v)| JsonValue::Shared(v))
+    }
+
+    /// Appends a row: `f` gives the row's values through [`JsonRow`]. Typed
+    /// paths it leaves out get their type's default, other paths are
+    /// absent. On error the column is unchanged.
+    pub fn push_row(
+        &mut self,
+        f: impl FnOnce(&mut JsonRow<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // An empty column starts a block: its paths are those pushed from now.
+        if self.is_empty() {
+            self.dynamic.clear();
+        }
+        let rows = self.len();
+        let mut row = JsonRow {
+            rows,
+            typed_seen: vec![false; self.typed.len()],
+            added: Vec::new(),
+            json: self,
+        };
+        let res = f(&mut row);
+        let JsonRow {
+            typed_seen, added, ..
+        } = row;
+        if let Err(e) = res {
+            self.dynamic.retain(|p| !added.contains(&p.name));
+            self.truncate(rows);
+            return Err(e);
+        }
+        for (c, seen) in self.typed.iter_mut().zip(typed_seen) {
+            if !seen {
+                c.push_default();
+            }
+        }
+        for p in &mut self.dynamic {
+            if p.col.len() == rows {
+                p.col.push_null();
+            }
+        }
+        self.shared.push_default();
+        Ok(())
+    }
+
+    /// The column's type parameters.
+    pub(crate) fn params(&self) -> &JsonParams {
+        &self.params
+    }
+
+    fn typed_index(&self, path: &str) -> Option<usize> {
+        self.params
+            .typed_paths
+            .binary_search_by(|(p, _)| p.as_str().cmp(path))
+            .ok()
+    }
+
+    /// The dynamic path named `path` (by its bytes, or by its name when its
+    /// bytes are not UTF-8), else where a path of these bytes would go.
+    fn dynamic_index(&self, path: &str) -> Result<usize, usize> {
+        self.dynamic
+            .binary_search_by(|p| p.bytes().cmp(path.as_bytes()))
+            .or_else(|at| {
+                self.dynamic
+                    .iter()
+                    .position(|p| p.raw.is_some() && p.name == path)
+                    .ok_or(at)
+            })
+    }
+
+    /// The type's `max_dynamic_paths`, never more than the server allows.
+    fn max_paths(&self) -> usize {
+        let n = self
+            .params
+            .max_dynamic_paths
+            .unwrap_or(DEFAULT_DYNAMIC_PATHS);
+        n.min(MAX_DYNAMIC_PATHS) as usize
+    }
+}
+
+/// The values of a row being pushed by [`Json::push_row`].
+pub struct JsonRow<'a> {
+    json: &'a mut Json,
+    rows: usize,
+    typed_seen: Vec<bool>,
+    /// The dynamic paths this row added.
+    added: Vec<String>,
+}
+
+impl JsonRow<'_> {
+    /// The column's type parameters.
+    pub(crate) fn params(&self) -> &JsonParams {
+        &self.json.params
+    }
+
+    /// Sets typed path `path`: `f` pushes exactly one value to its column.
+    ///
+    /// [`Error::Schema`] when the type has no typed path `path`;
+    /// [`Error::Usage`] when it is given twice or `f` pushes some other
+    /// number of values.
+    pub fn typed(
+        &mut self,
+        path: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(k) = self.json.typed_index(path) else {
+            return Err(Error::Schema {
+                column: path.into(),
+                expected: format!("typed path {path}"),
+                got: self.json.type_name(),
+            });
+        };
+        if self.typed_seen[k] {
+            return Err(Error::Usage(format!("JSON path {path} is given twice")));
+        }
+        let col = &mut self.json.typed[k];
+        f(col)?;
+        if col.len() != self.rows + 1 {
+            return Err(Error::Usage(format!(
+                "a JSON row must push 1 value to path {path}; it went from {} to {}",
+                self.rows,
+                col.len()
+            )));
+        }
+        self.typed_seen[k] = true;
+        Ok(())
+    }
+
+    /// Sets dynamic path `path` to a value of type `type_name`, as
+    /// [`Dynamic::push`] does.
+    ///
+    /// [`Error::Usage`] when `path` is a typed path or is given twice, when
+    /// a new path would be one more than the 10000 a block can list, or as
+    /// `Dynamic::push`.
+    pub fn dynamic(
+        &mut self,
+        path: &str,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.json.typed_index(path).is_some() {
+            return Err(Error::Usage(format!(
+                "JSON path {path} is a typed path of {}",
+                self.json.type_name()
+            )));
+        }
+        let k = match self.json.dynamic_index(path) {
+            Ok(k) if self.json.dynamic[k].col.len() > self.rows => {
+                return Err(Error::Usage(format!("JSON path {path} is given twice")));
+            }
+            Ok(k) => k,
+            Err(k) => {
+                if self.json.dynamic.len() >= MAX_DYNAMIC_PATHS as usize {
+                    return Err(Error::Usage(format!(
+                        "a JSON block holds at most {MAX_DYNAMIC_PATHS} dynamic paths; \
+                         {path} would be one more"
+                    )));
+                }
+                let mut d = Dynamic::new(self.json.params.max_dynamic_types);
+                (0..self.rows).for_each(|_| d.push_null());
+                self.json.dynamic.insert(
+                    k,
+                    DynPath {
+                        name: path.into(),
+                        raw: None,
+                        col: d,
+                    },
+                );
+                self.added.push(path.into());
+                k
+            }
+        };
+        self.json.dynamic[k].col.push(type_name, f)
+    }
+}
+
+/// A path's bytes, their length bounded as a type string's.
+fn path_bytes<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], DecodeError> {
+    let len = r.uvarint()?;
+    if len > MAX_LEN as u64 {
+        return Err(DecodeError::Limit {
+            what: "JSON path length",
+            value: len,
+            max: MAX_LEN as u64,
+        });
+    }
+    r.bytes(len as usize)
+}
+
+#[allow(private_interfaces)]
+impl Column for Json {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        let unsupported = |what: &str, setting: &str| {
+            Err(DecodeError::Unsupported(format!(
+                "the {what} JSON serialization ({setting})"
+            )))
+        };
+        // V1 gives the block's max_dynamic_paths, which may pass the type's
+        // (a block this crate wrote); V2 has the type's.
+        let max = match r.u64()? {
+            V1 => {
+                let max = r.uvarint()?;
+                if max > u64::from(MAX_DYNAMIC_PATHS) {
+                    return Err(DecodeError::Limit {
+                        what: "JSON max_dynamic_paths",
+                        value: max,
+                        max: u64::from(MAX_DYNAMIC_PATHS),
+                    });
+                }
+                max
+            }
+            V2 => self.max_paths() as u64,
+            STRING => return unsupported("String", "output_format_native_write_json_as_string"),
+            FLATTENED => {
+                return unsupported(
+                    "flattened",
+                    "output_format_native_use_flattened_dynamic_and_json_serialization",
+                );
+            }
+            V3 => return unsupported("V3", "object_serialization_version"),
+            v => {
+                return Err(DecodeError::Corrupt(format!(
+                    "unknown JSON serialization version {v}"
+                )));
+            }
+        };
+        let n = r.uvarint()?;
+        if n > max {
+            return Err(DecodeError::Corrupt(format!(
+                "JSON lists {n} dynamic paths, more than its max_dynamic_paths {max}"
+            )));
+        }
+        let mut dynamic: Vec<DynPath> = Vec::new();
+        for _ in 0..n {
+            let bytes = path_bytes(r)?;
+            let name = String::from_utf8_lossy(bytes);
+            if dynamic.last().is_some_and(|p| p.bytes() >= bytes) {
+                return Err(DecodeError::Corrupt(format!(
+                    "JSON dynamic path {name} is out of order or repeated"
+                )));
+            }
+            if self.typed_index(&name).is_some() {
+                return Err(DecodeError::Corrupt(format!(
+                    "JSON dynamic path {name} is also a typed path"
+                )));
+            }
+            dynamic.push(DynPath {
+                raw: (name.as_bytes() != bytes).then(|| bytes.to_vec()),
+                name: name.into_owned(),
+                col: Dynamic::new(self.params.max_dynamic_types),
+            });
+        }
+        // Paths that are not UTF-8 must not read as another path.
+        if dynamic.iter().any(|p| p.raw.is_some()) {
+            let mut names: Vec<&str> = dynamic.iter().map(|p| p.name.as_str()).collect();
+            names.sort_unstable();
+            if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+                return Err(DecodeError::Corrupt(format!(
+                    "JSON dynamic paths that are not UTF-8 read as the same path {}",
+                    w[0]
+                )));
+            }
+        }
+        for c in &mut self.typed {
+            c.read_prefix(r)?;
+        }
+        for p in &mut dynamic {
+            p.col.read_prefix(r)?;
+        }
+        self.shared.read_prefix(r)?;
+        self.dynamic = dynamic;
+        Ok(())
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        for c in &mut self.typed {
+            c.read(r, rows)?;
+        }
+        for p in &mut self.dynamic {
+            p.col.read(r, rows)?;
+        }
+        self.shared.read(r, rows)
+    }
+
+    /// V1; as the server writes it, `max_dynamic_paths` is the number of
+    /// dynamic paths.
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        let n = self.dynamic.len() as u64;
+        w.extend_from_slice(&V1.to_le_bytes());
+        put_uvarint(w, n);
+        put_uvarint(w, n);
+        for p in &self.dynamic {
+            put_string(w, p.bytes());
+        }
+        self.typed.iter().for_each(|c| c.write_prefix(w));
+        self.dynamic.iter().for_each(|p| p.col.write_prefix(w));
+        self.shared.write_prefix(w);
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        self.typed.iter().for_each(|c| c.write(w));
+        self.dynamic.iter().for_each(|p| p.col.write(w));
+        self.shared.write(w);
+    }
+
+    /// An empty object.
+    fn push_default(&mut self) {
+        let _ = self.push_row(|_| Ok(()));
+    }
+
+    fn len(&self) -> usize {
+        self.shared.len()
+    }
+
+    /// Keeps the dynamic paths until the next push.
+    fn clear(&mut self) {
+        self.typed.iter_mut().for_each(Column::clear);
+        self.dynamic.iter_mut().for_each(|p| p.col.clear());
+        self.shared.clear();
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        for c in &mut self.typed {
+            if c.len() > rows {
+                c.truncate(rows);
+            }
+        }
+        for p in &mut self.dynamic {
+            if p.col.len() > rows {
+                p.col.truncate(rows);
+            }
+        }
+        self.shared.truncate(rows);
+    }
+
+    fn consistent(&self) -> bool {
+        let n = self.len();
+        self.typed.iter().all(|c| c.len() == n && c.consistent())
+            && self
+                .dynamic
+                .iter()
+                .all(|p| p.col.len() == n && p.col.consistent())
+            && self.shared.consistent()
+    }
+
+    fn encoded_len(&self) -> usize {
+        let paths: usize = self.dynamic.iter().map(|p| p.bytes().len() + 10).sum();
+        let typed: usize = self.typed.iter().map(Column::encoded_len).sum();
+        let dynamic: usize = self.dynamic.iter().map(|p| p.col.encoded_len()).sum();
+        8 + 20 + paths + typed + dynamic + self.shared.encoded_len()
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::Json(p) if *p == self.params)
+    }
+
+    fn type_name(&self) -> String {
+        ChType::Json(self.params.clone()).to_string()
+    }
+}

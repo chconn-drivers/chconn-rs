@@ -1,0 +1,17 @@
+{
+  "blockRows": [
+    3
+  ],
+  "columns": [
+    {
+      "name": "lc",
+      "type": "LowCardinality(Nullable(String))",
+      "values": [
+        "\\N",
+        "\\N",
+        "\\N"
+      ]
+    }
+  ],
+  "goReadBack": "native: read data for column \"lc\": unexpected EOF"
+}

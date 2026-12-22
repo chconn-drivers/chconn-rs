@@ -1,0 +1,5 @@
+error: columns are matched by one name; `alias` is not supported
+ --> tests/ui/alias_rejected.rs:8:13
+  |
+8 |     #[serde(alias = "old")]
+  |             ^^^^^

@@ -1,0 +1,15 @@
+error: `Row` reads column `id` into two fields
+ --> tests/ui/duplicate_column.rs:9:22
+  |
+9 |     #[serde(rename = "id")]
+  |                      ^^^^
+
+warning: unreachable pattern
+ --> tests/ui/duplicate_column.rs:9:22
+  |
+8 |     id: u64,
+  |     -- matches all the relevant values
+9 |     #[serde(rename = "id")]
+  |                      ^^^^ no value can reach this
+  |
+  = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default

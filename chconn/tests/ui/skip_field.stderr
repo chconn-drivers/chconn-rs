@@ -1,0 +1,11 @@
+error: `Row` does not support skipping a field: every field is a column
+ --> tests/ui/skip_field.rs:9:13
+  |
+9 |     #[serde(skip)]
+  |             ^^^^
+
+error: `Row` does not support skipping a field: every field is a column
+  --> tests/ui/skip_field.rs:16:13
+   |
+16 |     #[serde(skip_serializing_if = "Option::is_none")]
+   |             ^^^^^^^^^^^^^^^^^^^

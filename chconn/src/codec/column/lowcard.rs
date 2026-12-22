@@ -1,0 +1,390 @@
+//! `LowCardinality(T)`: a dictionary of distinct values plus per-row keys.
+
+use std::collections::HashMap;
+
+use foldhash::fast::RandomState;
+
+use super::{AnyColumn, Column, Str};
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::codec::write::put_u64;
+use crate::error::DecodeError;
+
+const KEYS_VERSION: u64 = 1;
+const NEED_GLOBAL_DICTIONARY: u64 = 1 << 8;
+const HAS_ADDITIONAL_KEYS: u64 = 1 << 9;
+const NEED_UPDATE_DICTIONARY: u64 = 1 << 10;
+
+/// A `LowCardinality(T)` column. For `LowCardinality(Nullable(T))` the
+/// dictionary is a `Nullable` column and key 0 is NULL.
+///
+/// Dictionaries shared between blocks are not supported.
+#[derive(Debug, Clone, Default)]
+pub struct LowCardinality<C: Column> {
+    dict: C,
+    keys: Vec<u32>,
+    /// Value → key, used by `push`; rebuilt from `dict` when `index_valid` is false.
+    index: HashMap<Vec<u8>, u32, RandomState>,
+    index_valid: bool,
+    /// Dictionary key of the default value pushed by `push_default`, if any.
+    default_key: Option<u32>,
+}
+
+impl<C: Column> LowCardinality<C> {
+    pub fn new(dict: C) -> Self {
+        Self {
+            dict,
+            keys: Vec::new(),
+            index: HashMap::default(),
+            index_valid: false,
+            default_key: None,
+        }
+    }
+
+    /// The distinct values.
+    pub fn dict(&self) -> &C {
+        &self.dict
+    }
+
+    /// Row `i`'s index into [`dict`](Self::dict); 0 is NULL when the dictionary
+    /// is `Nullable`. Panics when `i >= len()`.
+    pub fn key(&self, i: usize) -> usize {
+        self.keys[i] as usize
+    }
+
+    pub fn keys(&self) -> &[u32] {
+        &self.keys
+    }
+
+    /// Appends a NULL row (key 0) when the dictionary is `Nullable`; `false`,
+    /// with nothing appended, otherwise.
+    pub fn push_null(&mut self) -> bool {
+        if !self.dict.is_nullable() {
+            return false;
+        }
+        self.push_default();
+        true
+    }
+
+    /// The dictionary and the keys, for the row read to swap out a block's
+    /// buffers and back (see [`crate::row::fast`]).
+    pub(crate) fn parts_mut(&mut self) -> (&mut C, &mut Vec<u32>) {
+        (&mut self.dict, &mut self.keys)
+    }
+}
+
+impl LowCardinality<Str> {
+    /// Row `i` as raw bytes. Panics when `i >= len()`.
+    pub fn get(&self, i: usize) -> &[u8] {
+        self.dict.get(self.keys[i] as usize)
+    }
+
+    /// Appends a row, adding `v` to the dictionary the first time it is seen.
+    pub fn push(&mut self, v: &[u8]) {
+        if !self.index_valid {
+            self.index.clear();
+            for (k, s) in self.dict.iter().enumerate() {
+                self.index.entry(s.to_vec()).or_insert(k as u32);
+            }
+            self.index_valid = true;
+        }
+        if let Some(&k) = self.index.get(v) {
+            self.keys.push(k);
+            return;
+        }
+        let k = u32::try_from(self.dict.len()).expect("dictionary exceeds u32 keys");
+        self.dict.push(v);
+        self.index.insert(v.to_vec(), k);
+        self.keys.push(k);
+    }
+}
+
+/// A `String` or `Nullable(String)` dictionary: its values, and its null
+/// map when `Nullable`.
+fn str_dict(dict: &AnyColumn) -> Option<(&Str, Option<&[u8]>)> {
+    match dict {
+        AnyColumn::Str(s) => Some((s, None)),
+        AnyColumn::Nullable(n) => match n.inner() {
+            AnyColumn::Str(s) => Some((s, Some(n.nulls()))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl LowCardinality<AnyColumn> {
+    /// Appends a `String` row, or a non-NULL row when the dictionary is
+    /// `Nullable(String)`, adding `v` to the dictionary the first time it is
+    /// seen.
+    ///
+    /// `false`, with nothing appended, when the dictionary is of another
+    /// type (such as `FixedString`): this is how a column built by
+    /// [`AnyColumn::for_type`] for `LowCardinality(String)` or
+    /// `LowCardinality(Nullable(String))` is filled.
+    pub fn push_bytes(&mut self, v: &[u8]) -> bool {
+        let Some((dict, nulls)) = str_dict(&self.dict) else {
+            return false;
+        };
+        if !self.index_valid {
+            self.index.clear();
+            for (k, b) in dict.iter().enumerate() {
+                if nulls.is_none_or(|n| n[k] == 0) {
+                    self.index.entry(b.to_vec()).or_insert(k as u32);
+                }
+            }
+            self.index_valid = true;
+        }
+        if let Some(&k) = self.index.get(v) {
+            self.keys.push(k);
+            return true;
+        }
+        match &mut self.dict {
+            AnyColumn::Nullable(n) => {
+                // Key 0 of a Nullable dictionary is NULL.
+                if n.is_empty() {
+                    n.push_null();
+                }
+                n.push_with(|c| {
+                    if let AnyColumn::Str(s) = c {
+                        s.push(v);
+                    }
+                });
+            }
+            AnyColumn::Str(s) => s.push(v),
+            _ => return false,
+        }
+        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        self.index.insert(v.to_vec(), k);
+        self.keys.push(k);
+        true
+    }
+}
+
+/// Key width code ClickHouse (and chconn) write: `floor(log2(n) / 8)`, so UInt8
+/// below 256 keys, UInt16 below 65 536, else UInt32.
+fn key_kind(dict_len: usize) -> u64 {
+    match dict_len {
+        0..=255 => 0,
+        256..=65_535 => 1,
+        _ => 2,
+    }
+}
+
+impl<C: Column> LowCardinality<C> {
+    /// [`Column::read`], or with `more` [`Column::read_more`].
+    fn read_rows(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        self.index_valid = false;
+        self.default_key = None;
+        if rows == 0 {
+            self.keys.clear();
+            self.dict.clear();
+            return Ok(());
+        }
+        let flags = r.u64()?;
+        if flags & NEED_GLOBAL_DICTIONARY != 0 {
+            return Err(DecodeError::Unsupported(
+                "LowCardinality global dictionaries".into(),
+            ));
+        }
+        if flags & HAS_ADDITIONAL_KEYS == 0 {
+            return Err(DecodeError::Unsupported(
+                "LowCardinality block without additional keys".into(),
+            ));
+        }
+        let kind = flags & 0xff;
+        if kind > 3 {
+            return Err(DecodeError::Corrupt(format!(
+                "invalid LowCardinality key type {kind}"
+            )));
+        }
+        let key_count = r.u64()?;
+        if key_count > u64::from(u32::MAX) {
+            return Err(DecodeError::Corrupt(format!(
+                "LowCardinality key count {key_count} too large"
+            )));
+        }
+        // Every dictionary entry takes at least one byte (the parser rejects
+        // the one zero-width type, FixedString(0)), so a larger claim cannot
+        // be satisfied yet; checking it here keeps the claim from sizing
+        // anything, such as a Nullable dictionary's null map.
+        let key_count = key_count as usize;
+        if key_count > r.remaining() {
+            return Err(DecodeError::NeedMore(key_count - r.remaining()));
+        }
+        if more {
+            self.dict.read_dict_more(r, key_count)?;
+        } else {
+            self.dict.read_dict(r, key_count)?;
+        }
+        let count = r.u64()?;
+        if count != rows as u64 {
+            return Err(DecodeError::Corrupt(format!(
+                "LowCardinality index count {count} does not match {rows} rows"
+            )));
+        }
+        let width = 1usize << kind;
+        let Some(n) = rows.checked_mul(width) else {
+            return Err(DecodeError::Corrupt("row count × width overflows".into()));
+        };
+        let src = r.bytes(n)?;
+        self.keys.clear();
+        self.keys.reserve(rows);
+        match kind {
+            0 => self.keys.extend(src.iter().map(|&b| u32::from(b))),
+            1 => self.keys.extend(
+                src.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from(u16::from_le_bytes(c))),
+            ),
+            2 => self.keys.extend(
+                src.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c)),
+            ),
+            _ => {
+                for &c in src.as_chunks::<8>().0 {
+                    let k = u64::from_le_bytes(c);
+                    let k = u32::try_from(k).map_err(|_| {
+                        DecodeError::Corrupt(format!("LowCardinality index {k} too large"))
+                    })?;
+                    self.keys.push(k);
+                }
+            }
+        }
+        if let Some(&bad) = self.keys.iter().find(|&&k| k as usize >= key_count) {
+            return Err(DecodeError::Corrupt(format!(
+                "LowCardinality index {bad} out of range for {key_count} keys"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[allow(private_interfaces)]
+impl<C: Column> Column for LowCardinality<C> {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        let version = r.u64()?;
+        if version != KEYS_VERSION {
+            return Err(DecodeError::Unsupported(format!(
+                "LowCardinality keys serialization version {version}"
+            )));
+        }
+        self.dict.read_prefix(r)
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        // Parts this read does not reach keep nothing for `clear_for_more`
+        // or `read_more`.
+        self.clear();
+        self.forget_more();
+        self.read_rows(r, rows, false)
+    }
+
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.read_rows(r, rows, true)
+    }
+
+    fn forget_more(&mut self) {
+        self.dict.forget_more();
+    }
+
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        put_u64(w, KEYS_VERSION);
+        self.dict.write_prefix(w);
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        // A block with no rows carries no keys at all.
+        if self.keys.is_empty() {
+            return;
+        }
+        let kind = key_kind(self.dict.len());
+        put_u64(w, HAS_ADDITIONAL_KEYS | NEED_UPDATE_DICTIONARY | kind);
+        put_u64(w, self.dict.len() as u64);
+        self.dict.write_dict(w);
+        put_u64(w, self.keys.len() as u64);
+        match kind {
+            0 => w.extend(self.keys.iter().map(|&k| k as u8)),
+            1 => {
+                for &k in &self.keys {
+                    w.extend_from_slice(&(k as u16).to_le_bytes());
+                }
+            }
+            _ => {
+                for &k in &self.keys {
+                    w.extend_from_slice(&k.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    // Nullable: key 0 (the NULL slot, created if missing). Otherwise one shared
+    // default entry, added on first use.
+    fn push_default(&mut self) {
+        if self.dict.is_nullable() {
+            if self.dict.is_empty() {
+                self.dict.push_default();
+                self.index_valid = false;
+            }
+            self.keys.push(0);
+            return;
+        }
+        let k = match self.default_key {
+            Some(k) => k,
+            None => {
+                self.dict.push_default();
+                self.index_valid = false;
+                let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+                self.default_key = Some(k);
+                k
+            }
+        };
+        self.keys.push(k);
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.dict.clear();
+        self.index.clear();
+        self.index_valid = false;
+        self.default_key = None;
+    }
+
+    fn clear_for_more(&mut self) {
+        self.dict.clear_for_more();
+        self.clear();
+    }
+
+    // Only the keys: a dictionary entry the dropped rows added stays, unused,
+    // and still matches the index.
+    fn truncate(&mut self, rows: usize) {
+        self.keys.truncate(rows);
+    }
+
+    // The keys at their width, the dictionary, and four u64 (version,
+    // flags, dictionary and key counts); a Nullable dictionary writes no
+    // null map, so this over-counts it by a byte per entry.
+    fn encoded_len(&self) -> usize {
+        let width = 1 << key_kind(self.dict.len());
+        self.keys.len() * width + self.dict.encoded_len() + 32
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::LowCardinality(i) if self.dict.accepts(i))
+    }
+
+    fn type_name(&self) -> String {
+        format!("LowCardinality<{}>", self.dict.type_name())
+    }
+}

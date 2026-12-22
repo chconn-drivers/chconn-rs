@@ -1,0 +1,213 @@
+//! `Tuple(A, B, …)`: on the wire each element's prefix in order, then each
+//! element's data, one whole column after another.
+
+use super::{AnyColumn, Column, read_part};
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::error::DecodeError;
+
+/// The element columns of a [`Tuple`]: an owned tuple of up to 16 columns, or
+/// a `Vec<AnyColumn>`. `element` and `element_mut` panic when `i >= element_count()`.
+pub trait TupleColumns: Send + Sync {
+    /// The number of elements.
+    fn element_count(&self) -> usize;
+    /// Element `i`.
+    fn element(&self, i: usize) -> &dyn Column;
+    /// Element `i`, mutably.
+    fn element_mut(&mut self, i: usize) -> &mut dyn Column;
+}
+
+macro_rules! tuple_columns {
+    ($n:expr; $(($idx:tt, $c:ident)),+) => {
+        impl<$($c: Column),+> TupleColumns for ($($c,)+) {
+            fn element_count(&self) -> usize {
+                $n
+            }
+
+            fn element(&self, i: usize) -> &dyn Column {
+                match i {
+                    $($idx => &self.$idx,)+
+                    _ => panic!("element {i} out of range ({} elements)", $n),
+                }
+            }
+
+            fn element_mut(&mut self, i: usize) -> &mut dyn Column {
+                match i {
+                    $($idx => &mut self.$idx,)+
+                    _ => panic!("element {i} out of range ({} elements)", $n),
+                }
+            }
+        }
+    };
+}
+
+tuple_columns!(1; (0, C0));
+tuple_columns!(2; (0, C0), (1, C1));
+tuple_columns!(3; (0, C0), (1, C1), (2, C2));
+tuple_columns!(4; (0, C0), (1, C1), (2, C2), (3, C3));
+tuple_columns!(5; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4));
+tuple_columns!(6; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5));
+tuple_columns!(7; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6));
+tuple_columns!(8; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7));
+tuple_columns!(9; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8));
+tuple_columns!(10; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9));
+tuple_columns!(11; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10));
+tuple_columns!(12; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10), (11, C11));
+tuple_columns!(13; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10), (11, C11), (12, C12));
+tuple_columns!(14; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10), (11, C11), (12, C12), (13, C13));
+tuple_columns!(15; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10), (11, C11), (12, C12), (13, C13), (14, C14));
+tuple_columns!(16; (0, C0), (1, C1), (2, C2), (3, C3), (4, C4), (5, C5), (6, C6), (7, C7), (8, C8), (9, C9), (10, C10), (11, C11), (12, C12), (13, C13), (14, C14), (15, C15));
+
+impl TupleColumns for Vec<AnyColumn> {
+    fn element_count(&self) -> usize {
+        self.len()
+    }
+
+    fn element(&self, i: usize) -> &dyn Column {
+        &self[i]
+    }
+
+    fn element_mut(&mut self, i: usize) -> &mut dyn Column {
+        &mut self[i]
+    }
+}
+
+/// A `Tuple(A, B, …)` column: one column per element, all of the same length.
+///
+/// Append to the elements through [`columns_mut`](Self::columns_mut); a row is
+/// complete only once every element has it. Every element must end up the same
+/// length: an insert of a tuple whose elements differ is [`Error::Usage`](crate::Error::Usage).
+#[derive(Debug, Clone, Default)]
+pub struct Tuple<S: TupleColumns> {
+    columns: S,
+}
+
+impl<S: TupleColumns> Tuple<S> {
+    pub fn new(columns: S) -> Self {
+        Self { columns }
+    }
+
+    pub fn columns(&self) -> &S {
+        &self.columns
+    }
+
+    pub fn columns_mut(&mut self) -> &mut S {
+        &mut self.columns
+    }
+}
+
+impl<S: TupleColumns> Tuple<S> {
+    /// [`Column::read`], or with `more` [`Column::read_more`].
+    fn read_rows(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        for i in 0..self.columns.element_count() {
+            read_part(self.columns.element_mut(i), r, rows, more)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(private_interfaces)]
+impl<S: TupleColumns> Column for Tuple<S> {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).read_prefix(r)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        // Parts this read does not reach keep nothing for `clear_for_more`
+        // or `read_more`.
+        self.clear();
+        self.forget_more();
+        self.read_rows(r, rows, false)
+    }
+
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.read_rows(r, rows, true)
+    }
+
+    fn forget_more(&mut self) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).forget_more();
+        }
+    }
+
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element(i).write_prefix(w);
+        }
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element(i).write(w);
+        }
+    }
+
+    fn push_default(&mut self) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).push_default();
+        }
+    }
+
+    /// The first element's length, 0 for a tuple without elements.
+    fn len(&self) -> usize {
+        if self.columns.element_count() == 0 {
+            0
+        } else {
+            self.columns.element(0).len()
+        }
+    }
+
+    fn clear(&mut self) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).clear();
+        }
+    }
+
+    fn clear_for_more(&mut self) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).clear_for_more();
+        }
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).truncate(rows);
+        }
+    }
+
+    fn consistent(&self) -> bool {
+        let n = self.len();
+        (0..self.columns.element_count()).all(|i| {
+            let c = self.columns.element(i);
+            c.len() == n && c.consistent()
+        })
+    }
+
+    fn encoded_len(&self) -> usize {
+        (0..self.columns.element_count())
+            .map(|i| self.columns.element(i).encoded_len())
+            .sum()
+    }
+
+    /// Element names are not checked: the server matches elements by position.
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::Tuple(elems)
+            if elems.len() == self.columns.element_count()
+                && elems.iter().enumerate().all(|(i, (_, e))| self.columns.element(i).accepts(e)))
+    }
+
+    fn type_name(&self) -> String {
+        let parts: Vec<String> = (0..self.columns.element_count())
+            .map(|i| self.columns.element(i).type_name())
+            .collect();
+        format!("Tuple<{}>", parts.join(", "))
+    }
+}

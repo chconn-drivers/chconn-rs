@@ -1,0 +1,5 @@
+error: `Row` does not support `#[serde(from)]`: it can change the order or shape serde reads the fields in, and columns map to fields by position
+  --> tests/ui/container_from.rs:20:9
+   |
+20 | #[serde(from = "Wire")]
+   |         ^^^^

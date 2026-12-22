@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features lz4,zstd,tls,time,chrono,uuid -- -D warnings
+      # The only job that runs the trybuild UI test (`compile_fail`).
+      - run: cargo test
+      - run: rustup toolchain install 1.98 --profile minimal
+      - run: cargo +1.98 check
+      - run: cargo +1.98 check --features lz4,zstd,tls,time,chrono,uuid
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --manifest-path chconn/fuzz/Cargo.toml
+      # The fuzz targets' checks on the committed seeds and the Native fixtures.
+      - run: cargo test -p chconn --features fuzzing,lz4,zstd --test fuzz
+
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ch: ["25.8", "26.3", "26.8"]
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:${{ matrix.ch }}
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: 1
+        ports:
+          - 9000:9000
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "clickhouse-client --query 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CHCONN_TEST_URL: clickhouse://default@127.0.0.1:9000/default
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid -- --skip compile_fail
+      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid --test client -- --ignored insert_ten_thousand_blocks

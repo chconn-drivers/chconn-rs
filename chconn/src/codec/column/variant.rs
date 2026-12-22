@@ -1,0 +1,347 @@
+//! `Variant(T1, T2, …)`: a `UInt64` discriminators mode in the prefix, then
+//! each member's prefix; as data one discriminator byte per row (255 is NULL,
+//! otherwise the index of the member holding the row), then each member's
+//! rows as a column of its own.
+
+use super::{AnyColumn, Column};
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::error::{DecodeError, Error};
+
+/// The discriminator of a NULL row.
+const NULL: u8 = 255;
+/// The server's `DiscriminatorsSerializationMode::BASIC`: one byte per row.
+const BASIC_MODE: u64 = 0;
+/// `COMPACT`, which servers write in MergeTree parts but not in Native.
+const COMPACT_MODE: u64 = 1;
+
+/// A `Variant(T1, T2, …)` column: each row is NULL or a value of one member
+/// type. The members are kept in the server's order (by type name).
+#[derive(Debug, Clone)]
+pub struct Variant {
+    discriminators: Vec<u8>,
+    /// Each row's row within its member (0 for NULL).
+    offsets: Vec<u32>,
+    variants: Vec<AnyColumn>,
+    /// Each member's type as [`ChType`]'s `Display` writes it.
+    names: Vec<String>,
+    /// Each member's type; `None` for a Dynamic's shared variant.
+    types: Vec<Option<ChType>>,
+}
+
+impl Variant {
+    /// A column for the members of `Variant(members)`, sorted by name as the
+    /// server sorts them.
+    pub(crate) fn new(members: &[ChType]) -> Result<Self, Error> {
+        if members.is_empty() || members.len() > usize::from(NULL) {
+            return Err(Error::Usage(format!(
+                "a Variant needs 1 to {NULL} members, not {}",
+                members.len()
+            )));
+        }
+        let mut members: Vec<(String, &ChType)> =
+            members.iter().map(|m| (m.to_string(), m)).collect();
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        let variants = members
+            .iter()
+            .map(|(_, m)| AnyColumn::for_type(m))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            discriminators: Vec::new(),
+            offsets: Vec::new(),
+            variants,
+            types: members.iter().map(|(_, m)| Some((*m).clone())).collect(),
+            names: members.into_iter().map(|(n, _)| n).collect(),
+        })
+    }
+
+    /// Row `i`'s member index into [`variant`](Self::variant), `None` for
+    /// NULL. Panics when `i >= len()`.
+    pub fn discriminator(&self, i: usize) -> Option<u8> {
+        let d = self.discriminators[i];
+        (d != NULL).then_some(d)
+    }
+
+    /// Member `d`'s column, holding the rows whose discriminator is `d`.
+    /// Panics when there is no member `d`.
+    pub fn variant(&self, d: u8) -> &AnyColumn {
+        &self.variants[usize::from(d)]
+    }
+
+    /// Row `i`'s row within its member's column; 0 for NULL. Panics when
+    /// `i >= len()`.
+    pub fn offset(&self, i: usize) -> usize {
+        self.offsets[i] as usize
+    }
+
+    /// Appends a row of member type `type_name` (as `ChType`'s `Display`
+    /// writes it, e.g. `Array(UInt8)`): `f` pushes exactly one value to that
+    /// member's column. [`Error::Usage`] when there is no such member or `f`
+    /// pushes some other number of values; when `f` fails (or pushes the
+    /// wrong number) the member is rolled back.
+    pub fn push(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(d) = self.position(type_name) else {
+            return Err(Error::Usage(format!(
+                "Variant({}) has no member {type_name}",
+                self.names.join(", ")
+            )));
+        };
+        self.push_at(d, f)
+    }
+
+    /// [`push`](Self::push) to member `d`.
+    pub(crate) fn push_at(
+        &mut self,
+        d: usize,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let type_name = &self.names[d];
+        let col = &mut self.variants[d];
+        let before = col.len();
+        let offset = u32::try_from(before)
+            .map_err(|_| Error::Usage("a Variant member holds at most 2^32 rows".into()))?;
+        if let Err(e) = f(col) {
+            col.truncate(before);
+            return Err(e);
+        }
+        let after = col.len();
+        if after != before + 1 {
+            col.truncate(before);
+            return Err(Error::Usage(format!(
+                "a Variant row of {type_name} must push 1 value; \
+                 the member went from {before} to {after}"
+            )));
+        }
+        self.discriminators.push(d as u8);
+        self.offsets.push(offset);
+        Ok(())
+    }
+
+    /// Appends a NULL row.
+    pub fn push_null(&mut self) {
+        self.discriminators.push(NULL);
+        self.offsets.push(0);
+    }
+
+    /// A Variant of `members` already sorted by name, each `(name, type,
+    /// column)`; for Dynamic, whose shared variant is a member named
+    /// `SharedVariant` with no type.
+    pub(crate) fn from_sorted(members: Vec<(String, Option<ChType>, AnyColumn)>) -> Self {
+        debug_assert!(members.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut names = Vec::with_capacity(members.len());
+        let mut types = Vec::with_capacity(members.len());
+        let mut variants = Vec::with_capacity(members.len());
+        for (n, t, c) in members {
+            names.push(n);
+            types.push(t);
+            variants.push(c);
+        }
+        Self {
+            discriminators: Vec::new(),
+            offsets: Vec::new(),
+            variants,
+            names,
+            types,
+        }
+    }
+
+    /// The member named `name`.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Each member's type, as [`names`](Self::names); `None` for a
+    /// Dynamic's shared variant.
+    pub(crate) fn types(&self) -> &[Option<ChType>] {
+        &self.types
+    }
+
+    /// Adds an empty member at its place by name and returns its index; the
+    /// rows of the members after it keep their values.
+    pub(crate) fn insert_member(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
+        let d = self.names.partition_point(|n| *n < name);
+        for x in &mut self.discriminators {
+            if *x != NULL && usize::from(*x) >= d {
+                *x += 1;
+            }
+        }
+        self.names.insert(d, name);
+        self.types.insert(d, Some(ty));
+        self.variants.insert(d, col);
+        d
+    }
+
+    /// Drops the members for which `keep` is false; they must hold no rows.
+    pub(crate) fn retain_members(&mut self, keep: &[bool]) {
+        debug_assert_eq!(keep.len(), self.variants.len());
+        let mut to = Vec::with_capacity(keep.len());
+        let mut next = 0u8;
+        for &k in keep {
+            to.push(next);
+            next += u8::from(k);
+        }
+        for x in &mut self.discriminators {
+            if *x != NULL {
+                *x = to[usize::from(*x)];
+            }
+        }
+        let mut it = keep.iter();
+        self.names.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        self.types.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        self.variants.retain(|_| *it.next().unwrap());
+    }
+
+    /// How many of the first `rows` rows each member holds.
+    fn counts(&self, rows: usize) -> Vec<usize> {
+        let mut counts = vec![0; self.variants.len()];
+        for &d in &self.discriminators[..rows] {
+            if let Some(c) = counts.get_mut(usize::from(d)) {
+                *c += 1;
+            }
+        }
+        counts
+    }
+}
+
+#[allow(private_interfaces)]
+impl Column for Variant {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        match r.u64()? {
+            BASIC_MODE => {}
+            COMPACT_MODE => {
+                return Err(DecodeError::Unsupported(
+                    "compact Variant discriminators are not supported \
+                     (servers send the basic mode in Native)"
+                        .into(),
+                ));
+            }
+            m => {
+                return Err(DecodeError::Corrupt(format!(
+                    "unknown Variant discriminators mode {m}"
+                )));
+            }
+        }
+        for c in &mut self.variants {
+            c.read_prefix(r)?;
+        }
+        Ok(())
+    }
+
+    // Every discriminator comes before any member's rows, and only they say
+    // how many rows each member has.
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        let src = r.bytes(rows)?;
+        if u32::try_from(rows).is_err() {
+            return Err(DecodeError::Limit {
+                what: "Variant rows in a block",
+                value: rows as u64,
+                max: u64::from(u32::MAX),
+            });
+        }
+        let n = self.variants.len();
+        let mut counts = vec![0u32; n];
+        self.offsets.clear();
+        self.offsets.reserve(rows);
+        for &d in src {
+            if d == NULL {
+                self.offsets.push(0);
+                continue;
+            }
+            let Some(c) = counts.get_mut(usize::from(d)) else {
+                // Leave no offsets for rows whose discriminators are not kept.
+                self.clear();
+                return Err(DecodeError::Corrupt(format!(
+                    "Variant discriminator {d} out of range for {n} members"
+                )));
+            };
+            self.offsets.push(*c);
+            *c += 1;
+        }
+        self.discriminators.clear();
+        self.discriminators.extend_from_slice(src);
+        for (c, &k) in self.variants.iter_mut().zip(&counts) {
+            c.read(r, k as usize)?;
+        }
+        Ok(())
+    }
+
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        w.extend_from_slice(&BASIC_MODE.to_le_bytes());
+        for c in &self.variants {
+            c.write_prefix(w);
+        }
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        w.extend_from_slice(&self.discriminators);
+        for c in &self.variants {
+            c.write(w);
+        }
+    }
+
+    /// NULL, as the server's default for a Variant.
+    fn push_default(&mut self) {
+        self.push_null();
+    }
+
+    fn len(&self) -> usize {
+        self.discriminators.len()
+    }
+
+    fn clear(&mut self) {
+        self.discriminators.clear();
+        self.offsets.clear();
+        for c in &mut self.variants {
+            c.clear();
+        }
+    }
+
+    // The members even when no row is dropped: one may hold a value whose
+    // row was never appended.
+    fn truncate(&mut self, rows: usize) {
+        let rows = rows.min(self.len());
+        self.discriminators.truncate(rows);
+        self.offsets.truncate(rows);
+        let counts = self.counts(rows);
+        for (c, k) in self.variants.iter_mut().zip(counts) {
+            c.truncate(k);
+        }
+    }
+
+    fn consistent(&self) -> bool {
+        self.discriminators
+            .iter()
+            .all(|&d| d == NULL || usize::from(d) < self.variants.len())
+            && self
+                .variants
+                .iter()
+                .zip(self.counts(self.len()))
+                .all(|(c, k)| c.len() == k && c.consistent())
+    }
+
+    fn encoded_len(&self) -> usize {
+        8 + self.discriminators.len() + self.variants.iter().map(Column::encoded_len).sum::<usize>()
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        matches!(&*t.resolved(), ChType::Variant(members)
+            if members.len() == self.variants.len()
+                && members.iter().zip(&self.names).zip(&self.variants)
+                    .all(|((m, name), c)| m.to_string() == *name && c.accepts(m)))
+    }
+
+    fn type_name(&self) -> String {
+        let parts: Vec<String> = self.variants.iter().map(Column::type_name).collect();
+        format!("Variant<{}>", parts.join(", "))
+    }
+}

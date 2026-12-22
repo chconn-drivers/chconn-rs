@@ -1,0 +1,2609 @@
+//! A serde `Serializer` that appends one row to the columns of an insert.
+//!
+//! A row is a struct whose fields are written positionally: field `i` is
+//! appended to column `map[i]`. Each value is matched against the column the
+//! server declared; one it cannot hold fails the row, and every column is
+//! truncated back to its row count.
+
+use std::fmt;
+
+use serde::Serialize;
+use serde::ser::{
+    self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
+    SerializeTupleStruct, Serializer,
+};
+
+use crate::Value;
+use crate::codec::block::ColumnHeader;
+use crate::codec::column::{
+    AnyColumn, Array, Column, Dynamic, Json, JsonRow, Map, Tuple, Uuid, Variant,
+};
+use crate::codec::types::ChType;
+use crate::error::Error;
+use crate::types::{Bf16, I256, U256};
+use crate::value::{I256_NAME, U256_NAME};
+
+/// Why a value was not appended.
+#[derive(Debug)]
+pub(crate) enum SerError {
+    /// The column cannot hold this kind of value.
+    Mismatch,
+    /// The value is out of the column's range, or too long for it.
+    Value(String),
+    /// The row's own `Serialize` failed with this message.
+    Custom(String),
+    /// Fully formed: names the column already.
+    Done(Error),
+}
+
+impl fmt::Display for SerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SerError::Mismatch => f.write_str("the column cannot hold this type"),
+            SerError::Value(m) | SerError::Custom(m) => f.write_str(m),
+            SerError::Done(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SerError {}
+
+impl ser::Error for SerError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        SerError::Custom(msg.to_string())
+    }
+}
+
+impl SerError {
+    /// The crate error for a value of Rust type `rust` written to column `h`.
+    #[cold]
+    fn at(self, h: &ColumnHeader, rust: &str) -> Error {
+        let got = match self {
+            SerError::Mismatch => rust.to_string(),
+            SerError::Value(m) => format!("{m} ({rust})"),
+            SerError::Custom(m) => m,
+            SerError::Done(e) => return e,
+        };
+        Error::Schema {
+            column: h.name.clone(),
+            expected: h.type_name.clone(),
+            got,
+        }
+    }
+
+    /// The crate error for a failure outside any field: the row's own
+    /// `Serialize` failing before field `pos`, which names the column.
+    #[cold]
+    fn into_error(self, pos: usize, map: &[usize], schema: &[ColumnHeader]) -> Error {
+        match (self, map.get(pos)) {
+            (SerError::Done(e), _) => e,
+            (e, Some(&c)) => e.at(&schema[c], "the row"),
+            (e, None) => row_error("a struct", e.to_string()),
+        }
+    }
+}
+
+#[cold]
+fn row_error(expected: &str, got: String) -> Error {
+    Error::Schema {
+        column: "(row)".into(),
+        expected: expected.into(),
+        got,
+    }
+}
+
+/// The row: a struct whose fields go to `cols[map[i]]`.
+struct RowSer<'a> {
+    cols: &'a mut [AnyColumn],
+    /// Column index of each field.
+    map: &'a [usize],
+    schema: &'a [ColumnHeader],
+    /// Reused for values collected before they are appended (`Vec<u8>`).
+    scratch: &'a mut Vec<u8>,
+    /// The fields appended so far.
+    pos: &'a mut usize,
+}
+
+/// Serializer methods that fail with `err`.
+macro_rules! fail {
+    ($err:expr; $($name:ident($($arg:ty),*) -> $ret:ty;)*) => {$(
+        fn $name(self, $(_: $arg),*) -> Result<$ret, SerError> {
+            Err($err)
+        }
+    )*};
+}
+
+/// Every `Serializer` method but those listed by the caller, failing with `err`.
+macro_rules! fail_rest {
+    ($err:expr) => {
+        fail! { $err;
+            serialize_bool(bool) -> ();
+            serialize_i8(i8) -> ();
+            serialize_i16(i16) -> ();
+            serialize_i32(i32) -> ();
+            serialize_i64(i64) -> ();
+            serialize_i128(i128) -> ();
+            serialize_u16(u16) -> ();
+            serialize_u32(u32) -> ();
+            serialize_u64(u64) -> ();
+            serialize_u128(u128) -> ();
+            serialize_f32(f32) -> ();
+            serialize_f64(f64) -> ();
+            serialize_char(char) -> ();
+            serialize_str(&str) -> ();
+            serialize_bytes(&[u8]) -> ();
+            serialize_none() -> ();
+            serialize_unit() -> ();
+            serialize_unit_struct(&'static str) -> ();
+            serialize_unit_variant(&'static str, u32, &'static str) -> ();
+            serialize_seq(Option<usize>) -> Self::SerializeSeq;
+            serialize_tuple(usize) -> Self::SerializeTuple;
+            serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+            serialize_tuple_variant(&'static str, u32, &'static str, usize)
+                -> Self::SerializeTupleVariant;
+            serialize_map(Option<usize>) -> Self::SerializeMap;
+            serialize_struct_variant(&'static str, u32, &'static str, usize)
+                -> Self::SerializeStructVariant;
+        }
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), SerError> {
+            Err($err)
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), SerError> {
+            Err($err)
+        }
+    };
+}
+
+/// Writes `v` to a column that [`captures`] its values, and returns.
+macro_rules! capture {
+    ($self:ident, $v:expr) => {
+        if captures($self.col) {
+            return write_value($self.col, $self.scratch, $v);
+        }
+    };
+}
+
+#[cold]
+fn not_a_struct() -> SerError {
+    SerError::Done(row_error(
+        "a struct with named fields",
+        "another type".into(),
+    ))
+}
+
+impl<'a> Serializer for RowSer<'a> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = Impossible<(), SerError>;
+    type SerializeTuple = Impossible<(), SerError>;
+    type SerializeTupleStruct = Impossible<(), SerError>;
+    type SerializeTupleVariant = Impossible<(), SerError>;
+    type SerializeMap = Impossible<(), SerError>;
+    type SerializeStruct = Fields<'a>;
+    type SerializeStructVariant = Impossible<(), SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Fields<'a>, SerError> {
+        Ok(Fields { row: self })
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        v.serialize(self)
+    }
+
+    fail! { not_a_struct(); serialize_u8(u8) -> (); }
+    fail_rest!(not_a_struct());
+}
+
+/// The fields of one row, in order.
+struct Fields<'a> {
+    row: RowSer<'a>,
+}
+
+impl Fields<'_> {
+    #[cold]
+    fn count_error(&self, got: String) -> SerError {
+        SerError::Done(row_error(&format!("{} fields", self.row.map.len()), got))
+    }
+}
+
+impl SerializeStruct for Fields<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    #[inline]
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        let Some(&c) = self.row.map.get(*self.row.pos) else {
+            return Err(self.count_error(format!("field `{key}` beyond them")));
+        };
+        let cell = Cell {
+            col: &mut self.row.cols[c],
+            scratch: self.row.scratch,
+        };
+        v.serialize(cell)
+            .map_err(|e| SerError::Done(e.at(&self.row.schema[c], std::any::type_name::<T>())))?;
+        *self.row.pos += 1;
+        Ok(())
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), SerError> {
+        Err(self.count_error(format!("field `{key}` skipped")))
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        if *self.row.pos != self.row.map.len() {
+            return Err(self.count_error(format!("{} fields", self.row.pos)));
+        }
+        Ok(())
+    }
+}
+
+/// One value appended to `col`.
+struct Cell<'a> {
+    col: &'a mut AnyColumn,
+    scratch: &'a mut Vec<u8>,
+}
+
+#[cold]
+fn out_of_range(v: impl fmt::Display) -> SerError {
+    SerError::Value(format!("{v} is out of range"))
+}
+
+/// Appends integer `v` to an integer column it fits.
+#[inline]
+fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
+    macro_rules! fit {
+        ($c:expr) => {
+            $c.push(v.try_into().map_err(|_| out_of_range(v))?)
+        };
+    }
+    match col {
+        AnyColumn::I8(c) => fit!(c),
+        AnyColumn::U8(c) | AnyColumn::Bool(c) => fit!(c),
+        AnyColumn::I16(c) => fit!(c),
+        AnyColumn::U16(c) => fit!(c),
+        AnyColumn::I32(c) => fit!(c),
+        AnyColumn::U32(c) => fit!(c),
+        AnyColumn::I64(c) => fit!(c),
+        AnyColumn::U64(c) => fit!(c),
+        AnyColumn::I128(c) => c.push(v),
+        AnyColumn::U128(c) => fit!(c),
+        AnyColumn::I256(c) => c.push(I256::from(v)),
+        AnyColumn::U256(c) => c.push(U256::from(u128::try_from(v).map_err(|_| out_of_range(v))?)),
+        _ => return Err(SerError::Mismatch),
+    }
+    Ok(())
+}
+
+/// Appends `v` to a `String`, `FixedString` (zero-padded), `UUID` (16
+/// bytes), `Int256` or `UInt256` (32 bytes, little-endian) or
+/// `LowCardinality(String)` column.
+fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
+    match col {
+        AnyColumn::Str(c) => c.push(v),
+        AnyColumn::FixedStr(c) => {
+            if !c.push_padded(v) {
+                return Err(SerError::Value(format!("{} bytes is too long", v.len())));
+            }
+        }
+        AnyColumn::Uuid(c) => match <[u8; 16]>::try_from(v) {
+            Ok(id) => c.push(id),
+            Err(_) => return Err(SerError::Value(format!("{} bytes, not 16", v.len()))),
+        },
+        AnyColumn::I256(c) => c.push(I256(wide_bytes(v)?)),
+        AnyColumn::U256(c) => c.push(U256(wide_bytes(v)?)),
+        AnyColumn::LowCardinality(c) => {
+            if !c.push_bytes(v) {
+                return Err(SerError::Mismatch);
+            }
+        }
+        _ => return Err(SerError::Mismatch),
+    }
+    Ok(())
+}
+
+fn wide_bytes(v: &[u8]) -> Result<[u8; 32], SerError> {
+    <[u8; 32]>::try_from(v).map_err(|_| SerError::Value(format!("{} bytes, not 32", v.len())))
+}
+
+impl<'a> Cell<'a> {
+    /// A sequence value: an `Array` row, a `Tuple` row's elements, a `Map`
+    /// row's `(key, value)` pairs, bytes (a `Vec<u8>` or `[u8; N]`, see
+    /// `push_bytes`), or a [`Value`] (`tuple` for a tuple) for a column that
+    /// [`captures`].
+    fn seq(self, tuple: bool) -> Result<Seq<'a>, SerError> {
+        let scratch = self.scratch;
+        match self.col {
+            col if captures(col) => Ok(Seq::Value {
+                col,
+                scratch,
+                items: Vec::new(),
+                tuple,
+            }),
+            AnyColumn::Array(col) => Ok(Seq::Array { col, scratch }),
+            AnyColumn::Tuple(col) => Ok(Seq::Tuple {
+                col,
+                scratch,
+                pos: 0,
+            }),
+            AnyColumn::Map(col) => Ok(Seq::Pairs {
+                col,
+                scratch,
+                len: 0,
+            }),
+            col @ (AnyColumn::Str(_)
+            | AnyColumn::FixedStr(_)
+            | AnyColumn::Uuid(_)
+            | AnyColumn::LowCardinality(_)) => {
+                scratch.clear();
+                Ok(Seq::Bytes { col, buf: scratch })
+            }
+            _ => Err(SerError::Mismatch),
+        }
+    }
+}
+
+impl<'a> Serializer for Cell<'a> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = Seq<'a>;
+    type SerializeTuple = Seq<'a>;
+    type SerializeTupleStruct = Seq<'a>;
+    type SerializeTupleVariant = Impossible<(), SerError>;
+    type SerializeMap = MapSer<'a>;
+    type SerializeStruct = Captured<'a>;
+    type SerializeStructVariant = Impossible<(), SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_bool(self, v: bool) -> Result<(), SerError> {
+        capture!(self, Value::Bool(v));
+        match self.col {
+            AnyColumn::U8(c) | AnyColumn::Bool(c) => c.push(u8::from(v)),
+            _ => return Err(SerError::Mismatch),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i8(self, v: i8) -> Result<(), SerError> {
+        capture!(self, Value::I8(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_i16(self, v: i16) -> Result<(), SerError> {
+        capture!(self, Value::I16(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_i32(self, v: i32) -> Result<(), SerError> {
+        capture!(self, Value::I32(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_i64(self, v: i64) -> Result<(), SerError> {
+        capture!(self, Value::I64(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_i128(self, v: i128) -> Result<(), SerError> {
+        capture!(self, Value::I128(v));
+        push_int(self.col, v)
+    }
+
+    #[inline]
+    fn serialize_u8(self, v: u8) -> Result<(), SerError> {
+        capture!(self, Value::U8(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_u16(self, v: u16) -> Result<(), SerError> {
+        capture!(self, Value::U16(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_u32(self, v: u32) -> Result<(), SerError> {
+        capture!(self, Value::U32(v));
+        push_int(self.col, v.into())
+    }
+
+    #[inline]
+    fn serialize_u64(self, v: u64) -> Result<(), SerError> {
+        capture!(self, Value::U64(v));
+        push_int(self.col, v.into())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<(), SerError> {
+        capture!(self, Value::U128(v));
+        match (self.col, i128::try_from(v)) {
+            (AnyColumn::U128(c), _) => c.push(v),
+            (AnyColumn::U256(c), _) => c.push(U256::from(v)),
+            (AnyColumn::I256(c), _) => c.push(I256(U256::from(v).0)),
+            (col, Ok(v)) => return push_int(col, v),
+            (_, Err(_)) => return Err(out_of_range(v)),
+        }
+        Ok(())
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<(), SerError> {
+        capture!(self, Value::F32(v));
+        match self.col {
+            AnyColumn::F32(c) => c.push(v),
+            AnyColumn::F64(c) => c.push(v.into()),
+            AnyColumn::Bf16(c) => c.push(Bf16::from_f32(v)),
+            _ => return Err(SerError::Mismatch),
+        }
+        Ok(())
+    }
+
+    /// A `BFloat16` takes the value rounded to `f32` first, then truncated
+    /// to 16 bits.
+    #[inline]
+    fn serialize_f64(self, v: f64) -> Result<(), SerError> {
+        capture!(self, Value::F64(v));
+        match self.col {
+            AnyColumn::F64(c) => c.push(v),
+            AnyColumn::Bf16(c) => c.push(Bf16::from_f32(v as f32)),
+            _ => return Err(SerError::Mismatch),
+        }
+        Ok(())
+    }
+
+    fn serialize_char(self, v: char) -> Result<(), SerError> {
+        self.serialize_str(v.encode_utf8(&mut [0; 4]))
+    }
+
+    #[inline]
+    fn serialize_str(self, v: &str) -> Result<(), SerError> {
+        capture!(self, Value::String(v.into()));
+        match self.col {
+            // A UUID and a wide integer take their bytes, not text.
+            AnyColumn::Uuid(_) | AnyColumn::I256(_) | AnyColumn::U256(_) => Err(SerError::Mismatch),
+            col => push_bytes(col, v.as_bytes()),
+        }
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), SerError> {
+        capture!(self, Value::Bytes(v.into()));
+        push_bytes(self.col, v)
+    }
+
+    fn serialize_none(self) -> Result<(), SerError> {
+        capture!(self, Value::Null);
+        match self.col {
+            AnyColumn::Nothing(c) => c.push(),
+            AnyColumn::Nullable(c) => c.push_null(),
+            AnyColumn::LowCardinality(c) if c.dict().is_nullable() => c.push_default(),
+            _ => return Err(SerError::Mismatch),
+        }
+        Ok(())
+    }
+
+    /// A value of a `Nullable` column, or of any other column as itself.
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), SerError> {
+        let scratch = self.scratch;
+        match self.col {
+            AnyColumn::Nullable(c) => c.try_push_with(|inner| {
+                v.serialize(Cell {
+                    col: inner,
+                    scratch,
+                })
+            }),
+            col => v.serialize(Cell { col, scratch }),
+        }
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        name: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        capture!(self, ValueSer.serialize_newtype_struct(name, v)?);
+        v.serialize(self)
+    }
+
+    /// A `Nothing` row, or a NULL of `Nullable(Nothing)`.
+    fn serialize_unit(self) -> Result<(), SerError> {
+        capture!(self, Value::Null);
+        match self.col {
+            AnyColumn::Nothing(c) => c.push(),
+            AnyColumn::Nullable(c) if matches!(c.inner(), AnyColumn::Nothing(_)) => c.push_null(),
+            _ => return Err(SerError::Mismatch),
+        }
+        Ok(())
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<Seq<'a>, SerError> {
+        self.seq(false)
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Seq<'a>, SerError> {
+        if len != 2 || !matches!(self.col, AnyColumn::Uuid(_)) {
+            return self.seq(true);
+        }
+        let AnyColumn::Uuid(col) = self.col else {
+            return Err(SerError::Mismatch);
+        };
+        Ok(Seq::Words {
+            col,
+            words: [0; 2],
+            pos: 0,
+        })
+    }
+
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Seq<'a>, SerError> {
+        self.seq(true)
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<MapSer<'a>, SerError> {
+        match self.col {
+            AnyColumn::Map(col) => Ok(MapSer::Entries(Entries {
+                col,
+                scratch: self.scratch,
+                keys: 0,
+                values: 0,
+            })),
+            col if captures(col) => Ok(MapSer::Value(Captured::new(col, self.scratch, false))),
+            _ => Err(SerError::Mismatch),
+        }
+    }
+
+    /// A struct is an object, which only a `Variant`, `Dynamic` or `JSON`
+    /// column takes.
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Captured<'a>, SerError> {
+        match self.col {
+            col if captures(col) => Ok(Captured::new(col, self.scratch, true)),
+            _ => Err(SerError::Mismatch),
+        }
+    }
+
+    fail! { SerError::Mismatch;
+        serialize_unit_struct(&'static str) -> ();
+        serialize_unit_variant(&'static str, u32, &'static str) -> ();
+        serialize_tuple_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeTupleVariant;
+        serialize_struct_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeStructVariant;
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), SerError> {
+        Err(SerError::Mismatch)
+    }
+}
+
+/// A sequence value: an `Array` row's elements, a `Tuple` row's elements
+/// (`pos` written so far), a `Map` row's `(key, value)` pairs (`len` written
+/// so far), or bytes collected in `buf`.
+enum Seq<'a> {
+    Array {
+        col: &'a mut Array<AnyColumn>,
+        scratch: &'a mut Vec<u8>,
+    },
+    Tuple {
+        col: &'a mut Tuple<Vec<AnyColumn>>,
+        scratch: &'a mut Vec<u8>,
+        pos: usize,
+    },
+    Pairs {
+        col: &'a mut Map<AnyColumn, AnyColumn>,
+        scratch: &'a mut Vec<u8>,
+        len: usize,
+    },
+    Bytes {
+        col: &'a mut AnyColumn,
+        buf: &'a mut Vec<u8>,
+    },
+    /// A `UUID` row written as two `u64`, high then low.
+    Words {
+        col: &'a mut Uuid,
+        words: [u64; 2],
+        pos: usize,
+    },
+    /// An array or tuple [`Value`] for a column that [`captures`].
+    Value {
+        col: &'a mut AnyColumn,
+        scratch: &'a mut Vec<u8>,
+        items: Vec<Value>,
+        tuple: bool,
+    },
+}
+
+#[cold]
+fn element_count(want: usize, got: impl fmt::Display) -> SerError {
+    SerError::Value(format!("{got} elements, not {want}"))
+}
+
+impl SerializeSeq for Seq<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        match self {
+            Seq::Array { col, scratch } => v.serialize(Cell {
+                col: col.inner_mut(),
+                scratch,
+            }),
+            Seq::Tuple { col, scratch, pos } => {
+                let cols = col.columns_mut();
+                let want = cols.len();
+                let Some(col) = cols.get_mut(*pos) else {
+                    return Err(element_count(want, format!("more than {want}")));
+                };
+                v.serialize(Cell { col, scratch })?;
+                *pos += 1;
+                Ok(())
+            }
+            Seq::Pairs { col, scratch, len } => {
+                v.serialize(PairSer { col, scratch })?;
+                *len += 1;
+                Ok(())
+            }
+            Seq::Bytes { buf, .. } => v.serialize(Byte(buf)),
+            Seq::Words { words, pos, .. } => {
+                let Some(word) = words.get_mut(*pos) else {
+                    return Err(element_count(2, "more than 2"));
+                };
+                v.serialize(Word(word))?;
+                *pos += 1;
+                Ok(())
+            }
+            Seq::Value { items, .. } => {
+                items.push(v.serialize(ValueSer)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        match self {
+            Seq::Array { col, .. } => {
+                col.end_row();
+                Ok(())
+            }
+            Seq::Tuple { col, pos, .. } => {
+                let want = col.columns().len();
+                if pos != want {
+                    return Err(element_count(want, pos));
+                }
+                Ok(())
+            }
+            Seq::Pairs { col, len, .. } => end_map(col, len),
+            Seq::Bytes { col, buf } => push_bytes(col, buf),
+            Seq::Words { col, words, pos } => {
+                if pos != 2 {
+                    return Err(element_count(2, pos));
+                }
+                let mut id = [0; 16];
+                id[..8].copy_from_slice(&words[0].to_be_bytes());
+                id[8..].copy_from_slice(&words[1].to_be_bytes());
+                col.push(id);
+                Ok(())
+            }
+            Seq::Value {
+                col,
+                scratch,
+                items,
+                tuple,
+            } => {
+                let v = if tuple {
+                    Value::Tuple(items)
+                } else {
+                    Value::Array(items)
+                };
+                write_value(col, scratch, v)
+            }
+        }
+    }
+}
+
+impl SerializeTuple for Seq<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+impl SerializeTupleStruct for Seq<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+/// Closes a `Map` row of `len` entries, once each has its key and value.
+fn end_map(col: &mut Map<AnyColumn, AnyColumn>, len: usize) -> Result<(), SerError> {
+    let rows = col.len();
+    let start = if rows == 0 {
+        0
+    } else {
+        col.range(rows - 1).end
+    };
+    if col.keys().len() != start + len || col.values().len() != start + len {
+        return Err(SerError::Value(format!(
+            "{len} map entries without a key and value each"
+        )));
+    }
+    col.push_row(len);
+    Ok(())
+}
+
+/// A `Map` row written from a map: keys and values alternate.
+struct Entries<'a> {
+    col: &'a mut Map<AnyColumn, AnyColumn>,
+    scratch: &'a mut Vec<u8>,
+    keys: usize,
+    values: usize,
+}
+
+impl SerializeMap for Entries<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
+        k.serialize(Cell {
+            col: self.col.keys_mut(),
+            scratch: self.scratch,
+        })?;
+        self.keys += 1;
+        Ok(())
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        v.serialize(Cell {
+            col: self.col.values_mut(),
+            scratch: self.scratch,
+        })?;
+        self.values += 1;
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        if self.keys != self.values {
+            return Err(SerError::Value(format!(
+                "{} map keys for {} values",
+                self.keys, self.values
+            )));
+        }
+        end_map(self.col, self.keys)
+    }
+}
+
+/// One `Map` entry written from a sequence: a `(key, value)` pair.
+struct PairSer<'a> {
+    col: &'a mut Map<AnyColumn, AnyColumn>,
+    scratch: &'a mut Vec<u8>,
+}
+
+impl<'a> PairSer<'a> {
+    fn fields(self) -> Result<PairFields<'a>, SerError> {
+        Ok(PairFields {
+            col: self.col,
+            scratch: self.scratch,
+            pos: 0,
+        })
+    }
+}
+
+impl<'a> Serializer for PairSer<'a> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = PairFields<'a>;
+    type SerializeTuple = PairFields<'a>;
+    type SerializeTupleStruct = PairFields<'a>;
+    type SerializeTupleVariant = Impossible<(), SerError>;
+    type SerializeMap = Impossible<(), SerError>;
+    type SerializeStruct = Impossible<(), SerError>;
+    type SerializeStructVariant = Impossible<(), SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<PairFields<'a>, SerError> {
+        self.fields()
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<PairFields<'a>, SerError> {
+        self.fields()
+    }
+
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<PairFields<'a>, SerError> {
+        self.fields()
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        v.serialize(self)
+    }
+
+    fail! { SerError::Mismatch;
+        serialize_bool(bool) -> ();
+        serialize_i8(i8) -> ();
+        serialize_i16(i16) -> ();
+        serialize_i32(i32) -> ();
+        serialize_i64(i64) -> ();
+        serialize_i128(i128) -> ();
+        serialize_u8(u8) -> ();
+        serialize_u16(u16) -> ();
+        serialize_u32(u32) -> ();
+        serialize_u64(u64) -> ();
+        serialize_u128(u128) -> ();
+        serialize_f32(f32) -> ();
+        serialize_f64(f64) -> ();
+        serialize_char(char) -> ();
+        serialize_str(&str) -> ();
+        serialize_bytes(&[u8]) -> ();
+        serialize_none() -> ();
+        serialize_unit() -> ();
+        serialize_unit_struct(&'static str) -> ();
+        serialize_unit_variant(&'static str, u32, &'static str) -> ();
+        serialize_tuple_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) -> Self::SerializeMap;
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeStructVariant;
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), SerError> {
+        Err(SerError::Mismatch)
+    }
+}
+
+/// The key (`pos` 0) and value (`pos` 1) of one `Map` entry.
+struct PairFields<'a> {
+    col: &'a mut Map<AnyColumn, AnyColumn>,
+    scratch: &'a mut Vec<u8>,
+    pos: usize,
+}
+
+impl SerializeSeq for PairFields<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        let col = match self.pos {
+            0 => self.col.keys_mut(),
+            1 => self.col.values_mut(),
+            _ => return Err(element_count(2, "more than 2")),
+        };
+        v.serialize(Cell {
+            col,
+            scratch: self.scratch,
+        })?;
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        if self.pos != 2 {
+            return Err(element_count(2, self.pos));
+        }
+        Ok(())
+    }
+}
+
+impl SerializeTuple for PairFields<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+impl SerializeTupleStruct for PairFields<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+/// One element of a byte sequence: only a `u8`.
+struct Byte<'a>(&'a mut Vec<u8>);
+
+impl Serializer for Byte<'_> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = Impossible<(), SerError>;
+    type SerializeTuple = Impossible<(), SerError>;
+    type SerializeTupleStruct = Impossible<(), SerError>;
+    type SerializeTupleVariant = Impossible<(), SerError>;
+    type SerializeMap = Impossible<(), SerError>;
+    type SerializeStruct = Impossible<(), SerError>;
+    type SerializeStructVariant = Impossible<(), SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn serialize_u8(self, v: u8) -> Result<(), SerError> {
+        self.0.push(v);
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        v.serialize(self)
+    }
+
+    fail! { SerError::Mismatch;
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct;
+    }
+    fail_rest!(SerError::Mismatch);
+}
+
+/// One `u64` of a `UUID` row written as a pair.
+struct Word<'a>(&'a mut u64);
+
+impl Serializer for Word<'_> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = Impossible<(), SerError>;
+    type SerializeTuple = Impossible<(), SerError>;
+    type SerializeTupleStruct = Impossible<(), SerError>;
+    type SerializeTupleVariant = Impossible<(), SerError>;
+    type SerializeMap = Impossible<(), SerError>;
+    type SerializeStruct = Impossible<(), SerError>;
+    type SerializeStructVariant = Impossible<(), SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<(), SerError> {
+        *self.0 = v;
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        v.serialize(self)
+    }
+
+    fail! { SerError::Mismatch;
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct;
+        serialize_bool(bool) -> ();
+        serialize_i8(i8) -> ();
+        serialize_i16(i16) -> ();
+        serialize_i32(i32) -> ();
+        serialize_i64(i64) -> ();
+        serialize_i128(i128) -> ();
+        serialize_u8(u8) -> ();
+        serialize_u16(u16) -> ();
+        serialize_u32(u32) -> ();
+        serialize_u128(u128) -> ();
+        serialize_f32(f32) -> ();
+        serialize_f64(f64) -> ();
+        serialize_char(char) -> ();
+        serialize_str(&str) -> ();
+        serialize_bytes(&[u8]) -> ();
+        serialize_none() -> ();
+        serialize_unit() -> ();
+        serialize_unit_struct(&'static str) -> ();
+        serialize_unit_variant(&'static str, u32, &'static str) -> ();
+        serialize_seq(Option<usize>) -> Self::SerializeSeq;
+        serialize_tuple(usize) -> Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) -> Self::SerializeMap;
+        serialize_struct_variant(&'static str, u32, &'static str, usize)
+            -> Self::SerializeStructVariant;
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), SerError> {
+        Err(SerError::Mismatch)
+    }
+}
+
+/// Whether `col` takes a whole value at once, its type chosen by the value:
+/// a `Variant`, `Dynamic` or `JSON` column. Its value is collected as a
+/// [`Value`] from the serde calls, then written by [`write_value`].
+fn captures(col: &AnyColumn) -> bool {
+    matches!(
+        col,
+        AnyColumn::Variant(_) | AnyColumn::Dynamic(_) | AnyColumn::Json(_)
+    )
+}
+
+/// A map value: a `Map` row, or a [`Value`] for a column that [`captures`].
+enum MapSer<'a> {
+    Entries(Entries<'a>),
+    Value(Captured<'a>),
+}
+
+impl SerializeMap for MapSer<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
+        match self {
+            MapSer::Entries(e) => e.serialize_key(k),
+            MapSer::Value(c) => c.serialize_key(k),
+        }
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        match self {
+            MapSer::Entries(e) => e.serialize_value(v),
+            MapSer::Value(c) => c.serialize_value(v),
+        }
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        match self {
+            MapSer::Entries(e) => e.end(),
+            MapSer::Value(c) => SerializeMap::end(c),
+        }
+    }
+}
+
+/// A map or struct [`Value`] for a column that [`captures`].
+struct Captured<'a> {
+    col: &'a mut AnyColumn,
+    scratch: &'a mut Vec<u8>,
+    map: ValueMap,
+}
+
+impl<'a> Captured<'a> {
+    fn new(col: &'a mut AnyColumn, scratch: &'a mut Vec<u8>, object: bool) -> Self {
+        Captured {
+            col,
+            scratch,
+            map: ValueMap::new(object),
+        }
+    }
+}
+
+impl SerializeMap for Captured<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
+        self.map.serialize_key(k)
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        self.map.serialize_value(v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        write_value(self.col, self.scratch, SerializeMap::end(self.map)?)
+    }
+}
+
+impl SerializeStruct for Captured<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        SerializeStruct::serialize_field(&mut self.map, key, v)
+    }
+
+    fn end(self) -> Result<(), SerError> {
+        write_value(self.col, self.scratch, SerializeStruct::end(self.map)?)
+    }
+}
+
+/// Collects a value's serde calls as a [`Value`].
+struct ValueSer;
+
+impl Serializer for ValueSer {
+    type Ok = Value;
+    type Error = SerError;
+    type SerializeSeq = ValueSeq;
+    type SerializeTuple = ValueSeq;
+    type SerializeTupleStruct = ValueSeq;
+    type SerializeTupleVariant = Impossible<Value, SerError>;
+    type SerializeMap = ValueMap;
+    type SerializeStruct = ValueMap;
+    type SerializeStructVariant = Impossible<Value, SerError>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_bool(self, v: bool) -> Result<Value, SerError> {
+        Ok(Value::Bool(v))
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<Value, SerError> {
+        Ok(Value::I8(v))
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<Value, SerError> {
+        Ok(Value::I16(v))
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<Value, SerError> {
+        Ok(Value::I32(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Value, SerError> {
+        Ok(Value::I64(v))
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<Value, SerError> {
+        Ok(Value::I128(v))
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<Value, SerError> {
+        Ok(Value::U8(v))
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<Value, SerError> {
+        Ok(Value::U16(v))
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<Value, SerError> {
+        Ok(Value::U32(v))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Value, SerError> {
+        Ok(Value::U64(v))
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Value, SerError> {
+        Ok(Value::U128(v))
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Value, SerError> {
+        Ok(Value::F32(v))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Value, SerError> {
+        Ok(Value::F64(v))
+    }
+
+    fn serialize_char(self, v: char) -> Result<Value, SerError> {
+        Ok(Value::String(v.into()))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Value, SerError> {
+        Ok(Value::String(v.into()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value, SerError> {
+        Ok(Value::Bytes(v.into()))
+    }
+
+    fn serialize_none(self) -> Result<Value, SerError> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Value, SerError> {
+        v.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Value, SerError> {
+        Ok(Value::Null)
+    }
+
+    /// [`Value::I256`] and [`Value::U256`] as themselves (see
+    /// [`I256_NAME`]); any other newtype struct as the value inside.
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        name: &'static str,
+        v: &T,
+    ) -> Result<Value, SerError> {
+        let inner = v.serialize(self)?;
+        let wide = match &inner {
+            Value::Bytes(b) if name == I256_NAME || name == U256_NAME => {
+                <[u8; 32]>::try_from(b.as_slice()).ok()
+            }
+            _ => None,
+        };
+        Ok(match wide {
+            Some(w) if name == I256_NAME => Value::I256(I256(w)),
+            Some(w) => Value::U256(U256(w)),
+            None => inner,
+        })
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<ValueSeq, SerError> {
+        Ok(ValueSeq(Vec::new(), false))
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<ValueSeq, SerError> {
+        Ok(ValueSeq(Vec::new(), true))
+    }
+
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<ValueSeq, SerError> {
+        Ok(ValueSeq(Vec::new(), true))
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<ValueMap, SerError> {
+        Ok(ValueMap::new(false))
+    }
+
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<ValueMap, SerError> {
+        Ok(ValueMap::new(true))
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Value, SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<Value, SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Value, SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, SerError> {
+        Err(SerError::Mismatch)
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, SerError> {
+        Err(SerError::Mismatch)
+    }
+}
+
+/// An array (or, when `.1`, tuple) [`Value`] being collected.
+struct ValueSeq(Vec<Value>, bool);
+
+impl SerializeSeq for ValueSeq {
+    type Ok = Value;
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        self.0.push(v.serialize(ValueSer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value, SerError> {
+        Ok(if self.1 {
+            Value::Tuple(self.0)
+        } else {
+            Value::Array(self.0)
+        })
+    }
+}
+
+impl SerializeTuple for ValueSeq {
+    type Ok = Value;
+    type Error = SerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<Value, SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+impl SerializeTupleStruct for ValueSeq {
+    type Ok = Value;
+    type Error = SerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        SerializeSeq::serialize_element(self, v)
+    }
+
+    fn end(self) -> Result<Value, SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+/// A map [`Value`] being collected; an object for a struct.
+struct ValueMap {
+    entries: Vec<(Value, Value)>,
+    key: Option<Value>,
+    object: bool,
+}
+
+impl ValueMap {
+    fn new(object: bool) -> Self {
+        ValueMap {
+            entries: Vec::new(),
+            key: None,
+            object,
+        }
+    }
+}
+
+impl SerializeMap for ValueMap {
+    type Ok = Value;
+    type Error = SerError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
+        self.key = Some(k.serialize(ValueSer)?);
+        Ok(())
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+        let Some(k) = self.key.take() else {
+            return Err(SerError::Value("a map value without a key".into()));
+        };
+        self.entries.push((k, v.serialize(ValueSer)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value, SerError> {
+        if !self.object {
+            return Ok(Value::Map(self.entries));
+        }
+        let fields = self.entries.into_iter().map(|(k, v)| match k {
+            Value::String(k) => (k, v),
+            k => unreachable!("a struct field name is a string, not {k:?}"),
+        });
+        Ok(Value::Object(fields.collect()))
+    }
+}
+
+impl SerializeStruct for ValueMap {
+    type Ok = Value;
+    type Error = SerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        self.entries
+            .push((Value::String(key.into()), v.serialize(ValueSer)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value, SerError> {
+        SerializeMap::end(self)
+    }
+}
+
+/// Writes `v` to a column that [`captures`] it.
+fn write_value(col: &mut AnyColumn, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
+    match col {
+        AnyColumn::Variant(c) => write_variant(c, scratch, v),
+        AnyColumn::Dynamic(c) => write_dynamic(c, scratch, v),
+        AnyColumn::Json(c) => write_json(c, scratch, v),
+        col => v.serialize(Cell { col, scratch }),
+    }
+}
+
+/// A column push callback that writes `v`; its error is kept in `err`
+/// (see [`kept`]).
+fn writer<'a>(
+    v: &'a Value,
+    scratch: &'a mut Vec<u8>,
+    err: &'a mut Option<SerError>,
+) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> + 'a {
+    move |col| {
+        v.serialize(Cell { col, scratch }).map_err(|e| {
+            let msg = e.to_string();
+            *err = Some(e);
+            Error::Usage(msg)
+        })
+    }
+}
+
+/// The error of a push given a [`writer`]: the writer's when it failed,
+/// else the push's own.
+fn kept(r: Result<(), Error>, err: Option<SerError>) -> Result<(), SerError> {
+    r.map_err(|e| err.unwrap_or_else(|| SerError::Value(e.to_string())))
+}
+
+/// A `Variant` row: NULL, or a value of the member whose type is the
+/// value's own ([`fits`] exactly: a `u64` a `UInt64`, 16 bytes a `UUID`;
+/// an error when several members are, as an empty array is of every
+/// `Array` member), else of the member of the type [`infer`] gives it, else
+/// of the first plain integer member that holds it. No other member takes
+/// it: a `Date`, `Decimal` or `String` member does not take an integer.
+fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
+    if v == Value::Null {
+        c.push_null();
+        return Ok(());
+    }
+    let value = &v;
+    let fitting = |widen: bool| {
+        c.types()
+            .iter()
+            .enumerate()
+            .filter(move |(_, t)| t.as_ref().is_some_and(|t| fits(value, t, widen)))
+            .map(|(d, _)| d)
+    };
+    // A value may be one of several member types as it is (16 bytes a UUID
+    // or a FixedString(16), and so in an Array or Tuple): which one is not
+    // for this to guess.
+    let exact: Vec<usize> = fitting(false).collect();
+    if exact.len() > 1 {
+        let names: Vec<&str> = exact.iter().map(|&d| c.names()[d].as_str()).collect();
+        return Err(SerError::Value(format!(
+            "a value that members {} all take",
+            names.join(", ")
+        )));
+    }
+    let (d, v) = if let Some(&d) = exact.first() {
+        (d, v)
+    } else if let Some((d, x)) = infer(&v)
+        .ok()
+        .and_then(|(ty, x)| Some((c.position(&ty)?, x)))
+    {
+        (d, x)
+    } else if let Some(d) = fitting(true).next() {
+        (d, v)
+    } else {
+        return Err(SerError::Mismatch);
+    };
+    let mut err = None;
+    let r = c.push_at(d, writer(&v, scratch, &mut err));
+    kept(r, err)
+}
+
+/// Whether `v` is a value of type `t` as it is: of the type its serde call
+/// names (a `String` or `LowCardinality(String)` for a string; a `UUID`,
+/// `Int256`, `UInt256` or `FixedString(n)` for bytes of their width), or,
+/// when `widen`, an integer that a plain integer type `t` holds.
+fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
+    use ChType as T;
+    use Value as V;
+    match (v, t) {
+        (_, T::LowCardinality(t)) => fits(v, t, widen),
+        (V::Null, T::Nullable(_)) => true,
+        (v, T::Nullable(t)) => fits(v, t, widen),
+        (V::Bool(_), T::Bool)
+        | (V::F32(_), T::Float32)
+        | (V::F64(_), T::Float64)
+        | (V::String(_), T::String)
+        | (V::I256(_), T::Int256)
+        | (V::U256(_), T::UInt256) => true,
+        (V::Bytes(b), T::Uuid) => b.len() == 16,
+        (V::Bytes(b), T::Int256 | T::UInt256) => b.len() == 32,
+        (V::Bytes(b), T::FixedString(n)) => b.len() == *n,
+        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, widen)),
+        (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
+            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, widen))
+        }
+        (V::Map(m), T::Map(kt, vt)) => m
+            .iter()
+            .all(|(k, x)| fits(k, kt, widen) && fits(x, vt, widen)),
+        (V::Object(o), T::Map(kt, vt)) => {
+            matches!(**kt, T::String) && o.iter().all(|(_, x)| fits(x, vt, widen))
+        }
+        (v, t) => fits_int(v, t, widen),
+    }
+}
+
+/// Whether integer `v` is of plain integer type `t` (exactly its width and
+/// sign unless `widen`, then any that holds it).
+fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
+    use ChType as T;
+    use Value as V;
+    let exact = matches!(
+        (v, t),
+        (V::I8(_), T::Int8)
+            | (V::I16(_), T::Int16)
+            | (V::I32(_), T::Int32)
+            | (V::I64(_), T::Int64)
+            | (V::I128(_), T::Int128)
+            | (V::U8(_), T::UInt8)
+            | (V::U16(_), T::UInt16)
+            | (V::U32(_), T::UInt32)
+            | (V::U64(_), T::UInt64)
+            | (V::U128(_), T::UInt128)
+    );
+    if exact || !widen {
+        return exact;
+    }
+    // The value, or past `i128` a `u128`.
+    let n: Result<i128, u128> = match *v {
+        V::I8(n) => Ok(n.into()),
+        V::I16(n) => Ok(n.into()),
+        V::I32(n) => Ok(n.into()),
+        V::I64(n) => Ok(n.into()),
+        V::I128(n) => Ok(n),
+        V::U8(n) => Ok(n.into()),
+        V::U16(n) => Ok(n.into()),
+        V::U32(n) => Ok(n.into()),
+        V::U64(n) => Ok(n.into()),
+        V::U128(n) => i128::try_from(n).map_err(|_| n),
+        _ => return false,
+    };
+    match (n, t) {
+        (Ok(n), T::Int8) => i8::try_from(n).is_ok(),
+        (Ok(n), T::Int16) => i16::try_from(n).is_ok(),
+        (Ok(n), T::Int32) => i32::try_from(n).is_ok(),
+        (Ok(n), T::Int64) => i64::try_from(n).is_ok(),
+        (Ok(_), T::Int128 | T::Int256) => true,
+        (Ok(n), T::UInt8) => u8::try_from(n).is_ok(),
+        (Ok(n), T::UInt16) => u16::try_from(n).is_ok(),
+        (Ok(n), T::UInt32) => u32::try_from(n).is_ok(),
+        (Ok(n), T::UInt64) => u64::try_from(n).is_ok(),
+        (Ok(n), T::UInt128 | T::UInt256) => n >= 0,
+        (Err(_), T::UInt128 | T::UInt256 | T::Int256) => true,
+        _ => false,
+    }
+}
+
+/// A `Dynamic` row: NULL, or the value as the type [`infer`] gives it.
+fn write_dynamic(c: &mut Dynamic, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
+    if v == Value::Null {
+        c.push_null();
+        return Ok(());
+    }
+    let (ty, v) = infer(&v)?;
+    let mut err = None;
+    let r = c.push(&ty, writer(&v, scratch, &mut err));
+    kept(r, err)
+}
+
+/// A `JSON` row from an object (or a map with string keys): nested objects
+/// are flattened to dotted paths. A typed path takes its value as its
+/// column does; any other path's value is written as the type [`infer`]
+/// gives it. A NULL leaves the path out, as does a `SKIP` path; a type with
+/// a `SKIP REGEXP` is not written ([`Error::Unsupported`]), as its paths
+/// cannot be matched here.
+fn write_json(c: &mut Json, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
+    if !c.params().skip_regexp.is_empty() {
+        return Err(SerError::Done(Error::Unsupported(format!(
+            "writing rows to {}: its SKIP REGEXP paths cannot be matched",
+            c.type_name()
+        ))));
+    }
+    let Ok(entries) = object(v) else {
+        return Err(SerError::Mismatch);
+    };
+    let mut err = None;
+    let r = c.push_row(|row| {
+        flatten(row, entries, None, scratch).map_err(|e| {
+            let msg = e.to_string();
+            err = Some(e);
+            Error::Usage(msg)
+        })
+    });
+    kept(r, err)
+}
+
+/// The entries of an object, or of a map whose keys are all strings; any
+/// other value back.
+fn object(v: Value) -> Result<Vec<(String, Value)>, Value> {
+    match v {
+        Value::Object(o) => Ok(o),
+        Value::Map(m) if m.iter().all(|(k, _)| matches!(k, Value::String(_))) => Ok(m
+            .into_iter()
+            .map(|(k, v)| match k {
+                Value::String(k) => (k, v),
+                _ => unreachable!("every key is a string"),
+            })
+            .collect()),
+        v => Err(v),
+    }
+}
+
+/// Sets the paths of `entries` (under `prefix`) in a JSON row.
+fn flatten(
+    row: &mut JsonRow<'_>,
+    entries: Vec<(String, Value)>,
+    prefix: Option<&str>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), SerError> {
+    for (k, v) in entries {
+        let path = match prefix {
+            Some(p) => format!("{p}.{k}"),
+            None => k,
+        };
+        if v == Value::Null {
+            continue;
+        }
+        let params = row.params();
+        if let Ok(i) = params
+            .typed_paths
+            .binary_search_by(|(p, _)| p.as_str().cmp(&path))
+        {
+            let ty = params.typed_paths[i].1.to_string();
+            let mut err = None;
+            let r = row.typed(&path, writer(&v, scratch, &mut err));
+            kept(r, err)
+                .map_err(|e| SerError::Value(format!("JSON path {path} of type {ty}: {e}")))?;
+            continue;
+        }
+        let skipped = params.skip.iter().any(|s| {
+            path == *s
+                || path
+                    .strip_prefix(s.as_str())
+                    .is_some_and(|r| r.starts_with('.'))
+        });
+        if skipped {
+            continue;
+        }
+        let continues = params.typed_paths.iter().any(|(p, _)| {
+            p.strip_prefix(path.as_str())
+                .is_some_and(|r| r.starts_with('.'))
+        });
+        let v = match object(v) {
+            Ok(o) => {
+                flatten(row, o, Some(&path), scratch)?;
+                continue;
+            }
+            Err(_) if continues => {
+                return Err(SerError::Value(format!(
+                    "JSON path {path} is a value where a typed path continues"
+                )));
+            }
+            Err(v) => v,
+        };
+        let at = |e: SerError| SerError::Value(format!("JSON path {path}: {e}"));
+        let (ty, v) = infer(&v).map_err(at)?;
+        let mut err = None;
+        let r = row.dynamic(&path, &ty, writer(&v, scratch, &mut err));
+        kept(r, err).map_err(at)?;
+    }
+    Ok(())
+}
+
+/// How a value's type is inferred: as JSON input is, with integers apart by
+/// sign and size so an array finds its elements' common type.
+#[derive(Clone, PartialEq)]
+enum Kind {
+    /// An empty array's element.
+    Nothing,
+    /// A non-negative `Int64`.
+    Int,
+    /// A negative `Int64`.
+    Negative,
+    /// A `UInt64` past the `Int64` maximum.
+    UInt,
+    /// Negative integers and `UInt64` ones together: only a float among
+    /// them gives a type (`Float64`).
+    Mixed,
+    Float,
+    Bool,
+    String,
+    Int256,
+    UInt256,
+    Array(Box<Kind>),
+}
+
+/// The common kind of `a` and `b`: integers with floats are `Float64`,
+/// non-negative integers with `UInt64` ones `UInt64`; an empty array's
+/// element takes the other kind. `None` when there is none.
+fn common(a: Kind, b: Kind) -> Option<Kind> {
+    use Kind as K;
+    let number = |k: &Kind| matches!(k, K::Int | K::Negative | K::UInt | K::Mixed | K::Float);
+    Some(match (a, b) {
+        (a, b) if a == b => a,
+        (K::Nothing, k) | (k, K::Nothing) => k,
+        (K::Float, k) | (k, K::Float) if number(&k) => K::Float,
+        (K::Mixed, k) | (k, K::Mixed) if number(&k) => K::Mixed,
+        (K::Negative, K::UInt) | (K::UInt, K::Negative) => K::Mixed,
+        (K::Int, K::UInt) | (K::UInt, K::Int) => K::UInt,
+        (K::Int, K::Negative) | (K::Negative, K::Int) => K::Negative,
+        (K::Array(a), K::Array(b)) => K::Array(Box::new(common(*a, *b)?)),
+        _ => return None,
+    })
+}
+
+#[cold]
+fn cannot_infer(what: impl fmt::Display) -> SerError {
+    SerError::Value(format!("cannot infer a type for {what}"))
+}
+
+/// The kind of `v` (see [`infer`]).
+fn kind(v: &Value) -> Result<Kind, SerError> {
+    let int = |n: i128| match n {
+        n if n < i128::from(i64::MIN) || n > i128::from(u64::MAX) => Err(SerError::Value(format!(
+            "{n} is out of the Int64 and UInt64 ranges"
+        ))),
+        n if n < 0 => Ok(Kind::Negative),
+        n if n > i128::from(i64::MAX) => Ok(Kind::UInt),
+        _ => Ok(Kind::Int),
+    };
+    match v {
+        Value::Bool(_) => Ok(Kind::Bool),
+        Value::String(_) | Value::Bytes(_) => Ok(Kind::String),
+        Value::I8(n) => int((*n).into()),
+        Value::I16(n) => int((*n).into()),
+        Value::I32(n) => int((*n).into()),
+        Value::I64(n) => int((*n).into()),
+        Value::I128(n) => int(*n),
+        Value::U8(n) => int((*n).into()),
+        Value::U16(n) => int((*n).into()),
+        Value::U32(n) => int((*n).into()),
+        Value::U64(n) => int((*n).into()),
+        Value::U128(n) => match i128::try_from(*n) {
+            Ok(n) => int(n),
+            Err(_) => Err(SerError::Value(format!(
+                "{n} is out of the Int64 and UInt64 ranges"
+            ))),
+        },
+        Value::F32(_) | Value::F64(_) => Ok(Kind::Float),
+        Value::I256(_) => Ok(Kind::Int256),
+        Value::U256(_) => Ok(Kind::UInt256),
+        Value::Array(items) | Value::Tuple(items) => {
+            let mut inner = Kind::Nothing;
+            for x in items {
+                inner = common(inner, kind(x)?)
+                    .ok_or_else(|| cannot_infer("an array of mixed types"))?;
+            }
+            Ok(Kind::Array(Box::new(inner)))
+        }
+        Value::Null => Err(cannot_infer("NULL in an array")),
+        Value::Map(_) | Value::Object(_) => Err(cannot_infer("a map")),
+    }
+}
+
+/// The type `v` is written as to a `Dynamic` (or a `JSON` path that is not
+/// typed), and `v` converted to it: as JSON input is inferred, a bool is
+/// `Bool`, an integer `Int64` (`UInt64` past the `Int64` maximum), a float
+/// `Float64`, a string or bytes `String`, an array or tuple `Array` of its
+/// elements' common type (integers with floats are `Float64`, an empty
+/// array `Array(String)`). NULL in an array, a map, and an array of other
+/// mixed types are an error.
+fn infer(v: &Value) -> Result<(String, Value), SerError> {
+    fn name(k: &Kind) -> Result<String, SerError> {
+        Ok(match k {
+            Kind::Nothing | Kind::String => "String".into(),
+            Kind::Int | Kind::Negative => "Int64".into(),
+            Kind::UInt => "UInt64".into(),
+            Kind::Mixed => {
+                return Err(cannot_infer(
+                    "negative integers with integers past the Int64 maximum",
+                ));
+            }
+            Kind::Float => "Float64".into(),
+            Kind::Bool => "Bool".into(),
+            Kind::Int256 => "Int256".into(),
+            Kind::UInt256 => "UInt256".into(),
+            Kind::Array(k) => format!("Array({})", name(k)?),
+        })
+    }
+    /// `v` as a value of kind `k`.
+    fn convert(v: &Value, k: &Kind) -> Value {
+        let float = |v: &Value| match *v {
+            Value::I8(n) => n.into(),
+            Value::I16(n) => n.into(),
+            Value::I32(n) => n.into(),
+            Value::I64(n) => n as f64,
+            Value::I128(n) => n as f64,
+            Value::U8(n) => n.into(),
+            Value::U16(n) => n.into(),
+            Value::U32(n) => n.into(),
+            Value::U64(n) => n as f64,
+            Value::U128(n) => n as f64,
+            Value::F32(n) => n.into(),
+            Value::F64(n) => n,
+            _ => unreachable!("a number"),
+        };
+        match (v, k) {
+            (_, Kind::Float) => Value::F64(float(v)),
+            (Value::Array(items) | Value::Tuple(items), Kind::Array(k)) => {
+                Value::Array(items.iter().map(|x| convert(x, k)).collect())
+            }
+            (v, _) => v.clone(),
+        }
+    }
+    let k = kind(v)?;
+    Ok((name(&k)?, convert(v, &k)))
+}
+
+/// Appends `row` to `cols` (field `i` to column `map[i]`; each column holds
+/// `rows` rows). On an error every column is truncated back to `rows`, so no
+/// field of the row remains.
+pub(crate) fn append_row<T: ?Sized + Serialize>(
+    row: &T,
+    cols: &mut [AnyColumn],
+    map: &[usize],
+    schema: &[ColumnHeader],
+    scratch: &mut Vec<u8>,
+    rows: usize,
+) -> Result<(), Error> {
+    let mut pos = 0;
+    let r = row.serialize(RowSer {
+        cols,
+        map,
+        schema,
+        scratch,
+        pos: &mut pos,
+    });
+    r.map_err(|e| {
+        for c in cols.iter_mut() {
+            c.truncate(rows);
+        }
+        e.into_error(pos, map, schema)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::types::parse;
+
+    struct Block {
+        schema: Vec<ColumnHeader>,
+        cols: Vec<AnyColumn>,
+        map: Vec<usize>,
+        scratch: Vec<u8>,
+        rows: usize,
+    }
+
+    impl Block {
+        fn new(cols: &[(&str, &str)]) -> Self {
+            let schema: Vec<_> = cols
+                .iter()
+                .map(|&(name, ty)| ColumnHeader {
+                    name: name.into(),
+                    type_name: ty.into(),
+                    ty: parse(ty).unwrap(),
+                })
+                .collect();
+            Block {
+                cols: schema
+                    .iter()
+                    .map(|h| AnyColumn::for_type(&h.ty).unwrap())
+                    .collect(),
+                map: (0..schema.len()).collect(),
+                schema,
+                scratch: Vec::new(),
+                rows: 0,
+            }
+        }
+
+        fn append<T: Serialize>(&mut self, row: &T) -> Result<(), Error> {
+            append_row(
+                row,
+                &mut self.cols,
+                &self.map,
+                &self.schema,
+                &mut self.scratch,
+                self.rows,
+            )?;
+            self.rows += 1;
+            Ok(())
+        }
+
+        /// Each column's encoding: equal only if their contents are.
+        fn encoded(&self) -> Vec<Vec<u8>> {
+            self.cols
+                .iter()
+                .map(|c| {
+                    let mut w = Vec::new();
+                    c.write_prefix(&mut w);
+                    c.write(&mut w);
+                    w
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Nested<'a, L> {
+        n: Option<&'a str>,
+        a: Vec<Option<u32>>,
+        lc: Option<&'a str>,
+        last: L,
+    }
+
+    const NESTED: [(&str, &str); 4] = [
+        ("n", "Nullable(String)"),
+        ("a", "Array(Nullable(UInt32))"),
+        ("lc", "LowCardinality(Nullable(String))"),
+        ("last", "UInt8"),
+    ];
+
+    fn nested(i: u32) -> Nested<'static, u8> {
+        const S: [&str; 3] = ["x", "", "yz"];
+        Nested {
+            n: i.is_multiple_of(2).then_some(S[i as usize % 3]),
+            a: (0..i % 4).map(|j| (j % 2 == 1).then_some(j)).collect(),
+            lc: (!i.is_multiple_of(3)).then_some(S[i as usize % 3]),
+            last: i as u8,
+        }
+    }
+
+    fn lc_keys(c: &AnyColumn) -> &[u32] {
+        match c {
+            AnyColumn::LowCardinality(c) => c.keys(),
+            _ => panic!("not LowCardinality"),
+        }
+    }
+
+    /// A `LowCardinality(Nullable(String))` column's rows.
+    fn lc_values(c: &AnyColumn) -> Vec<Option<Vec<u8>>> {
+        let AnyColumn::LowCardinality(c) = c else {
+            panic!("not LowCardinality")
+        };
+        let AnyColumn::Nullable(d) = c.dict() else {
+            panic!("not Nullable")
+        };
+        let AnyColumn::Str(s) = d.inner() else {
+            panic!("not String")
+        };
+        c.keys()
+            .iter()
+            .map(|&k| (!d.is_null(k as usize)).then(|| s.get(k as usize).to_vec()))
+            .collect()
+    }
+
+    /// A row that fails in its last field, after every nested column took a
+    /// value, leaves no row behind: the block encodes as if it was never
+    /// written. (A value it added to the LowCardinality dictionary stays,
+    /// unused, so that column's values are compared instead.)
+    #[test]
+    fn failed_row_rolls_back_nullable_array_and_lowcardinality() {
+        let mut want = Block::new(&NESTED);
+        let mut got = Block::new(&NESTED);
+        for i in 0..20 {
+            want.append(&nested(i)).unwrap();
+            got.append(&nested(i)).unwrap();
+            let bad = Nested {
+                n: Some("new value"),
+                a: vec![Some(1), None, Some(3)],
+                lc: Some("another new value"),
+                last: 256u32,
+            };
+            let e = got.append(&bad).unwrap_err();
+            assert!(
+                matches!(&e, Error::Schema { column, expected, got }
+                    if column == "last" && expected == "UInt8" && got.contains("256")),
+                "{e:?}"
+            );
+            assert!(got.cols.iter().all(|c| c.len() == got.rows));
+        }
+        let (w, g) = (want.encoded(), got.encoded());
+        assert_eq!(w[0], g[0]);
+        assert_eq!(w[1], g[1]);
+        assert_eq!(lc_values(&want.cols[2]), lc_values(&got.cols[2]));
+        assert_eq!(w[3], g[3]);
+    }
+
+    #[derive(Serialize, Clone)]
+    struct Three<A, B, C> {
+        a: A,
+        b: B,
+        c: C,
+    }
+
+    /// Appends `rows` to a block of `cols`, the `None`s failing, and checks
+    /// that it encodes as a block of only the rows that succeeded.
+    fn rolls_back<A: Serialize, B: Serialize, C: Serialize>(
+        cols: &[(&str, &str)],
+        rows: &[(Three<A, B, C>, bool)],
+    ) {
+        let mut want = Block::new(cols);
+        let mut got = Block::new(cols);
+        for (row, ok) in rows {
+            if *ok {
+                want.append(row).unwrap();
+                got.append(row).unwrap();
+            } else {
+                got.append(row).unwrap_err();
+                assert!(got.cols.iter().all(|c| c.len() == got.rows));
+            }
+        }
+        assert_eq!(want.encoded(), got.encoded());
+    }
+
+    /// A value that fails inside an array, after some of its elements were
+    /// appended, leaves none of them: first row, middle row, and each field.
+    #[test]
+    fn failed_array_element_is_rolled_back() {
+        let arr = [
+            ("a", "Array(UInt8)"),
+            ("b", "Array(UInt8)"),
+            ("c", "Array(UInt8)"),
+        ];
+        let good = |i: u16| vec![i, i + 1];
+        let bad = vec![7u16, 300];
+        for field in 0..3 {
+            let row = |i: u16, fail: bool| {
+                let mut r = Three {
+                    a: good(i),
+                    b: good(i),
+                    c: good(i),
+                };
+                if fail {
+                    *[&mut r.a, &mut r.b, &mut r.c][field] = bad.clone();
+                }
+                (r, !fail)
+            };
+            rolls_back(
+                &arr,
+                &[row(0, true), row(1, false), row(2, true), row(3, false)],
+            );
+        }
+        // Nested: the inner array, and a Nullable element.
+        let nested = [
+            ("a", "Array(Array(UInt8))"),
+            ("b", "Array(Nullable(UInt8))"),
+            ("c", "UInt8"),
+        ];
+        let row = |i: u16, a_fails: bool, b_fails: bool| {
+            let last = |fails: bool| if fails { 300 } else { i };
+            (
+                Three {
+                    a: vec![vec![i], vec![i, last(a_fails)]],
+                    b: vec![Some(i), None, Some(last(b_fails))],
+                    c: i,
+                },
+                !a_fails && !b_fails,
+            )
+        };
+        rolls_back(
+            &nested,
+            &[
+                row(0, true, false),
+                row(1, false, false),
+                row(2, false, true),
+                row(3, false, false),
+                row(4, true, false),
+            ],
+        );
+    }
+
+    /// A value that fails inside a `Map` entry or a `Tuple` element, after
+    /// others were appended, leaves none of them.
+    #[test]
+    fn failed_map_and_tuple_values_are_rolled_back() {
+        use std::collections::BTreeMap;
+        let cols = [
+            ("a", "Map(UInt8, UInt8)"),
+            ("b", "Map(UInt8, Array(UInt8))"),
+            ("c", "Tuple(UInt8, Map(UInt8, UInt8))"),
+        ];
+        let row = |i: u16, fail: Option<usize>| {
+            let bad = |f: usize| if fail == Some(f) { 300 } else { i };
+            (
+                Three {
+                    a: BTreeMap::from([(1u16, i), (2, bad(0))]),
+                    b: vec![(1u8, vec![i]), (2, vec![i, bad(1)])],
+                    c: (i, BTreeMap::from([(1u8, i), (2, bad(2))])),
+                },
+                fail.is_none(),
+            )
+        };
+        rolls_back(
+            &cols,
+            &[
+                row(0, Some(0)),
+                row(1, None),
+                row(2, Some(1)),
+                row(3, None),
+                row(4, Some(2)),
+                row(5, None),
+            ],
+        );
+    }
+
+    #[test]
+    fn tuple_and_pair_lengths_must_match() {
+        #[derive(Serialize)]
+        struct R<T> {
+            t: T,
+        }
+        let mut b = Block::new(&[("t", "Tuple(UInt8, UInt8)")]);
+        b.append(&R { t: (1u8, 2u8) }).unwrap();
+        b.append(&R { t: [1u8, 2] }).unwrap();
+        let e = b.append(&R { t: (1u8,) }).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "schema mismatch in column `t`: expected Tuple(UInt8, UInt8), got 1 elements, not 2 ((u8,))"
+        );
+        let e = b.append(&R { t: vec![1u8, 2, 3] }).unwrap_err();
+        assert!(e.to_string().contains("more than 2 elements"), "{e}");
+        assert_eq!(b.cols[0].len(), 2);
+        let mut b = Block::new(&[("t", "Map(UInt8, UInt8)")]);
+        b.append(&R {
+            t: vec![(1u8, 2u8)],
+        })
+        .unwrap();
+        assert!(
+            b.append(&R {
+                t: vec![(1u8, 2u8, 3u8)]
+            })
+            .is_err()
+        );
+        assert!(b.append(&R { t: vec![[1u8]] }).is_err());
+        assert!(b.append(&R { t: vec![1u8] }).is_err());
+        assert_eq!(b.cols[0].len(), 1);
+    }
+
+    #[test]
+    fn nothing_bf16_and_wide_values_map_to_their_columns() {
+        use crate::types::{Bf16, I256, U256};
+        #[derive(Serialize)]
+        struct R {
+            n: (),
+            nn: Option<()>,
+            unit: (),
+            b: f32,
+            b64: f64,
+            i: i64,
+            u: u128,
+            ib: I256,
+        }
+        let mut b = Block::new(&[
+            ("n", "Nothing"),
+            ("nn", "Nullable(Nothing)"),
+            ("unit", "Nullable(Nothing)"),
+            ("b", "BFloat16"),
+            ("b64", "BFloat16"),
+            ("i", "Int256"),
+            ("u", "UInt256"),
+            ("ib", "Int256"),
+        ]);
+        b.append(&R {
+            n: (),
+            nn: None,
+            unit: (),
+            b: 1.5,
+            b64: -2.0,
+            i: -3,
+            u: u128::MAX,
+            ib: I256::MAX,
+        })
+        .unwrap();
+        assert!(b.cols.iter().all(|c| c.len() == 1));
+        for c in &b.cols[1..3] {
+            let AnyColumn::Nullable(c) = c else { panic!() };
+            assert!(c.is_null(0));
+        }
+        let AnyColumn::Bf16(c) = &b.cols[3] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], Bf16::from_f32(1.5));
+        let AnyColumn::Bf16(c) = &b.cols[4] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0].to_f32(), -2.0);
+        let AnyColumn::I256(c) = &b.cols[5] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], I256::from(-3));
+        let AnyColumn::U256(c) = &b.cols[6] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], U256::from(u128::MAX));
+        let AnyColumn::I256(c) = &b.cols[7] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], I256::MAX);
+
+        // Text and other byte lengths do not write a wide integer.
+        #[derive(Serialize)]
+        struct S<'a> {
+            i: &'a str,
+        }
+        let mut b = Block::new(&[("i", "Int256")]);
+        assert!(b.append(&S { i: "1" }).is_err());
+        #[derive(Serialize)]
+        struct N {
+            u: i8,
+        }
+        let mut b = Block::new(&[("u", "UInt256")]);
+        assert!(b.append(&N { u: -1 }).is_err());
+        b.append(&N { u: 1 }).unwrap();
+        // A NULL into a non-nullable `Nothing`, a value into `Nothing`.
+        #[derive(Serialize)]
+        struct V {
+            n: Option<u8>,
+        }
+        let mut b = Block::new(&[("n", "Nothing")]);
+        b.append(&V { n: None }).unwrap();
+        assert!(b.append(&V { n: Some(1) }).is_err());
+        assert_eq!(b.cols[0].len(), 1);
+    }
+
+    #[test]
+    fn truncate_drops_nested_rows() {
+        let mut got = Block::new(&NESTED);
+        let mut want = Block::new(&NESTED);
+        for i in 0..10 {
+            got.append(&nested(i)).unwrap();
+        }
+        for c in &mut got.cols {
+            c.truncate(4);
+        }
+        got.rows = 4;
+        for i in 0..4 {
+            want.append(&nested(i)).unwrap();
+        }
+        for i in 10..20 {
+            got.append(&nested(i)).unwrap();
+            want.append(&nested(i)).unwrap();
+        }
+        let (w, g) = (want.encoded(), got.encoded());
+        assert_eq!(w[0], g[0]);
+        assert_eq!(w[1], g[1]);
+        assert_eq!(lc_keys(&want.cols[2]), lc_keys(&got.cols[2]));
+        assert_eq!(w[3], g[3]);
+    }
+
+    #[test]
+    fn uuid_takes_only_a_pair_of_u64() {
+        #[derive(Serialize)]
+        struct Pair {
+            u: (u64, u64),
+        }
+        #[derive(Serialize)]
+        struct Triple {
+            u: (u64, u64, u64),
+        }
+        #[derive(Serialize)]
+        struct Words {
+            u: (u32, u32),
+        }
+        let mut b = Block::new(&[("u", "UUID")]);
+        b.append(&Pair { u: (1, 2) }).unwrap();
+        let AnyColumn::Uuid(c) = &b.cols[0] else {
+            panic!("not a UUID column");
+        };
+        assert_eq!(c.get(0), [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert!(b.append(&Triple { u: (1, 2, 3) }).is_err());
+        assert!(b.append(&Words { u: (1, 2) }).is_err());
+        assert_eq!(b.cols[0].len(), 1);
+    }
+
+    #[test]
+    fn type_errors_name_column_server_type_and_rust_type() {
+        #[derive(Serialize)]
+        struct R {
+            s: f64,
+        }
+        let mut b = Block::new(&[("s", "String")]);
+        let e = b.append(&R { s: 1.0 }).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "schema mismatch in column `s`: expected String, got f64"
+        );
+        #[derive(Serialize)]
+        struct N {
+            v: i64,
+        }
+        let mut b = Block::new(&[("v", "UInt32")]);
+        let e = b.append(&N { v: -1 }).unwrap_err();
+        assert!(e.to_string().contains("-1 is out of range (i64)"), "{e}");
+        #[derive(Serialize)]
+        struct O {
+            v: Option<i64>,
+        }
+        let mut b = Block::new(&[("v", "Nullable(Int8)")]);
+        b.append(&O { v: Some(-1) }).unwrap();
+        let e = b.append(&O { v: Some(128) }).unwrap_err();
+        assert!(e.to_string().contains("(core::option::Option<i64>)"), "{e}");
+        assert_eq!(b.cols[0].len(), 1);
+        // Only an `Option` writes a `Nullable` column.
+        assert!(b.append(&N { v: 1 }).is_err());
+    }
+
+    #[test]
+    fn values_map_to_their_columns() {
+        #[derive(Serialize)]
+        struct R<'a> {
+            fixed: &'a str,
+            bytes: Vec<u8>,
+            id: uuid_crate::Uuid,
+            lc: &'a str,
+            b: bool,
+            f: f32,
+            big: u128,
+        }
+        let mut b = Block::new(&[
+            ("fixed", "FixedString(4)"),
+            ("bytes", "String"),
+            ("id", "UUID"),
+            ("lc", "LowCardinality(String)"),
+            ("b", "Bool"),
+            ("f", "Float64"),
+            ("big", "UInt128"),
+        ]);
+        let id = uuid_crate::Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        for lc in ["a", "b", "a"] {
+            b.append(&R {
+                fixed: "ab",
+                bytes: vec![0xFF, 0],
+                id,
+                lc,
+                b: true,
+                f: 0.5,
+                big: u128::MAX,
+            })
+            .unwrap();
+        }
+        let AnyColumn::FixedStr(c) = &b.cols[0] else {
+            panic!()
+        };
+        assert_eq!(c.get(0), b"ab\0\0");
+        let AnyColumn::Str(c) = &b.cols[1] else {
+            panic!()
+        };
+        assert_eq!(c.get(2), b"\xFF\0");
+        let AnyColumn::Uuid(c) = &b.cols[2] else {
+            panic!()
+        };
+        assert_eq!(c.get(0), *id.as_bytes());
+        assert_eq!(lc_keys(&b.cols[3]), &[0, 1, 0]);
+        let AnyColumn::Bool(c) = &b.cols[4] else {
+            panic!()
+        };
+        assert_eq!(c.values(), &[1, 1, 1]);
+        let AnyColumn::F64(c) = &b.cols[5] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], 0.5);
+        let AnyColumn::U128(c) = &b.cols[6] else {
+            panic!()
+        };
+        assert_eq!(c.values()[0], u128::MAX);
+
+        #[derive(Serialize)]
+        struct Long<'a> {
+            fixed: &'a str,
+        }
+        let mut b = Block::new(&[("fixed", "FixedString(2)")]);
+        assert!(b.append(&Long { fixed: "abc" }).is_err());
+        assert_eq!(b.cols[0].len(), 0);
+    }
+
+    #[test]
+    fn field_count_must_match_the_columns() {
+        #[derive(Serialize)]
+        struct Two {
+            a: u8,
+            b: u8,
+        }
+        #[derive(Serialize)]
+        struct SkipIf {
+            a: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            b: Option<u8>,
+        }
+        let mut b = Block::new(&[("a", "UInt8")]);
+        assert!(b.append(&Two { a: 1, b: 2 }).is_err());
+        assert_eq!(b.cols[0].len(), 0);
+        let mut b = Block::new(&[("a", "UInt8"), ("b", "Nullable(UInt8)")]);
+        b.append(&SkipIf { a: 1, b: Some(2) }).unwrap();
+        let e = b.append(&SkipIf { a: 1, b: None }).unwrap_err();
+        assert!(e.to_string().contains("skipped"), "{e}");
+        assert!(b.cols.iter().all(|c| c.len() == 1));
+        let e = b.append(&5u8).unwrap_err();
+        assert!(e.to_string().contains("a struct"), "{e}");
+    }
+
+    #[test]
+    fn encoded_len_is_never_short() {
+        let mut b = Block::new(&NESTED);
+        for i in 0..300 {
+            b.append(&nested(i)).unwrap();
+        }
+        for (c, enc) in b.cols.iter().zip(b.encoded()) {
+            let est = c.encoded_len();
+            // Over only by a Nullable dictionary's per-entry null byte.
+            assert!(est >= enc.len(), "{est} < {}", enc.len());
+            assert!(est <= enc.len() + 8, "{est} vs {}", enc.len());
+        }
+    }
+
+    #[test]
+    fn dynamic_types_are_inferred_as_json_input() {
+        use Value as V;
+        let ty = |v: V| infer(&v).map(|(t, _)| t).map_err(|e| e.to_string());
+        assert_eq!(ty(V::U8(1)).unwrap(), "Int64");
+        assert_eq!(ty(V::U64(u64::MAX)).unwrap(), "UInt64");
+        assert_eq!(ty(V::F32(1.0)).unwrap(), "Float64");
+        assert_eq!(ty(V::Bytes(vec![1])).unwrap(), "String");
+        assert_eq!(ty(V::Array(vec![])).unwrap(), "Array(String)");
+        let a = |v: Vec<V>| V::Array(v);
+        assert_eq!(
+            ty(a(vec![V::I8(-1), V::F64(0.5)])).unwrap(),
+            "Array(Float64)"
+        );
+        assert_eq!(
+            ty(a(vec![V::I8(1), V::U64(u64::MAX)])).unwrap(),
+            "Array(UInt64)"
+        );
+        assert_eq!(
+            ty(a(vec![a(vec![]), a(vec![V::I8(-1)])])).unwrap(),
+            "Array(Array(Int64))"
+        );
+        assert_eq!(
+            ty(a(vec![V::I8(-1), V::U64(u64::MAX), V::F64(0.5)])).unwrap(),
+            "Array(Float64)"
+        );
+        for bad in [
+            a(vec![V::I8(-1), V::U64(u64::MAX)]),
+            a(vec![V::I8(1), V::String("x".into())]),
+            a(vec![V::Null]),
+            V::I128(i128::MAX),
+            V::Object(vec![]),
+        ] {
+            assert!(ty(bad.clone()).is_err(), "{bad:?}");
+        }
+        let e = ty(V::U128(u128::MAX)).unwrap_err();
+        assert!(e.contains(&u128::MAX.to_string()), "{e}");
+        let (_, v) = infer(&a(vec![V::I8(1), V::F32(0.5)])).unwrap();
+        assert_eq!(v, a(vec![V::F64(1.0), V::F64(0.5)]));
+    }
+
+    #[derive(Serialize)]
+    struct J {
+        j: Value,
+    }
+
+    fn obj(kv: Vec<(&str, Value)>) -> Value {
+        Value::Object(kv.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    /// Reads row `row` of the block's only column into `T`.
+    fn read<T: for<'a> serde::Deserialize<'a>>(b: &Block, row: usize) -> crate::Result<T> {
+        crate::row::fast::cell(&b.cols[0], row, "j")
+    }
+
+    #[test]
+    fn json_rows_flatten_and_skip() {
+        let mut b = Block::new(&[("j", "JSON(a.b UInt8, SKIP s)")]);
+        let row = obj(vec![
+            ("a", obj(vec![("b", Value::U8(1)), ("c", Value::Null)])),
+            ("s", obj(vec![("t", Value::U8(2))])),
+            ("st", Value::U8(3)),
+        ]);
+        b.append(&J { j: row }).unwrap();
+        let got: serde_json::Value = read(&b, 0).unwrap();
+        assert_eq!(got, serde_json::json!({"a": {"b": 1}, "st": 3}));
+
+        // A value where a typed path goes on fails the row, and leaves
+        // nothing behind.
+        let e = b
+            .append(&J {
+                j: obj(vec![("a", Value::U8(1)), ("x", Value::U8(1))]),
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("typed path continues"), "{e}");
+        assert!(b.cols[0].consistent() && b.cols[0].len() == 1);
+        let e = b.append(&J { j: Value::U8(1) }).unwrap_err();
+        assert!(
+            matches!(&e, Error::Schema { column, .. } if column == "j"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn json_reads_nest_paths() {
+        let mut b = Block::new(&[("j", "JSON")]);
+        let AnyColumn::Json(c) = &mut b.cols[0] else {
+            panic!()
+        };
+        let int = |c: &mut AnyColumn| {
+            let AnyColumn::I64(n) = c else { panic!() };
+            n.push(1);
+            Ok(())
+        };
+        // `a` and `a.b`: not one object.
+        c.push_row(|r| {
+            r.dynamic("a", "Int64", int)?;
+            r.dynamic("a.b", "Int64", int)
+        })
+        .unwrap();
+        // A path deeper than objects are read.
+        let deep = vec!["x"; 129].join(".");
+        c.push_row(|r| r.dynamic(&deep, "Int64", int)).unwrap();
+        let ok = vec!["x"; 128].join(".");
+        c.push_row(|r| r.dynamic(&ok, "Int64", int)).unwrap();
+        let e = read::<Value>(&b, 0).unwrap_err();
+        assert!(e.to_string().contains("`a`"), "{e}");
+        let e = read::<Value>(&b, 1).unwrap_err();
+        assert!(e.to_string().contains("129 segments"), "{e}");
+        let mut v: Value = read(&b, 2).unwrap();
+        for _ in 0..128 {
+            let Value::Object(mut o) = v else { panic!() };
+            assert_eq!(o.len(), 1);
+            v = o.pop().unwrap().1;
+        }
+        assert_eq!(v, Value::I64(1));
+    }
+}

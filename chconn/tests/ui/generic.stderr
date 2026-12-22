@@ -1,0 +1,5 @@
+error: `Row` cannot be derived for generic structs
+ --> tests/ui/generic.rs:7:10
+  |
+7 | struct R<T> {
+  |          ^

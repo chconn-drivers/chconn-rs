@@ -1,0 +1,219 @@
+//! [`AnyColumn`]: a column picked at run time from a server-declared type.
+
+use super::{
+    Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
+    Tuple, Uuid, Variant,
+};
+use crate::codec::reader::Reader;
+use crate::codec::types::ChType;
+use crate::error::{DecodeError, Error};
+use crate::types::{Bf16, I256, U256};
+
+/// Any supported column. Build one with [`AnyColumn::for_type`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum AnyColumn {
+    I8(Num<i8>),
+    U8(Num<u8>),
+    /// `Bool`: a `UInt8` of 0 or 1 on the wire, read as a bool. (A `Bool`
+    /// column used to be [`U8`](AnyColumn::U8); match this variant for it.)
+    Bool(Num<u8>),
+    I16(Num<i16>),
+    U16(Num<u16>),
+    I32(Num<i32>),
+    U32(Num<u32>),
+    I64(Num<i64>),
+    U64(Num<u64>),
+    I128(Num<i128>),
+    U128(Num<u128>),
+    I256(Num<I256>),
+    U256(Num<U256>),
+    Bf16(Num<Bf16>),
+    F32(Num<f32>),
+    F64(Num<f64>),
+    Str(Str),
+    FixedStr(FixedStr),
+    Uuid(Uuid),
+    Nothing(Nothing),
+    Nullable(Box<Nullable<AnyColumn>>),
+    LowCardinality(Box<LowCardinality<AnyColumn>>),
+    Array(Box<Array<AnyColumn>>),
+    Map(Box<Map<AnyColumn, AnyColumn>>),
+    Tuple(Box<Tuple<Vec<AnyColumn>>>),
+    Variant(Box<Variant>),
+    Dynamic(Box<Dynamic>),
+    Json(Box<Json>),
+}
+
+impl AnyColumn {
+    /// An empty column for the server type `t`; [`Error::Unsupported`] when
+    /// this version has no column for it, [`Error::Usage`] for `FixedString(0)`.
+    pub fn for_type(t: &ChType) -> Result<AnyColumn, Error> {
+        use ChType as T;
+        Ok(match t {
+            T::Int8 | T::Enum8(_) => Self::I8(Num::new()),
+            T::UInt8 => Self::U8(Num::new()),
+            T::Bool => Self::Bool(Num::new()),
+            T::Int16 | T::Enum16(_) => Self::I16(Num::new()),
+            T::UInt16 | T::Date => Self::U16(Num::new()),
+            T::Int32 | T::Date32 | T::Decimal(..=9, _) | T::Time => Self::I32(Num::new()),
+            T::UInt32 | T::DateTime(_) | T::Ipv4 => Self::U32(Num::new()),
+            T::Time64(p) if *p > 9 => return Err(Error::Unsupported(t.to_string())),
+            T::Int64
+            | T::DateTime64(..)
+            | T::Decimal(10..=18, _)
+            | T::Time64(_)
+            | T::Interval(_) => Self::I64(Num::new()),
+            T::UInt64 => Self::U64(Num::new()),
+            T::Int128 | T::Decimal(19..=38, _) => Self::I128(Num::new()),
+            T::UInt128 => Self::U128(Num::new()),
+            T::Int256 | T::Decimal(39..=76, _) => Self::I256(Num::new()),
+            T::UInt256 => Self::U256(Num::new()),
+            T::BFloat16 => Self::Bf16(Num::new()),
+            T::SimpleAggregateFunction(_, inner) => Self::for_type(inner)?,
+            T::Float32 => Self::F32(Num::new()),
+            T::Float64 => Self::F64(Num::new()),
+            T::String => Self::Str(Str::new()),
+            T::FixedString(0) => {
+                return Err(Error::Usage("FixedString(0) is not supported".into()));
+            }
+            T::FixedString(n) => Self::FixedStr(FixedStr::new(*n)),
+            T::Ipv6 => Self::FixedStr(FixedStr::new(16)),
+            T::Uuid => Self::Uuid(Uuid::new()),
+            T::Nothing => Self::Nothing(Nothing::new()),
+            // The parser bounds nesting at 32, so this recursion is bounded.
+            T::Nullable(i) => Self::Nullable(Box::new(Nullable::new(Self::for_type(i)?))),
+            T::LowCardinality(i) => {
+                Self::LowCardinality(Box::new(LowCardinality::new(Self::for_type(i)?)))
+            }
+            T::Array(i) => Self::Array(Box::new(Array::new(Self::for_type(i)?))),
+            T::Map(k, v) => Self::Map(Box::new(Map::new(Self::for_type(k)?, Self::for_type(v)?))),
+            T::Tuple(elems) if elems.is_empty() => return Err(Error::Unsupported(t.to_string())),
+            T::Tuple(elems) => Self::Tuple(Box::new(Tuple::new(
+                elems
+                    .iter()
+                    .map(|(_, e)| Self::for_type(e))
+                    .collect::<Result<_, _>>()?,
+            ))),
+            T::Geo(k) => Self::for_type(&k.structure())?,
+            T::Variant(members) => Self::Variant(Box::new(Variant::new(members)?)),
+            T::Dynamic { max_types } => Self::Dynamic(Box::new(Dynamic::new(*max_types))),
+            T::Json(p) => Self::Json(Box::new(Json::new(p)?)),
+            other => return Err(Error::Unsupported(other.to_string())),
+        })
+    }
+}
+
+macro_rules! each {
+    ($self:expr, $c:ident => $body:expr) => {
+        match $self {
+            AnyColumn::I8($c) => $body,
+            AnyColumn::U8($c) => $body,
+            AnyColumn::Bool($c) => $body,
+            AnyColumn::I16($c) => $body,
+            AnyColumn::U16($c) => $body,
+            AnyColumn::I32($c) => $body,
+            AnyColumn::U32($c) => $body,
+            AnyColumn::I64($c) => $body,
+            AnyColumn::U64($c) => $body,
+            AnyColumn::I128($c) => $body,
+            AnyColumn::U128($c) => $body,
+            AnyColumn::I256($c) => $body,
+            AnyColumn::U256($c) => $body,
+            AnyColumn::Bf16($c) => $body,
+            AnyColumn::F32($c) => $body,
+            AnyColumn::F64($c) => $body,
+            AnyColumn::Str($c) => $body,
+            AnyColumn::FixedStr($c) => $body,
+            AnyColumn::Uuid($c) => $body,
+            AnyColumn::Nothing($c) => $body,
+            AnyColumn::Nullable($c) => $body,
+            AnyColumn::LowCardinality($c) => $body,
+            AnyColumn::Array($c) => $body,
+            AnyColumn::Map($c) => $body,
+            AnyColumn::Tuple($c) => $body,
+            AnyColumn::Variant($c) => $body,
+            AnyColumn::Dynamic($c) => $body,
+            AnyColumn::Json($c) => $body,
+        }
+    };
+}
+
+#[allow(private_interfaces)]
+impl Column for AnyColumn {
+    fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
+        each!(self, c => c.read_prefix(r))
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        each!(self, c => c.read(r, rows))
+    }
+
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        each!(self, c => c.read_more(r, rows))
+    }
+
+    fn forget_more(&mut self) {
+        each!(self, c => c.forget_more())
+    }
+
+    fn write_prefix(&self, w: &mut Vec<u8>) {
+        each!(self, c => c.write_prefix(w))
+    }
+
+    fn write(&self, w: &mut Vec<u8>) {
+        each!(self, c => c.write(w))
+    }
+
+    fn read_dict(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        each!(self, c => c.read_dict(r, rows))
+    }
+
+    fn read_dict_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        each!(self, c => c.read_dict_more(r, rows))
+    }
+
+    fn write_dict(&self, w: &mut Vec<u8>) {
+        each!(self, c => c.write_dict(w))
+    }
+
+    fn is_nullable(&self) -> bool {
+        each!(self, c => c.is_nullable())
+    }
+
+    fn push_default(&mut self) {
+        each!(self, c => c.push_default())
+    }
+
+    fn len(&self) -> usize {
+        each!(self, c => c.len())
+    }
+
+    fn clear(&mut self) {
+        each!(self, c => c.clear())
+    }
+
+    fn clear_for_more(&mut self) {
+        each!(self, c => c.clear_for_more())
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        each!(self, c => c.truncate(rows))
+    }
+
+    fn consistent(&self) -> bool {
+        each!(self, c => c.consistent())
+    }
+
+    fn encoded_len(&self) -> usize {
+        each!(self, c => c.encoded_len())
+    }
+
+    fn accepts(&self, t: &ChType) -> bool {
+        each!(self, c => c.accepts(&t.resolved()))
+    }
+
+    fn type_name(&self) -> String {
+        each!(self, c => c.type_name())
+    }
+}
