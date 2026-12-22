@@ -1,6 +1,6 @@
 //! Native blocks: header, BlockInfo and column data.
 
-use super::column::kinds::{Kinds, MAX_EXPANDED, SparseState, read_kinds, read_sparse};
+use super::column::kinds::{Kinds, KindsState, MAX_EXPANDED, read_kinds, read_rows};
 use super::column::{AnyColumn, Column, ColumnSet};
 use super::reader::Reader;
 use super::types::{ChType, parse};
@@ -131,8 +131,8 @@ struct More {
     rows: bool,
     /// The column a skip was reading, which is nobody else's.
     skipped: Option<AnyColumn>,
-    /// Where a sparse column's read stopped.
-    sparse: SparseState,
+    /// Where a sparse or replicated column's read stopped.
+    kinds: KindsState,
 }
 
 impl Partial {
@@ -353,7 +353,7 @@ fn decode_column(
 ) -> Result<(), DecodeError> {
     let resumed = std::mem::take(&mut more.rows);
     let skipped = more.skipped.take();
-    let mut sparse = std::mem::take(&mut more.sparse);
+    let mut st = std::mem::take(&mut more.kinds);
     let name = read_utf8(r, "column name")?;
     let type_name = read_utf8(r, "column type")?;
     // The type is parsed once per block, when the kinds or a new column need it.
@@ -373,11 +373,6 @@ fn decode_column(
     } else {
         Kinds::default()
     };
-    if kinds.replicated {
-        return Err(DecodeError::Unsupported(format!(
-            "replicated serialization of column `{name}`"
-        )));
-    }
     if let Target::Skip = target {
         let mut col = match skipped {
             Some(col) if resumed => col,
@@ -391,7 +386,7 @@ fn decode_column(
         let mut in_rows = false;
         let read = col.read_prefix(r).and_then(|()| {
             in_rows = true;
-            read_rows(&mut col, r, rows, &kinds, &mut sparse, resumed)
+            read_rows(&mut col, r, rows, &kinds, &mut st, resumed)
         });
         return read.map_err(|e| {
             if in_rows && matches!(e, DecodeError::NeedMore(_)) {
@@ -400,7 +395,7 @@ fn decode_column(
                 *more = More {
                     rows: true,
                     skipped: Some(col),
-                    sparse,
+                    kinds: st,
                 };
             }
             in_named_column(e, &name)
@@ -462,11 +457,11 @@ fn decode_column(
     col.read_prefix(r)
         .and_then(|()| {
             in_rows = true;
-            read_rows(col, r, rows, &kinds, &mut sparse, resumed)
+            read_rows(col, r, rows, &kinds, &mut st, resumed)
         })
         .map_err(|e| {
             more.rows = in_rows && matches!(e, DecodeError::NeedMore(_));
-            more.sparse = sparse;
+            more.kinds = st;
             // A failed read can leave nested parts out of step (a null map
             // or offsets without their values); leave the column empty.
             if more.rows {
@@ -476,25 +471,6 @@ fn decode_column(
             }
             in_column(e, schema, first, i)
         })
-}
-
-/// Reads a column's `rows` rows as its `kinds` lay them out, going on from
-/// where the last attempt stopped when `resumed`.
-fn read_rows(
-    col: &mut dyn Column,
-    r: &mut Reader<'_>,
-    rows: usize,
-    kinds: &Kinds,
-    sparse: &mut SparseState,
-    resumed: bool,
-) -> Result<(), DecodeError> {
-    if kinds.sparse {
-        read_sparse(col, r, rows, sparse, resumed)
-    } else if resumed {
-        col.read_more(r, rows)
-    } else {
-        col.read(r, rows)
-    }
 }
 
 /// Prefixes a column error with the column's name.
@@ -1100,6 +1076,240 @@ mod tests {
             ),
             "{e:?}"
         );
+    }
+
+    /// The bytes of a replicated column after its type: its kinds
+    /// (`kinds`, replicated in them), the values' prefix, the indexes `idx`
+    /// at `width` bytes each, the value count `n`, then `data`.
+    fn replicated(
+        kinds: &[u8],
+        prefix: &[u8],
+        idx: &[u64],
+        width: u8,
+        n: usize,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut w = kinds.to_vec();
+        w.extend(prefix);
+        put_uvarint(&mut w, idx.len() as u64);
+        w.push(width);
+        for &i in idx {
+            w.extend(&i.to_le_bytes()[..usize::from(width)]);
+        }
+        put_uvarint(&mut w, n as u64);
+        w.extend(data);
+        w
+    }
+
+    /// Each type's values, replicated, read as the rows the indexes name;
+    /// the expected rows are pushed one by one, not taken.
+    #[test]
+    fn replicated_columns() {
+        fn s(c: &mut AnyColumn) -> &mut Str {
+            let AnyColumn::Str(s) = c else {
+                panic!("{c:?}")
+            };
+            s
+        }
+        type Push = fn(&mut AnyColumn, usize);
+        let cases: &[(&str, Push)] = &[
+            ("UInt64", |c, j| {
+                let AnyColumn::U64(n) = c else { panic!() };
+                n.push(j as u64 * 7 + 1);
+            }),
+            ("String", |c, j| s(c).push_str(&"\u{e9}".repeat(j + 1))),
+            ("Nullable(String)", |c, j| {
+                let AnyColumn::Nullable(n) = c else { panic!() };
+                if j % 2 == 0 {
+                    n.push_null();
+                } else {
+                    n.push_with(|c| s(c).push_str(&j.to_string()));
+                }
+            }),
+            ("Array(String)", |c, j| {
+                let AnyColumn::Array(a) = c else { panic!() };
+                a.push_with(|c| (0..j).for_each(|k| s(c).push_str(&k.to_string())));
+            }),
+            ("Map(String, UInt8)", |c, j| {
+                let AnyColumn::Map(m) = c else { panic!() };
+                for k in 0..j {
+                    s(m.keys_mut()).push_str(&k.to_string());
+                    let AnyColumn::U8(v) = m.values_mut() else {
+                        panic!()
+                    };
+                    v.push(k as u8);
+                }
+                m.push_row(j);
+            }),
+            ("LowCardinality(String)", |c, j| {
+                let AnyColumn::LowCardinality(l) = c else {
+                    panic!()
+                };
+                assert!(l.push_bytes(format!("v{}", j % 3).as_bytes()));
+            }),
+            ("LowCardinality(Nullable(String))", |c, j| {
+                let AnyColumn::LowCardinality(l) = c else {
+                    panic!()
+                };
+                if j == 1 {
+                    assert!(l.push_null());
+                } else {
+                    assert!(l.push_bytes(format!("v{j}").as_bytes()));
+                }
+            }),
+            ("Variant(String, UInt64)", |c, j| {
+                let AnyColumn::Variant(v) = c else { panic!() };
+                match j % 3 {
+                    0 => v.push_null(),
+                    1 => v
+                        .push("String", |c| {
+                            s(c).push_str("x");
+                            Ok(())
+                        })
+                        .unwrap(),
+                    _ => v
+                        .push("UInt64", |c| {
+                            let AnyColumn::U64(n) = c else { panic!() };
+                            n.push(j as u64);
+                            Ok(())
+                        })
+                        .unwrap(),
+                }
+            }),
+            ("Dynamic", |c, j| {
+                let AnyColumn::Dynamic(d) = c else { panic!() };
+                match j % 3 {
+                    0 => d.push_null(),
+                    1 => d
+                        .push("String", |c| {
+                            s(c).push_str("y");
+                            Ok(())
+                        })
+                        .unwrap(),
+                    _ => d
+                        .push("Int8", |c| {
+                            let AnyColumn::I8(n) = c else { panic!() };
+                            n.push(-(j as i8));
+                            Ok(())
+                        })
+                        .unwrap(),
+                }
+            }),
+            ("Tuple(UInt8, String)", |c, j| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                let [AnyColumn::U8(a), b] = &mut t.columns_mut()[..] else {
+                    panic!()
+                };
+                a.push(j as u8);
+                s(b).push_str(&format!("t{j}"));
+            }),
+        ];
+        // Every value first, so the dictionaries and types come in the same
+        // order; then repeats.
+        let idx = [0u64, 1, 2, 3, 3, 1, 0, 2, 2];
+        for &(ty, push) in cases {
+            let t = parse(ty).unwrap();
+            let (mut values, mut want) = (
+                AnyColumn::for_type(&t).unwrap(),
+                AnyColumn::for_type(&t).unwrap(),
+            );
+            (0..4).for_each(|j| push(&mut values, j));
+            idx.iter().for_each(|&j| push(&mut want, j as usize));
+            let (mut prefix, mut data) = (Vec::new(), Vec::new());
+            values.write_prefix(&mut prefix);
+            values.write(&mut data);
+            // A Tuple's kinds are followed by its elements'.
+            let kinds: &[u8] = if ty.starts_with("Tuple") {
+                &[1, 4, 0, 0]
+            } else {
+                &[1, 4]
+            };
+            let want = dense(&[("a", ty)], &vec![want]);
+            for width in [1, 2, 4, 8] {
+                let rest = replicated(kinds, &prefix, &idx, width, 4, &data);
+                decodes_as(&raw_block(idx.len(), &[("a", ty, rest)]), &want);
+            }
+        }
+    }
+
+    /// Replicated over sparse (the combination kind), and a replicated
+    /// Tuple with a sparse element.
+    #[test]
+    fn replicated_sparse_values() {
+        // Five values, sparse: 0, 7, 0, 0, 9.
+        let mut data = groups(5, &[1, 4]);
+        data.extend(le(&[7, 9]));
+        let idx = [4u64, 0, 1, 1, 4, 2, 3];
+        let rest = replicated(&[1, 5, 3, 0, 1, 3], &[], &idx, 1, 5, &data);
+        let mut n = Num::<u64>::new();
+        [9, 0, 7, 7, 9, 0, 0].iter().for_each(|&x| n.push(x));
+        decodes_as(
+            &raw_block(idx.len(), &[("a", "UInt64", rest)]),
+            &dense(&[("a", "UInt64")], &(&mut n,)),
+        );
+        // Tuple(UInt32, String) of three values, its first element sparse.
+        let ty = "Tuple(UInt32, String)";
+        let mut data = groups(3, &[2]);
+        data.extend(5u32.to_le_bytes());
+        data.extend(b"\x01a\x01b\x01c");
+        let idx = [2u64, 2, 0, 1];
+        let rest = replicated(&[1, 4, 1, 0], &[], &idx, 2, 3, &data);
+        let t = parse(ty).unwrap();
+        let mut want = AnyColumn::for_type(&t).unwrap();
+        let AnyColumn::Tuple(tc) = &mut want else {
+            panic!()
+        };
+        let [AnyColumn::U32(a), AnyColumn::Str(b)] = &mut tc.columns_mut()[..] else {
+            panic!()
+        };
+        [5, 5, 0, 0].iter().for_each(|&x| a.push(x));
+        ["c", "c", "a", "b"].iter().for_each(|x| b.push_str(x));
+        decodes_as(
+            &raw_block(idx.len(), &[("t", ty, rest)]),
+            &dense(&[("t", ty)], &vec![want]),
+        );
+    }
+
+    #[test]
+    fn replicated_indexes_are_checked() {
+        let data = le(&[1, 2]);
+        let decode = |rest: Vec<u8>, rows: usize| {
+            let bytes = raw_block(rows, &[("a", "UInt64", rest)]);
+            decode_block_any(&mut Reader::new(&bytes), TCP, &mut Vec::new(), &mut None).unwrap_err()
+        };
+        // An index past the values.
+        let e = decode(replicated(&[1, 4], &[], &[0, 2], 1, 2, &data), 2);
+        assert!(
+            matches!(&e, DecodeError::Corrupt(m) if m.contains("index 2 of 2")),
+            "{e:?}"
+        );
+        // Fewer indexes than rows.
+        let e = decode(replicated(&[1, 4], &[], &[0], 1, 2, &data), 2);
+        assert!(
+            matches!(&e, DecodeError::Corrupt(m) if m.contains("1 indexes for 2 rows")),
+            "{e:?}"
+        );
+        // An index width the server never writes.
+        let e = decode(replicated(&[1, 4], &[], &[0, 1], 3, 2, &data), 2);
+        assert!(
+            matches!(&e, DecodeError::Corrupt(m) if m.contains("width 3")),
+            "{e:?}"
+        );
+        // Values past the bound.
+        let mut rest = vec![1, 4, 1, 1, 0];
+        put_uvarint(&mut rest, MAX_EXPANDED as u64 + 1);
+        let e = decode(rest, 1);
+        assert!(matches!(e, DecodeError::Limit { .. }), "{e:?}");
+        // A wide value repeated past the bound.
+        let big = "x".repeat(1 << 20);
+        let mut data = Vec::new();
+        put_string(&mut data, big.as_bytes());
+        let rows = MAX_EXPANDED / big.len() + 1;
+        let rest = replicated(&[1, 4], &[], &vec![0; rows], 1, 1, &data);
+        let bytes = raw_block(rows, &[("a", "String", rest)]);
+        let e = decode_block_any(&mut Reader::new(&bytes), TCP, &mut Vec::new(), &mut None)
+            .unwrap_err();
+        assert!(matches!(e, DecodeError::Limit { .. }), "{e:?}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use foldhash::fast::RandomState;
 
+use super::kinds::check_expanded;
 use super::{AnyColumn, Column, Str};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -323,6 +324,13 @@ impl<C: Column> Column for LowCardinality<C> {
                 }
             }
         }
+    }
+
+    // The dictionary stays as it is.
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        check_expanded(idx.len().saturating_mul(4))?;
+        self.keys = idx.iter().map(|&i| self.keys[i as usize]).collect();
+        Ok(())
     }
 
     // Nullable: key 0 (the NULL slot, created if missing). Otherwise one shared

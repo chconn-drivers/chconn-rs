@@ -1,9 +1,11 @@
 //! What a server sends by protocol revision beyond a column's type: sparse
-//! columns, and Log and ProfileEvents blocks that are compressed with the
-//! data. Integration tests against a live server named by
+//! and replicated columns, and Log and ProfileEvents blocks that are
+//! compressed with the data. Integration tests against a live server named by
 //! `CHCONN_TEST_URL`; skipped when it is unset.
 
-use chconn::codec::column::{AnyColumn, Column, FixedStr, Nullable, Num, Str, Tuple};
+use chconn::codec::column::{
+    AnyColumn, Array, Column, DynValue, FixedStr, LowCardinality, Map, Nullable, Num, Str, Tuple,
+};
 use chconn::{Compression, Config, Conn, Error};
 
 fn config() -> Option<Config> {
@@ -351,4 +353,186 @@ async fn json_with_only_shared_data() {
             assert_eq!(rows, 2000, "{method}, block {block}");
         }
     }
+}
+
+/// `ARRAY JOIN` repeats each row once per element; a server from revision
+/// 54482 on sends the repeated columns replicated.
+#[tokio::test]
+async fn replicated_rows_of_array_join() {
+    type Cols = (
+        Num<u64>,
+        Str,
+        Array<Num<u64>>,
+        Nullable<Num<u64>>,
+        Tuple<(Num<u64>, Str)>,
+        Map<Str, Num<u64>>,
+        LowCardinality<Str>,
+        Num<u64>,
+    );
+    const N: u64 = 3000;
+    // Each row of numbers(N) and its elements, as the query returns them.
+    let want: Vec<(u64, u64)> = (0..N)
+        .flat_map(|n| (0..n % 4).map(move |j| (n, j)))
+        .collect();
+    for (method, mut conn) in connections().await {
+        for block in [1, 7, 65_536] {
+            let mut cols: Cols = (
+                Num::new(),
+                Str::new(),
+                Array::new(Num::new()),
+                Nullable::new(Num::new()),
+                Tuple::default(),
+                Map::new(Str::new(), Num::new()),
+                LowCardinality::new(Str::new()),
+                Num::new(),
+            );
+            let (c0, c1, c2, c3, c4, c5, c6, c7) = &mut cols;
+            let mut sel = conn
+                .query(&format!(
+                    "SELECT number, toString(number), [number, number * 2], \
+                     if(number % 3 = 0, NULL, number), (number, repeat('t', number % 5)), \
+                     map(toString(number), number), toLowCardinality(toString(number % 3)), \
+                     arrayJoin(range(number % 4))::UInt64 FROM numbers({N})"
+                ))
+                .setting("max_block_size", block)
+                .select((c0, c1, c2, c3, c4, c5, c6, c7))
+                .await
+                .unwrap();
+            let mut at = 0;
+            while sel.next().await.unwrap() {
+                let (n, s, a, nn, t, m, lc, j) = sel.columns();
+                let (t0, t1) = t.columns();
+                for r in 0..n.len() {
+                    let (wn, wj) = want[at];
+                    let at_ = format!("{method}, block {block}, row {at}");
+                    assert_eq!((n.values()[r], j.values()[r]), (wn, wj), "{at_}");
+                    assert_eq!(s.get_str(r).unwrap(), wn.to_string(), "{at_}");
+                    assert_eq!(&a.inner().values()[a.range(r)], &[wn, wn * 2], "{at_}");
+                    assert_eq!(nn.is_null(r), wn % 3 == 0, "{at_}");
+                    if wn % 3 != 0 {
+                        assert_eq!(nn.inner().values()[r], wn, "{at_}");
+                    }
+                    assert_eq!(t0.values()[r], wn, "{at_}");
+                    assert_eq!(
+                        t1.get_str(r).unwrap(),
+                        "t".repeat((wn % 5) as usize),
+                        "{at_}"
+                    );
+                    let e = m.range(r);
+                    assert_eq!(e.len(), 1, "{at_}");
+                    assert_eq!(m.keys().get_str(e.start).unwrap(), wn.to_string(), "{at_}");
+                    assert_eq!(m.values().values()[e.start], wn, "{at_}");
+                    assert_eq!(lc.get(r), (wn % 3).to_string().as_bytes(), "{at_}");
+                    at += 1;
+                }
+            }
+            assert_eq!(at, want.len(), "{method}, block {block}");
+        }
+        // Dynamic, read as AnyColumn, and the whole result skipped.
+        let mut sel = conn
+            .query("SELECT number::Dynamic, arrayJoin([1, 2]) FROM numbers(1000)")
+            .select_any()
+            .await
+            .unwrap();
+        let mut at = 0u64;
+        while sel.next().await.unwrap() {
+            let AnyColumn::Dynamic(d) = &sel.columns()[0] else {
+                panic!("{:?}", sel.columns()[0].type_name())
+            };
+            for r in 0..d.len() {
+                let DynValue::Typed { col, row, .. } = d.get(r) else {
+                    panic!("{method}, row {at}")
+                };
+                let AnyColumn::U64(v) = col else { panic!() };
+                assert_eq!(v.values()[row], at / 2, "{method}");
+                at += 1;
+            }
+        }
+        assert_eq!(at, 2000, "{method}");
+        drop(sel);
+        conn.exec("SELECT toString(number), arrayJoin([1, 2, 3]) FROM numbers(10000)")
+            .await
+            .unwrap();
+    }
+}
+
+/// A `JOIN` repeats the rows of one side once per match; of a MergeTree
+/// table with sparse columns, the repeated columns come sparse and
+/// replicated at once.
+#[tokio::test]
+async fn replicated_rows_of_join() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_replicated_join";
+    conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    // Sparse Nullable columns where the server has them.
+    let nullable_sparse = ", serialization_info_version = 'with_types', \
+                           nullable_serialization_version = 'allow_sparse'";
+    let create = |extra: &str| {
+        format!(
+            "CREATE TABLE {table} (id UInt64, s String, n Nullable(UInt32), \
+             t Tuple(a UInt32, b String)) ENGINE = MergeTree ORDER BY id \
+             SETTINGS ratio_of_defaults_for_sparse_serialization = 0.1, \
+             min_bytes_for_wide_part = 0{extra}"
+        )
+    };
+    match conn.exec(&create(nullable_sparse)).await {
+        Ok(()) => {}
+        Err(Error::Server(e)) if e.code == 115 => conn.exec(&create("")).await.unwrap(),
+        Err(e) => panic!("{e}"),
+    }
+    conn.exec(&format!(
+        "INSERT INTO {table} SELECT number, if(number % 7 = 0, toString(number), ''), \
+         if(number % 7 = 0, toUInt32(number), NULL), \
+         if(number % 7 = 0, (toUInt32(number), 'x'), (0, '')) FROM numbers({ROWS})"
+    ))
+    .await
+    .unwrap();
+    conn.exec(&format!("OPTIMIZE TABLE {table} FINAL"))
+        .await
+        .unwrap();
+    for (method, mut conn) in connections().await {
+        for block in [5, 65_536] {
+            let mut id = Num::<u64>::new();
+            let mut s = Str::new();
+            let mut n = Nullable::new(Num::<u32>::new());
+            let mut t = Tuple::<(Num<u32>, Str)>::default();
+            let mut v = Num::<u64>::new();
+            let mut sel = conn
+                .query(&format!(
+                    "SELECT p.id, p.s, p.n, p.t, r.v FROM {table} AS p \
+                     JOIN (SELECT number % 1000 AS k, number AS v FROM numbers(3000)) AS r \
+                     ON p.id = r.k ORDER BY r.v"
+                ))
+                .setting("max_block_size", block)
+                .select((&mut id, &mut s, &mut n, &mut t, &mut v))
+                .await
+                .unwrap();
+            let mut at = 0u64;
+            while sel.next().await.unwrap() {
+                let (id, s, n, t, v) = sel.columns();
+                let (a, b) = t.columns();
+                for r in 0..id.len() {
+                    let i = at % 1000;
+                    let on = i.is_multiple_of(7);
+                    let at_ = format!("{method}, block {block}, row {at}");
+                    assert_eq!((id.values()[r], v.values()[r]), (i, at), "{at_}");
+                    let want = if on { i.to_string() } else { String::new() };
+                    assert_eq!(s.get_str(r).unwrap(), want, "{at_}");
+                    assert_eq!(n.is_null(r), !on, "{at_}");
+                    if on {
+                        assert_eq!(n.inner().values()[r], i as u32, "{at_}");
+                    }
+                    assert_eq!(a.values()[r], if on { i as u32 } else { 0 }, "{at_}");
+                    assert_eq!(b.get_str(r).unwrap(), if on { "x" } else { "" }, "{at_}");
+                    at += 1;
+                }
+            }
+            assert_eq!(at, 3000, "{method}, block {block}");
+        }
+    }
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
 }

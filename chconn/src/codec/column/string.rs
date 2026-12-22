@@ -1,6 +1,7 @@
 //! `String` and `FixedString` columns.
 
 use super::Column;
+use super::kinds::check_expanded;
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_uvarint;
@@ -378,13 +379,8 @@ impl Column for Str {
             let n = (end - start) as usize;
             t.saturating_add(prefix(n) + n)
         });
-        if total > u32::MAX as usize {
-            return Err(DecodeError::Limit {
-                what: "String column bytes",
-                value: total as u64,
-                max: u64::from(u32::MAX),
-            });
-        }
+        // Below 2^32 too, as the spans need.
+        check_expanded(total.max(idx.len().saturating_mul(8)))?;
         let mut data = Vec::with_capacity(total);
         let mut spans = Vec::with_capacity(idx.len());
         for &i in idx {
@@ -504,6 +500,7 @@ impl Column for FixedStr {
 
     fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
         let n = self.n;
+        check_expanded(idx.len().saturating_mul(n))?;
         let mut data = Vec::with_capacity(idx.len().saturating_mul(n));
         for &i in idx {
             let i = i as usize;

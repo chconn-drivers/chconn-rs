@@ -1,6 +1,7 @@
 //! Fixed-width numeric columns: one bulk copy each way.
 
 use super::Column;
+use super::kinds::check_expanded;
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -130,6 +131,7 @@ impl<T: FixedWidth> Column for Num<T> {
     }
 
     fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        check_expanded(idx.len().saturating_mul(size_of::<T>()))?;
         self.v = idx.iter().map(|&i| self.v[i as usize]).collect();
         Ok(())
     }

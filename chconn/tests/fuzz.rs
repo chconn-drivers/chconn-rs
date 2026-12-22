@@ -18,10 +18,12 @@ const BLOCK_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/block_decode/dynamic_v2_shared"),
     include_bytes!("../fuzz/corpus/block_decode/json"),
     include_bytes!("../fuzz/corpus/block_decode/sparse"),
+    include_bytes!("../fuzz/corpus/block_decode/replicated"),
 ];
 const STREAM_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/stream_fragmented/lowcard_nullable_fixedstring0"),
     include_bytes!("../fuzz/corpus/stream_fragmented/sparse"),
+    include_bytes!("../fuzz/corpus/stream_fragmented/replicated"),
 ];
 
 const COMPRESSED_SEEDS: &[&[u8]] = &[

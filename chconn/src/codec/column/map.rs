@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::kinds::take_ranges;
 use super::{Column, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -150,6 +151,14 @@ impl<K: Column, V: Column> Column for Map<K, V> {
     fn push_default(&mut self) {
         let end = self.ends.last().map_or(0, |&e| e);
         self.ends.push(end);
+    }
+
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        let (ends, elems) = take_ranges(&self.ends, idx)?;
+        self.keys.take(&elems)?;
+        self.values.take(&elems)?;
+        self.ends = ends;
+        Ok(())
     }
 
     fn len(&self) -> usize {

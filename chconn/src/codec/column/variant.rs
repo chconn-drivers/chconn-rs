@@ -3,6 +3,7 @@
 //! otherwise the index of the member holding the row), then each member's
 //! rows as a column of its own.
 
+use super::kinds::check_expanded;
 use super::{AnyColumn, Column};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -292,6 +293,30 @@ impl Column for Variant {
     /// NULL, as the server's default for a Variant.
     fn push_default(&mut self) {
         self.push_null();
+    }
+
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        check_expanded(idx.len().saturating_mul(5))?;
+        let mut members: Vec<Vec<u32>> = vec![Vec::new(); self.variants.len()];
+        let mut discriminators = Vec::with_capacity(idx.len());
+        let mut offsets = Vec::with_capacity(idx.len());
+        for &i in idx {
+            let d = self.discriminators[i as usize];
+            discriminators.push(d);
+            if d == NULL {
+                offsets.push(0);
+            } else {
+                let m = &mut members[usize::from(d)];
+                offsets.push(m.len() as u32);
+                m.push(self.offsets[i as usize]);
+            }
+        }
+        for (c, m) in self.variants.iter_mut().zip(&members) {
+            c.take(m)?;
+        }
+        self.discriminators = discriminators;
+        self.offsets = offsets;
+        Ok(())
     }
 
     fn len(&self) -> usize {

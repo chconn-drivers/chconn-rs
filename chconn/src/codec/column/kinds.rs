@@ -1,6 +1,7 @@
-//! Custom serialization kinds of a column (revision 54454 on), and the sparse
-//! layout: the rows that hold a value other than the type's default, then
-//! those values.
+//! Custom serialization kinds of a column (revision 54454 on), and their
+//! layouts. Sparse: the rows that hold a value other than the type's
+//! default, then those values. Replicated: an index per row into the values,
+//! then the values.
 
 use super::Column;
 use crate::codec::reader::Reader;
@@ -9,8 +10,22 @@ use crate::error::DecodeError;
 
 /// The largest block a column with custom serialization may expand to, in
 /// bytes of its default serialization: what a block decode buffers of one
-/// column at most.
+/// column at most. Each part of a column (a `Nullable`'s null map, an
+/// `Array`'s offsets and its elements, …) is held to it on its own.
 pub(crate) const MAX_EXPANDED: usize = 256 * 1024 * 1024;
+
+/// Fails when a part of a column that a sparse or replicated column expands
+/// to would take more than [`MAX_EXPANDED`] bytes.
+pub(crate) fn check_expanded(bytes: usize) -> Result<(), DecodeError> {
+    if bytes > MAX_EXPANDED {
+        return Err(DecodeError::Limit {
+            what: "bytes of an expanded sparse or replicated column",
+            value: bytes as u64,
+            max: MAX_EXPANDED as u64,
+        });
+    }
+    Ok(())
+}
 
 /// How a column of a block is laid out beyond its type.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -262,14 +277,7 @@ fn expand(col: &mut dyn Column, at: &[u32], rows: usize) -> Result<(), DecodeErr
     let values = col.encoded_len();
     col.push_default();
     let default = col.encoded_len().saturating_sub(values).max(1);
-    let total = (rows - k).saturating_mul(default).saturating_add(values);
-    if total > MAX_EXPANDED {
-        return Err(DecodeError::Limit {
-            what: "bytes of an expanded sparse column",
-            value: total as u64,
-            max: MAX_EXPANDED as u64,
-        });
-    }
+    check_expanded((rows - k).saturating_mul(default).saturating_add(values))?;
     let fill = u32::try_from(k).map_err(|_| too_large(rows))?;
     let mut idx = Vec::with_capacity(rows);
     let mut next = 0;
@@ -282,4 +290,169 @@ fn expand(col: &mut dyn Column, at: &[u32], rows: usize) -> Result<(), DecodeErr
         }
     }
     col.take(&idx)
+}
+
+/// Where a read of a replicated column that ran out of input stopped.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReplicatedState {
+    /// Each row's index into the values, once read.
+    idx: Vec<u32>,
+    /// Bytes of the indexes and the value count, once read.
+    len: usize,
+    /// How many values there are, once read.
+    values: Option<usize>,
+    /// A read of the values ran out of input: the next one goes on with
+    /// [`Column::read_more`].
+    values_more: bool,
+    /// Where a read of sparse values stopped.
+    sparse: SparseState,
+}
+
+impl ReplicatedState {
+    /// Forgets a read, keeping the allocation.
+    pub(crate) fn reset(&mut self) {
+        self.idx.clear();
+        self.len = 0;
+        self.values = None;
+        self.values_more = false;
+        self.sparse.reset();
+    }
+}
+
+/// Reads `rows` rows of a replicated column into `col`: the row count, the
+/// width of an index, an index per row, the value count, then the values
+/// (sparse when `sparse`). With `more`, goes on from where the last read,
+/// which ran out of input, left `st`; otherwise starts over.
+pub(crate) fn read_replicated(
+    col: &mut dyn Column,
+    r: &mut Reader<'_>,
+    rows: usize,
+    sparse: bool,
+    st: &mut ReplicatedState,
+    more: bool,
+) -> Result<(), DecodeError> {
+    if u32::try_from(rows).is_err() {
+        return Err(too_large(rows));
+    }
+    if !more {
+        st.reset();
+    }
+    let start = r.position();
+    r.seek(start + st.len)?;
+    let n = match st.values {
+        Some(n) => n,
+        None => {
+            let got = r.uvarint()?;
+            if got != rows as u64 {
+                return Err(DecodeError::Corrupt(format!(
+                    "replicated column has {got} indexes for {rows} rows"
+                )));
+            }
+            let width = r.u8()?;
+            if !matches!(width, 1 | 2 | 4 | 8) {
+                return Err(DecodeError::Corrupt(format!(
+                    "replicated index width {width}"
+                )));
+            }
+            let src = r.bytes(rows * usize::from(width))?;
+            let n = r.uvarint()?;
+            if n > MAX_EXPANDED as u64 {
+                return Err(DecodeError::Limit {
+                    what: "values of a replicated column",
+                    value: n,
+                    max: MAX_EXPANDED as u64,
+                });
+            }
+            st.idx.clear();
+            st.idx.reserve(rows);
+            for b in src.chunks_exact(usize::from(width)) {
+                let mut v = [0u8; 8];
+                v[..b.len()].copy_from_slice(b);
+                let i = u64::from_le_bytes(v);
+                if i >= n {
+                    return Err(DecodeError::Corrupt(format!(
+                        "replicated index {i} of {n} values"
+                    )));
+                }
+                st.idx.push(i as u32);
+            }
+            st.len = r.position() - start;
+            st.values = Some(n as usize);
+            n as usize
+        }
+    };
+    let read = if sparse {
+        read_sparse(col, r, n, &mut st.sparse, st.values_more)
+    } else if st.values_more {
+        col.read_more(r, n)
+    } else {
+        col.read(r, n)
+    };
+    if let Err(e) = read {
+        st.values_more = matches!(e, DecodeError::NeedMore(_));
+        return Err(e);
+    }
+    st.values_more = false;
+    col.take(&st.idx)
+}
+
+/// Where a read of a column with custom serialization that ran out of
+/// input stopped.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct KindsState {
+    sparse: SparseState,
+    replicated: ReplicatedState,
+}
+
+/// Reads a column's `rows` rows as its `kinds` lay them out, going on from
+/// where the last read, which ran out of input, left `st` when `more`.
+pub(crate) fn read_rows(
+    col: &mut dyn Column,
+    r: &mut Reader<'_>,
+    rows: usize,
+    kinds: &Kinds,
+    st: &mut KindsState,
+    more: bool,
+) -> Result<(), DecodeError> {
+    if kinds.replicated {
+        read_replicated(col, r, rows, kinds.sparse, &mut st.replicated, more)
+    } else if kinds.sparse {
+        read_sparse(col, r, rows, &mut st.sparse, more)
+    } else if more {
+        col.read_more(r, rows)
+    } else {
+        col.read(r, rows)
+    }
+}
+
+/// For [`Column::take`] of an `Array` or `Map` with cumulative end offsets
+/// `ends`: the new end offsets, and the elements' indexes for the inner
+/// columns.
+pub(crate) fn take_ranges(ends: &[u64], idx: &[u32]) -> Result<(Vec<u64>, Vec<u32>), DecodeError> {
+    let range = |i: u32| {
+        let i = i as usize;
+        let start = if i == 0 { 0 } else { ends[i - 1] };
+        start..ends[i]
+    };
+    let total = idx.iter().fold(0u64, |t, &i| {
+        t.saturating_add(range(i).end - range(i).start)
+    });
+    let total = usize::try_from(total).unwrap_or(usize::MAX);
+    check_expanded(idx.len().saturating_mul(8))?;
+    check_expanded(total.saturating_mul(4))?;
+    let all = ends.last().copied().unwrap_or(0);
+    if all > u64::from(u32::MAX) {
+        return Err(DecodeError::Limit {
+            what: "elements of a sparse or replicated column",
+            value: all,
+            max: u64::from(u32::MAX),
+        });
+    }
+    let mut new_ends = Vec::with_capacity(idx.len());
+    let mut elems = Vec::with_capacity(total);
+    for &i in idx {
+        elems.extend(range(i).map(|e| e as u32));
+        new_ends.push(elems.len() as u64);
+    }
+    Ok((new_ends, elems))
 }

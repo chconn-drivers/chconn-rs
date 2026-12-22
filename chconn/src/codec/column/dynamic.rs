@@ -271,6 +271,10 @@ impl Column for Dynamic {
         self.push_null();
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        self.variant.take(idx)
+    }
+
     fn len(&self) -> usize {
         self.variant.len()
     }

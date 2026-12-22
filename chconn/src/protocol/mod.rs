@@ -14,7 +14,7 @@ pub(crate) use server::{ServerPacket, decode_packet_head, read_table_columns};
 
 /// Client protocol revision advertised in the hello; the negotiated revision is
 /// `min(CLIENT_REVISION, server revision)`.
-pub const CLIENT_REVISION: u64 = 54481;
+pub const CLIENT_REVISION: u64 = 54483;
 
 /// Client packet codes.
 pub(crate) mod client {

@@ -439,6 +439,16 @@ impl Column for Json {
         self.shared.len()
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        for c in &mut self.typed {
+            c.take(idx)?;
+        }
+        for p in &mut self.dynamic {
+            p.col.take(idx)?;
+        }
+        self.shared.take(idx)
+    }
+
     /// Keeps the dynamic paths until the next push.
     fn clear(&mut self) {
         self.typed.iter_mut().for_each(Column::clear);
