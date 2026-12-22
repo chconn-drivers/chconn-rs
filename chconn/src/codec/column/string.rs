@@ -195,6 +195,16 @@ impl Str {
 
     /// Whether every row is valid UTF-8.
     pub fn is_utf8(&self) -> bool {
+        // Valid as a whole, the rows are valid when each starts at a
+        // character's first byte, or at the end of the bytes.
+        if let (Wire::Utf8(s), false) = (&self.data, self.offsets.is_empty()) {
+            let bytes = s.as_bytes();
+            return bytes.is_ascii()
+                || self
+                    .offsets
+                    .iter()
+                    .all(|&o| bytes.get(o as usize).is_none_or(|b| b & 0xc0 != 0x80));
+        }
         (0..self.len()).all(|i| self.get_str(i).is_ok())
     }
 
@@ -209,6 +219,16 @@ impl Str {
             return None;
         }
         Some((&self.offsets, self.data.as_bytes()))
+    }
+
+    /// As [`offsets_and_bytes`](Self::offsets_and_bytes), taking the
+    /// column's allocations: the column is then empty. It is unchanged when
+    /// this is `None`.
+    pub fn take_offsets_and_bytes(&mut self) -> Option<(Vec<u64>, Vec<u8>)> {
+        if self.offsets.is_empty() {
+            return None;
+        }
+        Some((std::mem::take(&mut self.offsets), self.data.take()))
     }
 
     /// Row `i` checked as UTF-8: out of line, so `get_str` stays small
@@ -264,24 +284,19 @@ impl Str {
     fn read_sized(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
         self.forget_more();
         self.spans.clear();
-        self.offsets.clear();
+        let mut offsets = std::mem::take(&mut self.offsets);
+        offsets.clear();
         let Some(n) = rows.checked_mul(8) else {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
-        let src = r.bytes(n)?;
-        let mut offsets = std::mem::take(&mut self.offsets);
-        offsets.resize(rows + 1, 0);
-        let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut offsets[1..]);
-        dst.copy_from_slice(src);
-        #[cfg(target_endian = "big")]
-        dst.chunks_exact_mut(8).for_each(<[u8]>::reverse);
-        if offsets.windows(2).any(|w| w[0] > w[1]) {
-            self.clear();
-            return Err(DecodeError::Corrupt(
-                "String offsets are not non-decreasing".into(),
-            ));
-        }
-        let total = offsets[rows];
+        let ends = r
+            .bytes(n)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b));
+        // Nothing is copied until the whole column is here.
+        let total = ends.clone().next_back().unwrap_or(0);
         if total > u64::from(u32::MAX) {
             self.clear();
             return Err(DecodeError::Limit {
@@ -291,6 +306,15 @@ impl Str {
             });
         }
         let bytes = r.bytes(total as usize)?;
+        offsets.reserve_exact(rows + 1);
+        offsets.push(0);
+        offsets.extend(ends);
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            self.clear();
+            return Err(DecodeError::Corrupt(
+                "String offsets are not non-decreasing".into(),
+            ));
+        }
         let mut data = self.data.take();
         data.clear();
         data.extend_from_slice(bytes);

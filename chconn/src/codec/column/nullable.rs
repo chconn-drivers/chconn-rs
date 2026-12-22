@@ -21,6 +21,11 @@ impl<C: Column> Nullable<C> {
         }
     }
 
+    /// The null map (1 is NULL) and the values, taking them.
+    pub fn into_parts(self) -> (Vec<u8>, C) {
+        (self.nulls, self.inner)
+    }
+
     /// Whether row `i` is NULL. Panics when `i >= len()`.
     pub fn is_null(&self, i: usize) -> bool {
         self.nulls[i] != 0

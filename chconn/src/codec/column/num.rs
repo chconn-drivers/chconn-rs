@@ -60,6 +60,11 @@ impl<T: FixedWidth> Num<T> {
         &self.v
     }
 
+    /// The values, taking the column's allocation.
+    pub fn into_values(self) -> Vec<T> {
+        self.v
+    }
+
     pub fn values_mut(&mut self) -> &mut [T] {
         &mut self.v
     }
