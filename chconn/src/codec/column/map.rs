@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::kinds::{Budget, Pick, take_ranges};
-use super::{Column, StrLayout, read_part};
+use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -84,7 +84,7 @@ impl<K: Column, V: Column> Map<K, V> {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.ends.clear();
+        fit(&mut self.ends, rows);
         self.ends.resize(rows, 0);
         let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut self.ends[..]);
         dst.copy_from_slice(src);

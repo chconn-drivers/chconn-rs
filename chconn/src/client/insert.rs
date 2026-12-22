@@ -1,6 +1,6 @@
 use super::conn::{Conn, ConnState, Incoming, ProgressFn, no_data};
 use crate::codec::block::{ColumnHeader, decode_block_any};
-use crate::codec::column::{AnyColumn, ColumnSet};
+use crate::codec::column::{AnyColumn, ColumnSet, StrLayout};
 use crate::error::{Error, Result};
 use crate::protocol::{ServerPacket, encode_ping};
 
@@ -63,6 +63,11 @@ impl<'c> Insert<'c> {
     /// The columns the insert takes, from the server's insert header.
     pub fn schema(&self) -> &[ColumnHeader] {
         &self.schema
+    }
+
+    /// How the connection lays out `String` values.
+    pub(crate) fn str_layout(&self) -> StrLayout {
+        self.conn.block_opts().str_layout()
     }
 
     /// Sends `cols` as one block. They must match the schema in count and

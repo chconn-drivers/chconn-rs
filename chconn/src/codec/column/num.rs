@@ -1,7 +1,7 @@
 //! Fixed-width numeric columns: one bulk copy each way.
 
-use super::Column;
 use super::kinds::{Budget, Pick};
+use super::{Column, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -86,7 +86,7 @@ impl<T: FixedWidth> Column for Num<T> {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.v.clear();
+        fit(&mut self.v, rows);
         self.v.reserve(rows);
         // SAFETY: `reserve` made room for `rows` elements, and `copy_nonoverlapping`
         // writes all `n = rows * size_of::<T>()` bytes of them: `src` is exactly

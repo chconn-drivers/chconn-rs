@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use foldhash::fast::RandomState;
 
 use super::kinds::{Budget, Pick};
-use super::{AnyColumn, Column, Str, StrLayout};
+use super::{AnyColumn, Column, Str, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_u64;
@@ -235,7 +235,7 @@ impl<C: Column> LowCardinality<C> {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.keys.clear();
+        fit(&mut self.keys, rows);
         self.keys.reserve(rows);
         match kind {
             0 => self.keys.extend(src.iter().map(|&b| u32::from(b))),

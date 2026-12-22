@@ -4,7 +4,7 @@
 //! rows as a column of its own.
 
 use super::kinds::{Budget, Pick};
-use super::{AnyColumn, Column, StrLayout};
+use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -251,7 +251,7 @@ impl Column for Variant {
         }
         let n = self.variants.len();
         let mut counts = vec![0u32; n];
-        self.offsets.clear();
+        fit(&mut self.offsets, rows);
         self.offsets.reserve(rows);
         for &d in src {
             if d == NULL {
@@ -268,7 +268,7 @@ impl Column for Variant {
             self.offsets.push(*c);
             *c += 1;
         }
-        self.discriminators.clear();
+        fit(&mut self.discriminators, rows);
         self.discriminators.extend_from_slice(src);
         for (c, &k) in self.variants.iter_mut().zip(&counts) {
             c.read(r, k as usize)?;

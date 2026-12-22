@@ -215,6 +215,18 @@ pub trait Column: Send + Sync {
     }
 }
 
+/// Empties `v` for a read of `need` elements. An allocation over
+/// [`SHRINK_ABOVE`](crate::codec::stream::SHRINK_ABOVE) bytes and more than
+/// twice `need` is given back: what a sparse or replicated block expanded,
+/// which every later block would otherwise keep.
+pub(crate) fn fit<T>(v: &mut Vec<T>, need: usize) {
+    v.clear();
+    let held = v.capacity().saturating_mul(size_of::<T>());
+    if held > crate::codec::stream::SHRINK_ABOVE && v.capacity() / 2 > need {
+        *v = Vec::new();
+    }
+}
+
 /// `col`'s [`Column::read`], or with `more` its [`Column::read_more`].
 fn read_part<C: Column + ?Sized>(
     col: &mut C,

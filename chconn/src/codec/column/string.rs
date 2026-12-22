@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::kinds::{Budget, Pick};
-use super::{Column, StrLayout};
+use super::{Column, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_uvarint;
@@ -267,6 +267,12 @@ impl Str {
         Some((offsets, self.data.take()))
     }
 
+    /// Bytes the column's buffers have allocated.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.data.capacity() + self.spans.capacity() * 8 + self.offsets.capacity() * 8
+    }
+
     /// Row `i` checked as UTF-8: out of line, so `get_str` stays small
     /// enough to inline.
     #[inline(never)]
@@ -322,7 +328,7 @@ impl Str {
         self.forget_more();
         self.spans.clear();
         let mut offsets = std::mem::take(&mut self.offsets);
-        offsets.clear();
+        fit(&mut offsets, rows + 1);
         let bytes = match Self::read_ends(r, rows, &mut offsets) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -334,7 +340,8 @@ impl Str {
             }
         };
         let mut data = self.data.take();
-        data.clear();
+        fit(&mut data, bytes.len());
+        fit(&mut self.spans, 0);
         data.extend_from_slice(bytes);
         self.data = match utf8(data) {
             Ok(s) => Wire::Utf8(s),
@@ -411,7 +418,7 @@ impl Str {
             _ => Vec::new(),
         };
         let mut data = self.data.take();
-        data.clear();
+        fit(&mut data, pos);
         data.extend_from_slice(r.bytes(pos)?);
         self.data = wire(data, &self.spans, prefixes);
         Ok(())
@@ -473,14 +480,16 @@ impl Column for Str {
         if self.layout == StrLayout::Sizes {
             return self.read_sized(r, rows);
         }
-        self.spans.clear();
+        fit(&mut self.spans, rows);
         self.forget_more();
         self.read_rows(r, rows)
     }
 
     fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
         if self.layout == StrLayout::Sizes {
-            if let (false, Some(data)) = (self.found_offsets.is_empty(), self.found_data.take()) {
+            if !self.found_offsets.is_empty()
+                && let Some(data) = self.found_data.take()
+            {
                 // The whole column, read before: skipped, not copied again.
                 let offsets = std::mem::take(&mut self.found_offsets);
                 debug_assert_eq!(offsets.len(), rows + 1);
@@ -778,7 +787,7 @@ impl Column for FixedStr {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(bytes)?;
-        self.data.clear();
+        fit(&mut self.data, bytes);
         self.data.extend_from_slice(src);
         self.rows = rows;
         Ok(())

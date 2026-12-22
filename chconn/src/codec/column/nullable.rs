@@ -1,7 +1,7 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
 use super::kinds::{Budget, Pick};
-use super::{Column, StrLayout, read_part};
+use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -93,7 +93,7 @@ impl<C: Column> Nullable<C> {
         more: bool,
     ) -> Result<(), DecodeError> {
         let src = r.bytes(rows)?;
-        self.nulls.clear();
+        fit(&mut self.nulls, rows);
         self.nulls.extend_from_slice(src);
         read_part(&mut self.inner, r, rows, more)
     }

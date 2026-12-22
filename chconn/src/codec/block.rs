@@ -37,7 +37,7 @@ impl BlockOpts {
     }
 
     /// How the block lays out its `String` values.
-    fn str_layout(self) -> StrLayout {
+    pub(crate) fn str_layout(self) -> StrLayout {
         if self.revision >= REVISION_WITH_STRING_SIZE_STREAM {
             StrLayout::Sizes
         } else {
@@ -1559,6 +1559,67 @@ mod tests {
             skip_block_resume(&mut Reader::new(&bytes), TCP, &mut None),
             Ok(rows)
         );
+    }
+
+    /// What a block's expansion allocated is not kept by the next blocks:
+    /// a column expanded in one block and read dense in the next gives back
+    /// a large allocation. One expanded to less keeps it for reuse.
+    #[test]
+    fn expansions_are_not_kept_across_blocks() {
+        let (rows, ncols) = (1024, 8);
+        let block = |expanded: usize, len: usize| {
+            let names: Vec<String> = (0..ncols).map(|i| format!("c{i}")).collect();
+            let mut value = Vec::new();
+            put_string(&mut value, &vec![b'x'; len]);
+            let cols: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let rest = if i == expanded {
+                        replicated(&[1, 4], &[], &vec![0; rows], 1, 1, &value)
+                    } else {
+                        [vec![0], vec![0; rows]].concat()
+                    };
+                    (name.as_str(), "String", rest)
+                })
+                .collect();
+            raw_block(rows, &cols)
+        };
+        let held = |cols: &Vec<AnyColumn>| -> Vec<usize> {
+            cols.iter()
+                .map(|c| {
+                    let AnyColumn::Str(s) = c else { panic!() };
+                    s.capacity()
+                })
+                .collect()
+        };
+        // Each expansion: 8 KiB × 1024 rows, 8 MiB.
+        let (mut cols, mut schema) = (Vec::new(), None);
+        for k in 0..ncols {
+            let bytes = block(k, 8 << 10);
+            assert_eq!(
+                decode_block_any(&mut Reader::new(&bytes), TCP, &mut cols, &mut schema),
+                Ok(rows)
+            );
+            let held = held(&cols);
+            assert!(held[k] >= 8 << 20);
+            let others: usize = held
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != k)
+                .map(|(_, h)| h)
+                .sum();
+            assert!(others < 1 << 20, "block {k}: {held:?}");
+        }
+        // 1 KiB × 1024 rows, 1 MiB: kept.
+        let (mut cols, mut schema) = (Vec::new(), None);
+        let bytes = block(0, 1 << 10);
+        decode_block_any(&mut Reader::new(&bytes), TCP, &mut cols, &mut schema).unwrap();
+        let before = held(&cols)[0];
+        assert!(before >= 1 << 20);
+        let bytes = block(1, 1 << 10);
+        decode_block_any(&mut Reader::new(&bytes), TCP, &mut cols, &mut schema).unwrap();
+        assert_eq!(held(&cols)[0], before);
     }
 
     /// Replicated arrays are charged what their elements take: as wide as

@@ -1,7 +1,7 @@
 //! `UUID` column.
 
-use super::Column;
 use super::kinds::{Budget, Pick};
+use super::{Column, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -41,7 +41,7 @@ impl Column for Uuid {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.v.clear();
+        fit(&mut self.v, rows);
         self.v.resize(rows, [0; 16]);
         bytemuck::cast_slice_mut::<[u8; 16], u8>(&mut self.v[..]).copy_from_slice(src);
         Ok(())
