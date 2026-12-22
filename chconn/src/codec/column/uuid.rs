@@ -1,7 +1,7 @@
 //! `UUID` column.
 
 use super::Column;
-use super::kinds::check_expanded;
+use super::kinds::{Budget, Pick};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -71,9 +71,9 @@ impl Column for Uuid {
         self.v.len() * 16
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        check_expanded(idx.len().saturating_mul(16))?;
-        self.v = idx.iter().map(|&i| self.v[i as usize]).collect();
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len().saturating_mul(16))?;
+        self.v = pick.gather(&self.v);
         Ok(())
     }
 

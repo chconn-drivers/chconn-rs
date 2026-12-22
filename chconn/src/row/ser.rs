@@ -2483,9 +2483,15 @@ mod tests {
         }
         for (c, enc) in b.cols.iter().zip(b.encoded()) {
             let est = c.encoded_len();
-            // Over only by a Nullable dictionary's per-entry null byte.
+            // Pushed strings are sized in the layout of 54492, which takes
+            // more than the older one.
+            let mut sized = Vec::new();
+            c.write_prefix(&mut sized);
+            c.write_layout(&mut sized, crate::codec::column::StrLayout::Sizes);
             assert!(est >= enc.len(), "{est} < {}", enc.len());
-            assert!(est <= enc.len() + 8, "{est} vs {}", enc.len());
+            // Over only by a Nullable dictionary's per-entry null byte.
+            assert!(est >= sized.len(), "{est} < {}", sized.len());
+            assert!(est <= sized.len() + 8, "{est} vs {}", sized.len());
         }
     }
 

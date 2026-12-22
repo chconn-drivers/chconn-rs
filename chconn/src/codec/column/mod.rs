@@ -36,7 +36,7 @@ pub use variant::Variant;
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
-use kinds::Kinds;
+use kinds::{Budget, Kinds, Pick};
 
 /// How a block lays out the values of its `String` columns, and of the
 /// `String`s nested in its columns (but not those of a `LowCardinality`
@@ -160,10 +160,12 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn truncate(&mut self, rows: usize);
 
-    /// About how many bytes [`write`](Column::write) (with the prefix) would
-    /// produce: exact for fixed-width and `String` columns, never short by
-    /// more than a few bytes per row plus a constant (a `LowCardinality`
-    /// dictionary's bookkeeping). Sizes the row insert's blocks.
+    /// About how many bytes a write (with the prefix) would produce: exact
+    /// for fixed-width columns and for a `String` column in the layout of
+    /// its form (the wire form in the old one, the offsets form in that of
+    /// 54492), never short by more than a few bytes per row plus a constant
+    /// (a `LowCardinality` dictionary's bookkeeping). Sizes the row
+    /// insert's blocks.
     #[doc(hidden)]
     fn encoded_len(&self) -> usize;
 
@@ -201,10 +203,11 @@ pub trait Column: Send + Sync {
         read_part(self, r, rows, more)
     }
 
-    /// Replaces the rows with rows `idx` of the current ones, in that
-    /// order; each index is below [`len`](Column::len).
+    /// Replaces the rows with the rows `pick` names of the current ones, in
+    /// that order; each is below [`len`](Column::len). Charges `budget` what
+    /// the new rows take before allocating them.
     #[doc(hidden)]
-    fn take(&mut self, _idx: &[u32]) -> Result<(), DecodeError> {
+    fn take(&mut self, _pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
         Err(DecodeError::Unsupported(format!(
             "{} in a sparse or replicated column",
             self.type_name()

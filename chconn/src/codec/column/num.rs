@@ -1,7 +1,7 @@
 //! Fixed-width numeric columns: one bulk copy each way.
 
 use super::Column;
-use super::kinds::check_expanded;
+use super::kinds::{Budget, Pick};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -135,9 +135,9 @@ impl<T: FixedWidth> Column for Num<T> {
         self.v.len() * size_of::<T>()
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        check_expanded(idx.len().saturating_mul(size_of::<T>()))?;
-        self.v = idx.iter().map(|&i| self.v[i as usize]).collect();
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len().saturating_mul(size_of::<T>()))?;
+        self.v = pick.gather(&self.v);
         Ok(())
     }
 

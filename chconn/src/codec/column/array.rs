@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::kinds::take_ranges;
+use super::kinds::{Budget, Pick, take_ranges};
 use super::{Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -138,9 +138,9 @@ impl<C: Column> Column for Array<C> {
         self.ends.push(self.inner.len() as u64);
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        let (ends, elems) = take_ranges(&self.ends, idx)?;
-        self.inner.take(&elems)?;
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let (ends, runs) = take_ranges(&self.ends, pick, budget)?;
+        self.inner.take(&Pick::Runs(&runs), budget)?;
         self.ends = ends;
         Ok(())
     }

@@ -1087,8 +1087,7 @@ async fn buffers_shrink_after_large_query() {
     let Some(mut conn) = connect().await else {
         return;
     };
-    // A server that sends chunked packets adds a read buffer of 1 MiB.
-    large_select_then_buffers(&mut conn, "none", 2 << 20).await;
+    large_select_then_buffers(&mut conn, "none", 1 << 20).await;
     #[cfg(any(feature = "lz4", feature = "zstd"))]
     for (name, c) in [
         #[cfg(feature = "lz4")]

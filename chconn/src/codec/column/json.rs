@@ -9,6 +9,7 @@
 //! the typed paths' prefixes, the dynamic paths' prefixes and the shared
 //! data's. The data follows in the same order.
 
+use super::kinds::{Budget, Pick};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
@@ -96,7 +97,12 @@ impl Json {
             params: params.clone(),
             typed,
             dynamic: Vec::new(),
-            shared: Map::new(Str::new(), Str::new()),
+            // Written in the old layout whatever the revision.
+            shared: {
+                let mut shared = Map::new(Str::new(), Str::new());
+                shared.set_layout(StrLayout::Inline);
+                shared
+            },
             layout: StrLayout::Inline,
         })
     }
@@ -459,14 +465,14 @@ impl Column for Json {
         self.shared.len()
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         for c in &mut self.typed {
-            c.take(idx)?;
+            c.take(pick, budget)?;
         }
         for p in &mut self.dynamic {
-            p.col.take(idx)?;
+            p.col.take(pick, budget)?;
         }
-        self.shared.take(idx)
+        self.shared.take(pick, budget)
     }
 
     /// Keeps the dynamic paths until the next push.

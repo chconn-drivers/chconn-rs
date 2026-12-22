@@ -7,6 +7,7 @@
 //! then the type list, V2 (`2`) only the type list; then the Variant's
 //! prefix. The types are listed per block, so they can change between blocks.
 
+use super::kinds::{Budget, Pick};
 use super::shared::SHARED;
 use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
@@ -285,8 +286,8 @@ impl Column for Dynamic {
         self.push_null();
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        self.variant.take(idx)
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        self.variant.take(pick, budget)
     }
 
     fn len(&self) -> usize {

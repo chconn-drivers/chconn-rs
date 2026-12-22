@@ -1,6 +1,6 @@
 //! [`AnyColumn`]: a column picked at run time from a server-declared type.
 
-use super::kinds::Kinds;
+use super::kinds::{Budget, Kinds, Pick};
 use super::{
     Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
     StrLayout, Tuple, Uuid, Variant,
@@ -239,7 +239,7 @@ impl Column for AnyColumn {
         each!(self, c => c.read_sparse_values(r, rows, more))
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        each!(self, c => c.take(idx))
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        each!(self, c => c.take(pick, budget))
     }
 }

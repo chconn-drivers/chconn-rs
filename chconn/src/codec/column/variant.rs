@@ -3,7 +3,7 @@
 //! otherwise the index of the member holding the row), then each member's
 //! rows as a column of its own.
 
-use super::kinds::check_expanded;
+use super::kinds::{Budget, Pick};
 use super::{AnyColumn, Column, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -305,24 +305,27 @@ impl Column for Variant {
         self.push_null();
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        check_expanded(idx.len().saturating_mul(5))?;
+    /// Charged the discriminator and member offset of each row, as held;
+    /// the members charge their own.
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let n = pick.len();
+        budget.charge(n.saturating_mul(1 + size_of::<u32>()))?;
         let mut members: Vec<Vec<u32>> = vec![Vec::new(); self.variants.len()];
-        let mut discriminators = Vec::with_capacity(idx.len());
-        let mut offsets = Vec::with_capacity(idx.len());
-        for &i in idx {
-            let d = self.discriminators[i as usize];
+        let mut discriminators = Vec::with_capacity(n);
+        let mut offsets = Vec::with_capacity(n);
+        pick.each(|i| {
+            let d = self.discriminators[i];
             discriminators.push(d);
             if d == NULL {
                 offsets.push(0);
             } else {
                 let m = &mut members[usize::from(d)];
                 offsets.push(m.len() as u32);
-                m.push(self.offsets[i as usize]);
+                m.push(self.offsets[i]);
             }
-        }
+        });
         for (c, m) in self.variants.iter_mut().zip(&members) {
-            c.take(m)?;
+            c.take(&Pick::Rows(m), budget)?;
         }
         self.discriminators = discriminators;
         self.offsets = offsets;

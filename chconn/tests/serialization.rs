@@ -745,3 +745,33 @@ async fn strings_of_each_shape_round_trip() {
         dst.exec(&format!("DROP TABLE {to}")).await.unwrap();
     }
 }
+
+/// A replicated array of narrow elements that a dense block of the same
+/// rows would hold (81 MB): read in full, not refused as too large.
+#[tokio::test]
+async fn replicated_arrays_of_narrow_elements() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let (mut arr, mut k) = (Array::new(Num::<u8>::new()), Num::<u64>::new());
+    let mut sel = conn
+        .query(
+            "SELECT arrayMap(x -> toUInt8((x + number) % 256), range(9000)) AS arr, \
+             arrayJoin(range(9000))::UInt64 AS k FROM numbers(1)",
+        )
+        .setting("max_block_size", 65536)
+        .select((&mut arr, &mut k))
+        .await
+        .unwrap();
+    let mut rows = 0;
+    while sel.next().await.unwrap() {
+        let (arr, k) = sel.columns();
+        for i in 0..arr.len() {
+            let v = &arr.inner().values()[arr.range(i)];
+            assert_eq!(v.len(), 9000, "row {}", k.values()[i]);
+            assert!(v.iter().enumerate().all(|(x, &b)| b == (x % 256) as u8));
+        }
+        rows += arr.len();
+    }
+    assert_eq!(rows, 9000);
+}

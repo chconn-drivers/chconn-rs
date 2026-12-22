@@ -1,6 +1,6 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
-use super::kinds::check_expanded;
+use super::kinds::{Budget, Pick};
 use super::{Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -215,10 +215,10 @@ impl<C: Column> Column for Nullable<C> {
         Ok(())
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        check_expanded(idx.len())?;
-        self.inner.take(idx)?;
-        self.nulls = idx.iter().map(|&i| self.nulls[i as usize]).collect();
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len())?;
+        self.inner.take(pick, budget)?;
+        self.nulls = pick.gather(&self.nulls);
         Ok(())
     }
 

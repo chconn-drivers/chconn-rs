@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::kinds::take_ranges;
+use super::kinds::{Budget, Pick, take_ranges};
 use super::{Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -162,10 +162,11 @@ impl<K: Column, V: Column> Column for Map<K, V> {
         self.ends.push(end);
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        let (ends, elems) = take_ranges(&self.ends, idx)?;
-        self.keys.take(&elems)?;
-        self.values.take(&elems)?;
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let (ends, runs) = take_ranges(&self.ends, pick, budget)?;
+        let runs = Pick::Runs(&runs);
+        self.keys.take(&runs, budget)?;
+        self.values.take(&runs, budget)?;
         self.ends = ends;
         Ok(())
     }

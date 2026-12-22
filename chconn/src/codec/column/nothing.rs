@@ -1,6 +1,7 @@
 //! `Nothing` column.
 
 use super::Column;
+use super::kinds::{Budget, Pick};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -57,8 +58,8 @@ impl Column for Nothing {
         self.rows
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
-        self.rows = idx.len();
+    fn take(&mut self, pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
+        self.rows = pick.len();
         Ok(())
     }
 

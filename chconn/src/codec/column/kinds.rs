@@ -8,23 +8,104 @@ use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
 
-/// The largest block a column with custom serialization may expand to, in
-/// bytes of its default serialization: what a block decode buffers of one
-/// column at most. Each part of a column (a `Nullable`'s null map, an
-/// `Array`'s offsets and its elements, …) is held to it on its own.
-pub(crate) const MAX_EXPANDED: usize = 256 * 1024 * 1024;
+/// The most rows a block that may hold sparse columns can claim: a sparse
+/// column takes a few bytes for any number of default rows. Also the most
+/// values a replicated column can claim.
+pub(crate) const MAX_ROWS: usize = 256 * 1024 * 1024;
 
-/// Fails when a part of a column that a sparse or replicated column expands
-/// to would take more than [`MAX_EXPANDED`] bytes.
-pub(crate) fn check_expanded(bytes: usize) -> Result<(), DecodeError> {
-    if bytes > MAX_EXPANDED {
-        return Err(DecodeError::Limit {
-            what: "bytes of an expanded sparse or replicated column",
-            value: bytes as u64,
-            max: MAX_EXPANDED as u64,
-        });
+/// The most bytes the sparse and replicated columns of a block may take
+/// together once expanded, as the decoded columns hold them. A few bytes of
+/// input can claim that much; a block sent dense is held to no such bound,
+/// but every byte of it was sent.
+#[cfg(not(test))]
+pub(crate) const BLOCK_BUDGET: usize = 1 << 30;
+/// Small, so the tests reach it cheaply.
+#[cfg(test)]
+pub(crate) const BLOCK_BUDGET: usize = 16 << 20;
+
+/// What the expanded columns of the block being decoded have taken of
+/// [`BLOCK_BUDGET`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Budget {
+    pub(crate) spent: usize,
+}
+
+impl Budget {
+    /// Takes `bytes` of the budget, before they are allocated.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), DecodeError> {
+        let total = self.spent.saturating_add(bytes);
+        if total > BLOCK_BUDGET {
+            return Err(DecodeError::Limit {
+                what: "bytes of a block's sparse and replicated columns",
+                value: total as u64,
+                max: BLOCK_BUDGET as u64,
+            });
+        }
+        self.spent = total;
+        Ok(())
     }
-    Ok(())
+}
+
+/// Rows `s..e` of a column, as `(s, e)`.
+pub(crate) type Run = (usize, usize);
+
+/// The rows a [`Column::take`] keeps, in order. No variant holds an index
+/// per row it does not have to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Pick<'a> {
+    /// Row `idx[i]`, for each `i`.
+    Rows(&'a [u32]),
+    /// Rows `s..e`, for each `(s, e)`.
+    Runs(&'a [Run]),
+    /// `rows` rows: row `at[j]` is row `j`, every other row is row `fill`.
+    Sparse {
+        at: &'a [u32],
+        fill: usize,
+        rows: usize,
+    },
+}
+
+impl Pick<'_> {
+    /// How many rows the take keeps.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Pick::Rows(idx) => idx.len(),
+            Pick::Runs(runs) => runs.iter().map(|(s, e)| e - s).sum(),
+            Pick::Sparse { rows, .. } => *rows,
+        }
+    }
+
+    /// Calls `f` with each run of rows kept, `s..e`, in order.
+    pub(crate) fn runs(&self, mut f: impl FnMut(usize, usize)) {
+        match *self {
+            Pick::Rows(idx) => idx.iter().for_each(|&i| f(i as usize, i as usize + 1)),
+            Pick::Runs(runs) => runs.iter().for_each(|&(s, e)| f(s, e)),
+            Pick::Sparse { at, fill, rows } => {
+                let mut row = 0;
+                for (j, &a) in at.iter().enumerate() {
+                    (row..a as usize).for_each(|_| f(fill, fill + 1));
+                    f(j, j + 1);
+                    row = a as usize + 1;
+                }
+                (row..rows).for_each(|_| f(fill, fill + 1));
+            }
+        }
+    }
+
+    /// Calls `f` with each row kept, in order.
+    pub(crate) fn each(&self, mut f: impl FnMut(usize)) {
+        self.runs(|s, e| (s..e).for_each(&mut f));
+    }
+
+    /// The rows of `src` kept.
+    pub(crate) fn gather<T: Copy>(&self, src: &[T]) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.len());
+        match *self {
+            Pick::Rows(idx) => out.extend(idx.iter().map(|&i| src[i as usize])),
+            _ => self.runs(|s, e| out.extend_from_slice(&src[s..e])),
+        }
+        out
+    }
 }
 
 /// How a column of a block is laid out beyond its type.
@@ -254,7 +335,7 @@ pub(crate) fn read_sparse(
         return Err(e);
     }
     st.values_more = false;
-    expand(col, &st.values, rows)
+    expand(col, &st.values, rows, &mut r.budget)
 }
 
 fn too_large(rows: usize) -> DecodeError {
@@ -266,30 +347,20 @@ fn too_large(rows: usize) -> DecodeError {
 }
 
 /// Spreads the values `col` holds over `rows` rows: value `j` to row
-/// `at[j]`, the default everywhere else. Expanded, the column may not pass
-/// [`MAX_EXPANDED`] bytes.
-fn expand(col: &mut dyn Column, at: &[u32], rows: usize) -> Result<(), DecodeError> {
+/// `at[j]`, the default everywhere else.
+fn expand(
+    col: &mut dyn Column,
+    at: &[u32],
+    rows: usize,
+    budget: &mut Budget,
+) -> Result<(), DecodeError> {
     let k = at.len();
     debug_assert_eq!(col.len(), k);
     if k == rows {
         return Ok(());
     }
-    let values = col.encoded_len();
     col.push_default();
-    let default = col.encoded_len().saturating_sub(values).max(1);
-    check_expanded((rows - k).saturating_mul(default).saturating_add(values))?;
-    let fill = u32::try_from(k).map_err(|_| too_large(rows))?;
-    let mut idx = Vec::with_capacity(rows);
-    let mut next = 0;
-    for row in 0..rows {
-        if at.get(next) == Some(&(row as u32)) {
-            idx.push(next as u32);
-            next += 1;
-        } else {
-            idx.push(fill);
-        }
-    }
-    col.take(&idx)
+    col.take(&Pick::Sparse { at, fill: k, rows }, budget)
 }
 
 /// Where a read of a replicated column that ran out of input stopped.
@@ -356,11 +427,11 @@ pub(crate) fn read_replicated(
             }
             let src = r.bytes(rows * usize::from(width))?;
             let n = r.uvarint()?;
-            if n > MAX_EXPANDED as u64 {
+            if n > MAX_ROWS as u64 {
                 return Err(DecodeError::Limit {
                     what: "values of a replicated column",
                     value: n,
-                    max: MAX_EXPANDED as u64,
+                    max: MAX_ROWS as u64,
                 });
             }
             st.idx.clear();
@@ -393,7 +464,7 @@ pub(crate) fn read_replicated(
         return Err(e);
     }
     st.values_more = false;
-    col.take(&st.idx)
+    col.take(&Pick::Rows(&st.idx), &mut r.budget)
 }
 
 /// Where a read of a column with custom serialization that ran out of
@@ -426,33 +497,31 @@ pub(crate) fn read_rows(
 }
 
 /// For [`Column::take`] of an `Array` or `Map` with cumulative end offsets
-/// `ends`: the new end offsets, and the elements' indexes for the inner
-/// columns.
-pub(crate) fn take_ranges(ends: &[u64], idx: &[u32]) -> Result<(Vec<u64>, Vec<u32>), DecodeError> {
-    let range = |i: u32| {
-        let i = i as usize;
-        let start = if i == 0 { 0 } else { ends[i - 1] };
-        start..ends[i]
-    };
-    let total = idx.iter().fold(0u64, |t, &i| {
-        t.saturating_add(range(i).end - range(i).start)
+/// `ends`: the new end offsets, charged to `budget`, and the runs of
+/// elements the inner columns keep.
+pub(crate) fn take_ranges(
+    ends: &[u64],
+    pick: &Pick<'_>,
+    budget: &mut Budget,
+) -> Result<(Vec<u64>, Vec<Run>), DecodeError> {
+    let n = pick.len();
+    budget.charge(n.saturating_mul(8))?;
+    let mut new_ends = Vec::with_capacity(n);
+    let mut runs: Vec<Run> = Vec::new();
+    let mut total = 0u64;
+    pick.runs(|s, e| {
+        let start = if s == 0 { 0 } else { ends[s - 1] };
+        for &end in &ends[s..e] {
+            new_ends.push(total + (end - start));
+        }
+        let end = ends[e - 1];
+        total += end - start;
+        let (a, b) = (start as usize, end as usize);
+        match runs.last_mut() {
+            _ if a == b => {}
+            Some(last) if last.1 == a => last.1 = b,
+            _ => runs.push((a, b)),
+        }
     });
-    let total = usize::try_from(total).unwrap_or(usize::MAX);
-    check_expanded(idx.len().saturating_mul(8))?;
-    check_expanded(total.saturating_mul(4))?;
-    let all = ends.last().copied().unwrap_or(0);
-    if all > u64::from(u32::MAX) {
-        return Err(DecodeError::Limit {
-            what: "elements of a sparse or replicated column",
-            value: all,
-            max: u64::from(u32::MAX),
-        });
-    }
-    let mut new_ends = Vec::with_capacity(idx.len());
-    let mut elems = Vec::with_capacity(total);
-    for &i in idx {
-        elems.extend(range(i).map(|e| e as u32));
-        new_ends.push(elems.len() as u64);
-    }
-    Ok((new_ends, elems))
+    Ok((new_ends, runs))
 }

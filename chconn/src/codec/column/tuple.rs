@@ -1,7 +1,7 @@
 //! `Tuple(A, B, …)`: on the wire each element's prefix in order, then each
 //! element's data, one whole column after another.
 
-use super::kinds::{DEFAULT_KINDS, Kinds, SparseState, read_sparse};
+use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_sparse};
 use super::{AnyColumn, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -166,9 +166,9 @@ impl<S: TupleColumns> Column for Tuple<S> {
         }
     }
 
-    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         for i in 0..self.columns.element_count() {
-            self.columns.element_mut(i).take(idx)?;
+            self.columns.element_mut(i).take(pick, budget)?;
         }
         Ok(())
     }
