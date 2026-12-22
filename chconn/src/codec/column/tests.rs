@@ -50,8 +50,21 @@ fn clear_keeps_capacity_for_all_columns() {
     for i in 0..10 {
         s.push_str(&"x".repeat(i + 1));
     }
+    let (d, e) = (s.data.capacity(), s.offsets.capacity());
+    assert!(d >= 55 && e >= 11);
+    s.clear();
+    assert_eq!(
+        (s.len(), s.data.capacity(), s.offsets.capacity()),
+        (0, d, e)
+    );
+    // In the wire form too.
+    let mut w = Vec::new();
+    s.push_str("abc");
+    s.write(&mut w);
+    let mut s = Str::new();
+    s.read(&mut Reader::new(&w), 1).unwrap();
     let (d, e) = (s.data.capacity(), s.spans.capacity());
-    assert!(d >= 55 && e >= 10);
+    assert!(d >= 4 && e >= 1);
     s.clear();
     assert_eq!((s.len(), s.data.capacity(), s.spans.capacity()), (0, d, e));
 
@@ -224,7 +237,10 @@ fn typed_tuple_roundtrip() {
     t.write_prefix(&mut prefix);
     let mut w = Vec::new();
     t.write(&mut w);
-    assert_eq!(t.encoded_len(), prefix.len() + w.len());
+    // Pushed, the strings are in the form of the layout of 54492.
+    let mut sized = Vec::new();
+    t.write_layout(&mut sized, StrLayout::Sizes);
+    assert_eq!(t.encoded_len(), prefix.len() + sized.len());
 
     let mut back = Tuple::new((Str::new(), Nullable::new(Num::<i32>::new())));
     back.read_prefix(&mut Reader::new(&prefix)).unwrap();
@@ -2386,6 +2402,14 @@ fn dynamic_hostile_prefix_is_an_error() {
     let mut w = le64(2);
     w.extend([0xff, 0x01]);
     assert!(matches!(read(&w), Err(DecodeError::Corrupt(_))));
+    // V2 gives no max_types: a block may list more types than the type's.
+    let mut w = le64(2);
+    w.push(2);
+    w.extend(wire_str(b"Int8"));
+    w.extend(wire_str(b"String"));
+    w.extend(le64(0));
+    let mut d = dynamic_of("Dynamic(max_types=1)");
+    d.read_prefix(&mut Reader::new(&w)).unwrap();
     // A name longer than the type parser takes, or nested past 32.
     let mut w = le64(1);
     w.extend([2, 1]);
@@ -3145,13 +3169,30 @@ fn json_hostile_prefix_is_an_error() {
         );
     };
     // More paths than max_dynamic_paths, before any is read: V1's own, or
-    // V2's from the type (1024 by default).
+    // in V2, which gives none, the server's bound: a block may hold more
+    // than the type's.
     let mut short = v1(2, &[]);
     short[8] = 1;
     corrupt("JSON", &short, "more than its max_dynamic_paths 1");
     let mut v2 = le64(2);
-    crate::codec::write::put_uvarint(&mut v2, 1025);
-    corrupt("JSON", &v2, "more than its max_dynamic_paths 1024");
+    crate::codec::write::put_uvarint(&mut v2, 10001);
+    corrupt(
+        "JSON(max_dynamic_paths=2)",
+        &v2,
+        "more than its max_dynamic_paths 10000",
+    );
+    let mut v2 = le64(2);
+    crate::codec::write::put_uvarint(&mut v2, 3);
+    for p in ["a", "b", "c"] {
+        v2.extend(wire_str(p.as_bytes()));
+    }
+    for _ in 0..3 {
+        // Each path's Dynamic prefix: V1 with no types, then its Variant's.
+        v2.extend(le64(1));
+        v2.extend([0, 0]);
+        v2.extend(le64(0));
+    }
+    read("JSON(max_dynamic_paths=2)", &v2).unwrap();
     let mut none = le64(0);
     crate::codec::write::put_uvarint(&mut none, 0);
     crate::codec::write::put_uvarint(&mut none, 1 << 40);
@@ -3525,4 +3566,108 @@ fn shared_defaults_are_charged_by_width() {
         panic!()
     };
     assert!(n.is_null(0) && !n.is_null(10) && n.is_null(11));
+}
+
+// ---- Taking a column's buffers ----
+
+/// A `Str` read in the layout of 54492 from `rows`.
+fn sized_str(rows: &[&[u8]]) -> Str {
+    let mut w = Vec::new();
+    let mut end = 0u64;
+    for v in rows {
+        end += v.len() as u64;
+        w.extend(end.to_le_bytes());
+    }
+    rows.iter().for_each(|v| w.extend(*v));
+    let mut s = Str::new();
+    s.set_layout(StrLayout::Sizes);
+    s.read(&mut Reader::new(&w), rows.len()).unwrap();
+    s
+}
+
+#[test]
+fn str_buffers_are_moved_out() {
+    let mut s = sized_str(&[b"a", "\u{e9}".as_bytes(), b""]);
+    let (o, b) = s.offsets_and_bytes().unwrap();
+    assert_eq!((o, b), (&[0, 1, 3, 3][..], "a\u{e9}".as_bytes()));
+    let (optr, bptr) = (o.as_ptr(), b.as_ptr());
+    let (offsets, bytes) = s.take_offsets_and_bytes().unwrap();
+    // The allocations themselves, not copies.
+    assert_eq!((offsets.as_ptr(), bytes.as_ptr()), (optr, bptr));
+    assert_eq!(
+        (&offsets[..], &bytes[..]),
+        (&[0, 1, 3, 3][..], "a\u{e9}".as_bytes())
+    );
+    // Empty, in the same form, and usable.
+    assert_eq!(s.len(), 0);
+    assert_eq!(s.offsets_and_bytes(), Some((&[0][..], &b""[..])));
+    s.push_str("x");
+    assert_eq!(s.get_str(0).unwrap(), "x");
+
+    // Empty, read: one offset.
+    let mut e = sized_str(&[]);
+    assert_eq!(e.take_offsets_and_bytes(), Some((vec![0], Vec::new())));
+
+    // Pushed: the offsets form too.
+    let mut p = Str::new();
+    p.push_str("ab");
+    assert_eq!(
+        p.take_offsets_and_bytes(),
+        Some((vec![0, 2], b"ab".to_vec()))
+    );
+
+    // In the wire form: nothing taken, nothing changed.
+    let mut w = Vec::new();
+    let mut src = Str::new();
+    src.push_str("ab");
+    src.write(&mut w);
+    let mut inline = Str::new();
+    inline.read(&mut Reader::new(&w), 1).unwrap();
+    assert_eq!(inline.offsets_and_bytes(), None);
+    assert_eq!(inline.take_offsets_and_bytes(), None);
+    assert_eq!(inline.get(0), b"ab");
+}
+
+#[test]
+fn is_utf8_checks_each_row() {
+    let e = "\u{e9}".as_bytes();
+    // UTF-8 as a whole, but an offset splits a character.
+    let split = sized_str(&[&e[..1], &e[1..], b"a"]);
+    assert!(matches!(split.data, string::Wire::Utf8(_)));
+    assert!(!split.is_utf8());
+    assert!(sized_str(&[e, b"", "\u{1f600}".as_bytes(), b"z"]).is_utf8());
+    assert!(sized_str(&[b"abc", b"d"]).is_utf8());
+    assert!(sized_str(&[]).is_utf8());
+    assert!(sized_str(&[b""]).is_utf8());
+    // Not UTF-8 as a whole: each row checked.
+    assert!(!sized_str(&[b"ok", &[0xff]]).is_utf8());
+    assert!(!sized_str(&[&[0xc3], b"x"]).is_utf8());
+    // The wire form and pushed columns.
+    let mut p = Str::new();
+    p.push(e);
+    assert!(p.is_utf8());
+    p.push(&e[..1]);
+    assert!(!p.is_utf8());
+    assert!(Str::new().is_utf8());
+}
+
+#[test]
+fn num_and_nullable_parts_are_moved_out() {
+    let mut n = Num::<u32>::new();
+    n.extend_from_slice(&[1, 2, 3]);
+    let ptr = n.values().as_ptr();
+    let v = n.into_values();
+    assert_eq!((v.as_ptr(), &v[..]), (ptr, &[1, 2, 3][..]));
+
+    let mut c = Nullable::new(Num::<u32>::new());
+    c.push_with(|n| n.push(7));
+    c.push_null();
+    c.push_with(|n| n.push(9));
+    let (nulls, inner) = c.into_parts();
+    assert_eq!(nulls, [0, 1, 0]);
+    // The value under a NULL is the default.
+    assert_eq!(inner.into_values(), [7, 0, 9]);
+
+    let (nulls, inner) = Nullable::new(Num::<u8>::new()).into_parts();
+    assert!(nulls.is_empty() && inner.is_empty());
 }

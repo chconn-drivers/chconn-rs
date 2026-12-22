@@ -1,5 +1,6 @@
 //! Zero-copy cursor over a byte slice.
 
+use crate::codec::column::kinds::Budget;
 use crate::error::DecodeError;
 
 /// Cursor over a borrowed buffer. Every read is atomic: on error the position
@@ -7,6 +8,9 @@ use crate::error::DecodeError;
 pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// What the sparse and replicated columns of the block being read have
+    /// taken once expanded; a block decode sets it.
+    pub budget: Budget,
 }
 
 macro_rules! read_le {
@@ -20,7 +24,11 @@ macro_rules! read_le {
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            budget: Budget::default(),
+        }
     }
 
     pub fn position(&self) -> usize {

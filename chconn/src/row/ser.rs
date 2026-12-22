@@ -2477,15 +2477,24 @@ mod tests {
 
     #[test]
     fn encoded_len_is_never_short() {
-        let mut b = Block::new(&NESTED);
-        for i in 0..300 {
-            b.append(&nested(i)).unwrap();
-        }
-        for (c, enc) in b.cols.iter().zip(b.encoded()) {
-            let est = c.encoded_len();
-            // Over only by a Nullable dictionary's per-entry null byte.
-            assert!(est >= enc.len(), "{est} < {}", enc.len());
-            assert!(est <= enc.len() + 8, "{est} vs {}", enc.len());
+        use crate::codec::column::StrLayout;
+        // Pushed strings are sized in the layout their columns were set to,
+        // as an insert sets them to its connection's.
+        for layout in [StrLayout::Inline, StrLayout::Sizes] {
+            let mut b = Block::new(&NESTED);
+            b.cols.iter_mut().for_each(|c| c.set_layout(layout));
+            for i in 0..300 {
+                b.append(&nested(i)).unwrap();
+            }
+            for c in &b.cols {
+                let est = c.encoded_len();
+                let mut enc = Vec::new();
+                c.write_prefix(&mut enc);
+                c.write_layout(&mut enc, layout);
+                // Over only by a Nullable dictionary's per-entry null byte.
+                assert!(est >= enc.len(), "{layout:?}: {est} < {}", enc.len());
+                assert!(est <= enc.len() + 8, "{layout:?}: {est} vs {}", enc.len());
+            }
         }
     }
 

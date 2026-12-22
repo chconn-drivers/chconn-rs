@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::chunked::{Dechunk, MAX_CHUNK, frame};
 use super::config::Config;
 #[cfg(feature = "tls")]
 use super::config::{TlsConfig, TlsRoots};
@@ -21,8 +22,9 @@ use crate::codec::reader::Reader;
 use crate::codec::stream::{SHRINK_ABOVE, StreamDecoder, grow};
 use crate::error::{DecodeError, Error, Result};
 use crate::protocol::{
-    CLIENT_REVISION, Progress, QueryPacket, ServerInfo, ServerPacket, decode_packet_head,
-    encode_addendum, encode_cancel, encode_data, encode_data_head, encode_hello, encode_query,
+    CLIENT_REVISION, Chunked, Progress, QueryPacket, REV_COMPRESSED_LOGS_PROFILE_EVENTS,
+    ServerInfo, ServerPacket, decode_packet_head, encode_addendum, encode_cancel, encode_data,
+    encode_data_head, encode_hello, encode_query, read_table_columns,
 };
 
 /// Spare buffer capacity offered to each socket read.
@@ -30,6 +32,9 @@ const READ_CHUNK: usize = 1 << 20;
 
 /// What a write buffer over [`SHRINK_ABOVE`] is shrunk to once a query ends.
 const KEEP_WRITE: usize = 1 << 20;
+/// A chunked message up to this size is moved for its header, to go out in
+/// one write with it.
+const SMALL_MESSAGE: usize = 64 << 10;
 
 /// A block being sent goes out whenever this much of it is encoded.
 const SEND_CHUNK: usize = 1 << 20;
@@ -177,6 +182,12 @@ enum InBlock {
     Totals,
     /// With compression only, as Totals.
     Extremes,
+    /// With compression from revision 54481 on, as Totals.
+    Log,
+    /// As Log.
+    ProfileEvents,
+    /// As Log; its table name and columns are framed too.
+    TableColumns,
 }
 
 /// What a packet head decode gave: a whole packet, or a block to read.
@@ -238,6 +249,12 @@ pub struct Conn {
     /// Kept between blocks sent compressed.
     frames: FrameScratch,
     wbuf: Vec<u8>,
+    /// Which directions frame their packets in chunks.
+    chunked: Chunked,
+    /// With chunked reads: takes the chunk headers out of what is received.
+    dechunk: Dechunk,
+    /// With chunked writes: a message was begun and not yet ended.
+    chunk_open: bool,
     server: ServerInfo,
     /// Negotiated revision: min(CLIENT_REVISION, server).
     revision: u64,
@@ -303,6 +320,9 @@ impl Conn {
             compression: cfg.compression,
             frames: FrameScratch::default(),
             wbuf: Vec::new(),
+            chunked: Chunked::default(),
+            dechunk: Dechunk::default(),
+            chunk_open: false,
             server: ServerInfo {
                 name: String::new(),
                 version: (0, 0, 0),
@@ -319,19 +339,23 @@ impl Conn {
         };
         encode_hello(&mut conn.wbuf, &cfg.database, &cfg.user, &cfg.password);
         conn.flush().await?;
-        match conn.read_packet(no_data).await? {
-            Incoming::Packet(ServerPacket::Hello(info)) => {
+        let chunked = match conn.read_packet(no_data).await? {
+            Incoming::Packet(ServerPacket::Hello(info, extra)) => {
                 conn.revision = info.revision.min(CLIENT_REVISION);
                 conn.server = info;
+                extra.chunked
             }
             Incoming::Packet(ServerPacket::Exception(e)) => return Err(Error::Server(e)),
             Incoming::Packet(p) => return Err(unexpected(&p, "the server hello")),
             Incoming::Data(n) => match n {},
-        }
-        encode_addendum(&mut conn.wbuf, conn.revision);
+        };
+        encode_addendum(&mut conn.wbuf, conn.revision, chunked);
         if !conn.wbuf.is_empty() {
             conn.flush().await?;
         }
+        // Both sides frame what follows the addendum. The server sends
+        // nothing before a query, so no bytes after its hello are buffered.
+        conn.chunked = chunked;
         Ok(conn)
     }
 
@@ -499,7 +523,7 @@ impl Conn {
             encode_column(self.block_buf(), o, h, cols.get(i), rows);
             if self.block_buf().len() >= SEND_CHUNK {
                 self.frame_block_buf();
-                self.flush().await?;
+                self.flush_part(false).await?;
             }
         }
         self.frame_block_buf();
@@ -567,7 +591,7 @@ impl Conn {
             | ServerPacket::TimezoneUpdate(_)
             | ServerPacket::Totals
             | ServerPacket::Extremes => Ok(false),
-            ServerPacket::Hello(_) | ServerPacket::Pong | ServerPacket::Data => {
+            ServerPacket::Hello(..) | ServerPacket::Pong | ServerPacket::Data => {
                 self.state = ConnState::Poisoned;
                 Err(unexpected(&p, during))
             }
@@ -606,12 +630,53 @@ impl Conn {
         }
     }
 
-    /// Writes and clears the write buffer, within the query's deadline.
-    /// Poisoned until the write completes: one that fails, times out or is
-    /// cancelled leaves bytes unsent, and nothing can resume it.
+    /// Writes and clears the write buffer, which ends with a whole packet,
+    /// within the query's deadline. Poisoned until the write completes: one
+    /// that fails, times out or is cancelled leaves bytes unsent, and nothing
+    /// can resume it.
     pub(crate) async fn flush(&mut self) -> Result<()> {
+        self.flush_part(true).await
+    }
+
+    /// [`flush`](Conn::flush); `end` unset when the write buffer ends inside
+    /// a packet, which a chunked message must not end in.
+    async fn flush_part(&mut self, end: bool) -> Result<()> {
         let state = std::mem::replace(&mut self.state, ConnState::Poisoned);
-        let w = self.stream.write_all(&self.wbuf);
+        let w = async {
+            if !self.chunked.send {
+                return self.stream.write_all(&self.wbuf).await;
+            }
+            if self.wbuf.is_empty() && !self.chunk_open {
+                return Ok(());
+            }
+            let n = self.wbuf.len();
+            if n > MAX_CHUNK {
+                for (head, body) in frame(&self.wbuf, end) {
+                    self.stream.write_all(&head).await?;
+                    if !body.is_empty() {
+                        self.stream.write_all(body).await?;
+                    }
+                }
+            } else {
+                // One chunk and the end in the buffer, so a write (a TLS
+                // record) each takes whole messages; a large body is not
+                // moved for its header, which goes out on its own.
+                if end {
+                    self.wbuf.extend_from_slice(&[0; 4]);
+                }
+                let head = (n as u32).to_le_bytes();
+                if n > SMALL_MESSAGE {
+                    self.stream.write_all(&head).await?;
+                } else if n > 0 {
+                    self.wbuf.splice(..0, head);
+                }
+                if !self.wbuf.is_empty() {
+                    self.stream.write_all(&self.wbuf).await?;
+                }
+            }
+            self.chunk_open = !end;
+            Ok(())
+        };
         let r = match self.deadline {
             Some((at, after)) => match timeout_at(at, w).await {
                 Ok(r) => r.map_err(Error::from),
@@ -697,6 +762,7 @@ impl Conn {
     ) -> Result<Option<Incoming<T>>> {
         let revision = self.revision;
         let compressed = self.compression != Compression::None;
+        let logs_framed = compressed && revision >= REV_COMPRESSED_LOGS_PROFILE_EVENTS;
         loop {
             if let Some(b) = self.block {
                 let o = self.block_opts();
@@ -716,6 +782,18 @@ impl Conn {
                         InBlock::Extremes => {
                             skip_block_resume(r, o, partial)?;
                             Incoming::Packet(ServerPacket::Extremes)
+                        }
+                        InBlock::Log => {
+                            skip_block_resume(r, o, partial)?;
+                            Incoming::Packet(ServerPacket::Log)
+                        }
+                        InBlock::ProfileEvents => {
+                            skip_block_resume(r, o, partial)?;
+                            Incoming::Packet(ServerPacket::ProfileEvents)
+                        }
+                        InBlock::TableColumns => {
+                            read_table_columns(r)?;
+                            Incoming::Packet(ServerPacket::TableColumns)
                         }
                     })
                 })?;
@@ -738,6 +816,11 @@ impl Conn {
                     ServerPacket::Data => Head::Block(InBlock::Data),
                     ServerPacket::Totals if compressed => Head::Block(InBlock::Totals),
                     ServerPacket::Extremes if compressed => Head::Block(InBlock::Extremes),
+                    ServerPacket::Log if logs_framed => Head::Block(InBlock::Log),
+                    ServerPacket::ProfileEvents if logs_framed => {
+                        Head::Block(InBlock::ProfileEvents)
+                    }
+                    ServerPacket::TableColumns if logs_framed => Head::Block(InBlock::TableColumns),
                     p => Head::Done(p),
                 })
             })?;
@@ -763,6 +846,15 @@ impl Conn {
         Ok(inflate(self.dec.buffer_mut(), &mut self.plain)?)
     }
 
+    /// With chunked reads, takes the chunk headers out of what was received
+    /// into the decoder's buffer from `from` on.
+    fn unchunk(&mut self, from: usize) -> Result<()> {
+        if self.chunked.recv {
+            self.dechunk.unchunk(self.dec.buffer_mut(), from)?;
+        }
+        Ok(())
+    }
+
     /// Reads until a decode attempt is worth making: `true`. With `wait`
     /// unset, `false` when that would wait for the socket.
     async fn fill(&mut self, wait: bool) -> Result<bool> {
@@ -772,6 +864,7 @@ impl Conn {
             }
             let buf = self.dec.buffer_mut();
             grow(buf, READ_CHUNK);
+            let from = buf.len();
             let r = match &mut self.stream {
                 Transport::Plain(s) => s.try_read_buf(buf),
                 #[cfg(feature = "tls")]
@@ -779,7 +872,7 @@ impl Conn {
             };
             match r {
                 Ok(0) => return Err(closed()),
-                Ok(_) => {}
+                Ok(_) => self.unchunk(from)?,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if self.block.is_some() && self.compression != Compression::None {
                         self.plain.mark_idle();
@@ -796,9 +889,12 @@ impl Conn {
                         Transport::Plain(s) => s.readable().await?,
                         #[cfg(feature = "tls")]
                         Transport::Tls(s) => {
-                            if s.read_buf(self.dec.buffer_mut()).await? == 0 {
+                            let buf = self.dec.buffer_mut();
+                            let from = buf.len();
+                            if s.read_buf(buf).await? == 0 {
                                 return Err(closed());
                             }
+                            self.unchunk(from)?;
                         }
                     }
                 }

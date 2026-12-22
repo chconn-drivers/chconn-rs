@@ -7,8 +7,9 @@
 //! then the type list, V2 (`2`) only the type list; then the Variant's
 //! prefix. The types are listed per block, so they can change between blocks.
 
+use super::kinds::{Budget, Pick};
 use super::shared::SHARED;
-use super::{AnyColumn, Column, Variant};
+use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse};
@@ -50,6 +51,8 @@ pub struct Dynamic {
     /// Each member's type; `None` for the shared variant.
     types: Vec<Option<ChType>>,
     variant: Variant,
+    /// The layout reads take, for the members of the next block too.
+    layout: StrLayout,
 }
 
 /// The shared variant alone.
@@ -72,6 +75,7 @@ impl Dynamic {
             max_types,
             types,
             variant,
+            layout: StrLayout::Inline,
         }
     }
 
@@ -129,7 +133,8 @@ impl Dynamic {
                 "a Dynamic block holds at most {MAX_DYNAMIC_TYPES} types; {name} would be one more"
             )));
         }
-        let col = AnyColumn::for_type(&ty)?;
+        let mut col = AnyColumn::for_type(&ty)?;
+        col.set_layout(self.layout);
         let d = self.variant.insert_member(name, ty.clone(), col);
         self.types.insert(d, Some(ty));
         if let Err(e) = self.variant.push_at(d, f) {
@@ -193,7 +198,9 @@ impl Column for Dynamic {
                 }
                 max
             }
-            V2 => u64::from(self.max_types),
+            // None given: a block may hold more types than the type's
+            // max_types (the server's own reader checks only this).
+            V2 => u64::from(MAX_DYNAMIC_TYPES),
             FLATTENED => {
                 return Err(DecodeError::Unsupported(
                     "the flattened Dynamic serialization \
@@ -236,6 +243,8 @@ impl Column for Dynamic {
             cols.push((name, t, c));
         }
         let mut variant = Variant::from_sorted(cols);
+        // The shared variant's values too.
+        variant.set_layout(self.layout);
         variant.read_prefix(r)?;
         self.types = types;
         self.variant = variant;
@@ -261,12 +270,25 @@ impl Column for Dynamic {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
-        self.variant.write(w);
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.layout = layout;
+        self.variant.set_layout(layout);
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        self.variant.write_layout(w, layout);
     }
 
     /// NULL, as the server's default for a Dynamic.
     fn push_default(&mut self) {
         self.push_null();
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        self.variant.take_rows(pick, budget)
     }
 
     fn len(&self) -> usize {

@@ -11,11 +11,11 @@ use crate::codec::compress::{Compression, inflate, put_frame, take_frame};
 use crate::codec::reader::Reader;
 use crate::codec::stream::StreamDecoder;
 use crate::error::{DecodeError, Error};
-use crate::protocol::{ServerPacket, decode_packet_head};
+use crate::protocol::{CLIENT_REVISION, ServerPacket, decode_packet_head};
 
 fn opts(with_info: bool) -> BlockOpts {
     BlockOpts {
-        revision: if with_info { 54464 } else { 0 },
+        revision: if with_info { CLIENT_REVISION } else { 0 },
         with_info,
     }
 }
@@ -36,10 +36,40 @@ fn snapshot(
     (rows, out)
 }
 
+/// The blocks a Native file decodes to, re-encoded as the TCP protocol at
+/// [`CLIENT_REVISION`] frames them (in its `String` layout), for the
+/// targets that take `with_info`. Panics unless all of `native` decodes.
+pub fn native_as_tcp(native: &[u8]) -> Vec<u8> {
+    let (blocks, end) = one_shot(native, opts(false));
+    assert!(matches!(end, End::Complete), "{end:?}");
+    let mut out = Vec::new();
+    let mut r = Reader::new(native);
+    let (mut cols, mut schema) = (Vec::new(), None);
+    for _ in &blocks {
+        let no_columns = matches!(Reader::new(&native[r.position()..]).uvarint(), Ok(0));
+        decode_block_any(&mut r, opts(false), &mut cols, &mut schema).unwrap();
+        if no_columns {
+            // It leaves the schema as it was.
+            encode_block(&mut out, opts(true), &[], &Vec::<AnyColumn>::new());
+        } else {
+            encode_block(&mut out, opts(true), schema.as_ref().unwrap(), &cols);
+        }
+    }
+    out
+}
+
 /// Decodes blocks from `data` until it is used up or a decode fails,
 /// re-encoding each decoded block. Must never panic.
 pub fn decode_block_bytes(data: &[u8], with_info: bool) {
     one_shot(data, opts(with_info));
+}
+
+/// How many blocks `data` holds, when all of it decodes.
+pub fn count_blocks(data: &[u8], with_info: bool) -> Option<usize> {
+    match one_shot(data, opts(with_info)) {
+        (blocks, End::Complete) => Some(blocks.len()),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -261,7 +291,8 @@ pub fn decode_compressed_fragmented(data: &[u8]) {
     }
 }
 
-/// Input layout: byte 0 = the negotiated revision, `54400 + b % 65`; byte 1,
+/// Input layout: byte 0 = the negotiated revision, `54400 + b` up to
+/// [`CLIENT_REVISION`], wrapping; byte 1,
 /// bit 0 = `compressed`; the rest is one server packet and, after a `Data`
 /// head (or, when `compressed`, a `Totals` or `Extremes` head: the packets
 /// whose block a connection reads next), that block. The block bytes are
@@ -271,7 +302,7 @@ pub fn decode_packet(data: &[u8]) -> Option<String> {
     let [rev, flags, rest @ ..] = data else {
         return None;
     };
-    let revision = 54400 + u64::from(*rev) % 65;
+    let revision = 54400 + u64::from(*rev) % (CLIENT_REVISION - 54399);
     let compressed = flags & 1 != 0;
     let mut r = Reader::new(rest);
     let packet = decode_packet_head(&mut r, revision, compressed).ok()?;

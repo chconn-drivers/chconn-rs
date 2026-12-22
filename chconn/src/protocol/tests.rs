@@ -5,6 +5,7 @@ use crate::codec::compress::Compression;
 use crate::codec::reader::Reader;
 use crate::codec::write::{put_i32, put_string, put_u8, put_u64, put_uvarint};
 use crate::error::{DecodeError, Error};
+use crate::protocol::hello::HelloExtra;
 
 fn s(w: &mut Vec<u8>, v: &str) {
     put_string(w, v.as_bytes());
@@ -25,28 +26,124 @@ fn empty_block(revision: u64) -> Vec<u8> {
     w
 }
 
-fn server_hello(rev: u64) -> Vec<u8> {
+/// A server hello at `rev` (from 54401) with the given chunked capabilities
+/// for what the server sends and receives.
+fn server_hello_caps(rev: u64, send: &str, recv: &str) -> Vec<u8> {
     let mut w = Vec::new();
     put_uvarint(&mut w, 0);
     s(&mut w, "ClickHouse");
     put_uvarint(&mut w, 26);
     put_uvarint(&mut w, 8);
     put_uvarint(&mut w, rev);
+    if rev >= REV_VERSIONED_PARALLEL_REPLICAS {
+        put_uvarint(&mut w, 8);
+    }
     s(&mut w, "Europe/Berlin");
     s(&mut w, "ch-host");
     put_uvarint(&mut w, 3); // patch
-    put_uvarint(&mut w, 1); // one password rule
-    s(&mut w, "pattern");
-    s(&mut w, "message");
-    put_u64(&mut w, 0xdead_beef); // nonce
+    if rev >= REV_CHUNKED_PACKETS {
+        s(&mut w, send);
+        s(&mut w, recv);
+    }
+    if rev >= REV_PASSWORD_COMPLEXITY_RULES {
+        put_uvarint(&mut w, 1); // one password rule
+        s(&mut w, "pattern");
+        s(&mut w, "message");
+    }
+    if rev >= REV_INTERSERVER_SECRET_V2 {
+        put_u64(&mut w, 0xdead_beef); // nonce
+    }
+    if rev >= REV_SERVER_SETTINGS {
+        for (k, v) in [("max_threads", "4"), ("readonly", "0")] {
+            s(&mut w, k);
+            put_uvarint(&mut w, 1);
+            s(&mut w, v);
+        }
+        s(&mut w, "");
+    }
+    if rev >= REV_QUERY_PLAN_SERIALIZATION {
+        put_uvarint(&mut w, 1);
+    }
+    if rev >= REV_VERSIONED_CLUSTER_FUNCTION {
+        put_uvarint(&mut w, 2);
+    }
     w
+}
+
+fn server_hello(rev: u64) -> Vec<u8> {
+    server_hello_caps(rev, "notchunked", "notchunked")
+}
+
+#[test]
+fn server_hello_by_revision() {
+    for rev in [
+        54464,
+        54470,
+        54471,
+        54474,
+        54477,
+        54479,
+        CLIENT_REVISION,
+        54492,
+    ] {
+        let bytes = server_hello(rev);
+        let mut r = Reader::new(&bytes);
+        let ServerPacket::Hello(info, extra) = decode_packet_head(&mut r, rev, false).unwrap()
+        else {
+            panic!("not a hello");
+        };
+        assert_eq!(info.revision, rev);
+        assert_eq!(info.display_name, "ch-host");
+        assert_eq!(extra, HelloExtra::default(), "rev {rev}");
+        // Past the client's revision the server's extra fields are not sent.
+        let want = if rev > CLIENT_REVISION {
+            bytes.len() - r.position()
+        } else {
+            0
+        };
+        assert_eq!(r.remaining(), want, "rev {rev}");
+        for end in 0..bytes.len() - want {
+            let mut r = Reader::new(&bytes[..end]);
+            assert!(matches!(
+                decode_packet_head(&mut r, rev, false),
+                Err(DecodeError::NeedMore(_))
+            ));
+        }
+    }
+}
+
+/// A direction is chunked only when the server requires it.
+#[test]
+fn server_hello_chunked_capabilities() {
+    let caps = [
+        ("chunked", true),
+        ("notchunked", false),
+        ("chunked_optional", false),
+        ("notchunked_optional", false),
+    ];
+    for (send, server_sends) in caps {
+        for (recv, server_receives) in caps {
+            let bytes = server_hello_caps(CLIENT_REVISION, send, recv);
+            let mut r = Reader::new(&bytes);
+            let ServerPacket::Hello(_, extra) =
+                decode_packet_head(&mut r, CLIENT_REVISION, false).unwrap()
+            else {
+                panic!("not a hello");
+            };
+            let want = Chunked {
+                send: server_receives,
+                recv: server_sends,
+            };
+            assert_eq!(extra.chunked, want, "{send} {recv}");
+        }
+    }
 }
 
 #[test]
 fn server_hello_54464() {
     let bytes = server_hello(54464);
     let mut r = Reader::new(&bytes);
-    let ServerPacket::Hello(info) = decode_packet_head(&mut r, 54464, false).unwrap() else {
+    let ServerPacket::Hello(info, _) = decode_packet_head(&mut r, 54464, false).unwrap() else {
         panic!("not a hello");
     };
     assert_eq!(info.name, "ClickHouse");
@@ -66,7 +163,7 @@ fn server_hello_old_revision_has_no_optional_fields() {
     put_uvarint(&mut w, 1);
     put_uvarint(&mut w, 54000);
     let mut r = Reader::new(&w);
-    let ServerPacket::Hello(info) = decode_packet_head(&mut r, 54000, false).unwrap() else {
+    let ServerPacket::Hello(info, _) = decode_packet_head(&mut r, 54000, false).unwrap() else {
         panic!("not a hello");
     };
     assert_eq!(info.timezone, "");
@@ -236,6 +333,17 @@ fn simple_packets() {
     );
     assert!(p.applied_limit && !p.calculated_rows_before_limit);
     assert_eq!(r.remaining(), 0);
+
+    // From revision 54469 on: applied aggregation and rows before it.
+    w.push(1);
+    put_uvarint(&mut w, 7);
+    let mut r = Reader::new(&w);
+    let ServerPacket::ProfileInfo(p) = decode_packet_head(&mut r, 54469, false).unwrap() else {
+        panic!();
+    };
+    assert!(p.applied_aggregation);
+    assert_eq!((p.rows, p.rows_before_aggregation), (10, 7));
+    assert_eq!(r.remaining(), 0);
 }
 
 #[test]
@@ -276,18 +384,39 @@ fn block_packets_consume_their_block() {
     }
 }
 
+/// Log and ProfileEvents blocks are framed from revision 54481 on.
 #[test]
 fn compressed_heads_stop_before_the_framed_block() {
-    for (code, framed) in [(1u64, true), (7, true), (8, true), (10, false), (14, false)] {
+    for rev in [54480, 54481] {
+        let logs = rev >= 54481;
+        for (code, framed) in [(1u64, true), (7, true), (8, true), (10, logs), (14, logs)] {
+            let mut w = Vec::new();
+            put_uvarint(&mut w, code);
+            s(&mut w, "t");
+            let head = w.len();
+            w.extend(empty_block(rev));
+            let mut r = Reader::new(&w);
+            decode_packet_head(&mut r, rev, true).unwrap();
+            let want = if framed { head } else { w.len() };
+            assert_eq!(r.position(), want, "rev {rev} code {code}");
+            // Without compression every block is whole.
+            let mut r = Reader::new(&w);
+            decode_packet_head(&mut r, rev, false).unwrap();
+            let want = if code == 1 { head } else { w.len() };
+            assert_eq!(r.position(), want, "rev {rev} code {code}");
+        }
+        // TableColumns: from 54481 its table name and columns are framed too.
         let mut w = Vec::new();
-        put_uvarint(&mut w, code);
+        put_uvarint(&mut w, 11);
         s(&mut w, "t");
-        let head = w.len();
-        w.extend(empty_block(54464));
-        let mut r = Reader::new(&w);
-        decode_packet_head(&mut r, 54464, true).unwrap();
-        let want = if framed { head } else { w.len() };
-        assert_eq!(r.position(), want, "code {code}");
+        s(&mut w, "columns");
+        for compressed in [false, true] {
+            let mut r = Reader::new(&w);
+            let p = decode_packet_head(&mut r, rev, compressed).unwrap();
+            assert!(matches!(p, ServerPacket::TableColumns));
+            let want = if compressed && logs { 1 } else { w.len() };
+            assert_eq!(r.position(), want, "rev {rev}");
+        }
     }
 }
 
@@ -301,7 +430,7 @@ fn encode_hello_bytes() {
     let (major, minor, _) = client_version();
     put_uvarint(&mut want, major);
     put_uvarint(&mut want, minor);
-    put_uvarint(&mut want, 54464);
+    put_uvarint(&mut want, CLIENT_REVISION);
     s(&mut want, "db");
     s(&mut want, "u");
     s(&mut want, "p");
@@ -323,7 +452,7 @@ fn client_info(w: &mut Vec<u8>, rev: u64) {
     let (major, minor, patch) = client_version();
     put_uvarint(w, major);
     put_uvarint(w, minor);
-    put_uvarint(w, 54464);
+    put_uvarint(w, CLIENT_REVISION);
     if rev >= REV_QUOTA_KEY_IN_CLIENT_INFO {
         s(w, "");
     }
@@ -340,6 +469,22 @@ fn client_info(w: &mut Vec<u8>, rev: u64) {
         for _ in 0..3 {
             put_uvarint(w, 0);
         }
+    }
+    if rev >= REV_QUERY_AND_LINE_NUMBERS {
+        put_uvarint(w, 0);
+        put_uvarint(w, 0);
+    }
+    if rev >= REV_JWT_IN_INTERSERVER {
+        put_u8(w, 0);
+    }
+    if rev >= 54485 {
+        s(w, ""); // client agent
+    }
+    if rev >= 54486 {
+        put_u8(w, 0); // is internal
+    }
+    if rev >= 54488 {
+        put_u8(w, 0); // no current roles
     }
 }
 
@@ -491,7 +636,76 @@ fn encode_query_rejects_params_below_their_revision() {
 #[test]
 fn encode_addendum_sends_empty_quota_key() {
     let (mut a, mut b) = (Vec::new(), Vec::new());
-    encode_addendum(&mut a, 54464);
-    encode_addendum(&mut b, 54457);
+    encode_addendum(&mut a, 54464, Chunked::default());
+    encode_addendum(&mut b, 54457, Chunked::default());
     assert_eq!((a, b), (vec![0], vec![]));
+}
+
+#[test]
+fn encode_addendum_framing_and_replicas_version() {
+    let both = Chunked {
+        send: true,
+        recv: false,
+    };
+    for (rev, chunked, want) in [
+        (54470, both, &["chunked", "notchunked"][..]),
+        (54471, both, &["chunked", "notchunked"]),
+        (
+            CLIENT_REVISION,
+            Chunked::default(),
+            &["notchunked", "notchunked"],
+        ),
+    ] {
+        let mut got = Vec::new();
+        encode_addendum(&mut got, rev, chunked);
+        let mut w = vec![0];
+        for v in want {
+            s(&mut w, v);
+        }
+        if rev >= REV_VERSIONED_PARALLEL_REPLICAS {
+            put_uvarint(&mut w, 0);
+        }
+        assert_eq!(got, w, "rev {rev}");
+    }
+}
+
+/// Every field of the query packet up to the client's revision, and the
+/// client info's fields of the revision sent.
+#[test]
+fn encode_query_by_revision() {
+    for rev in [
+        54464,
+        54472,
+        54475,
+        54476,
+        54485,
+        54486,
+        54487,
+        54488,
+        CLIENT_REVISION,
+    ] {
+        let q = QueryPacket {
+            query_id: "q",
+            sql: "S",
+            settings: &[],
+            params: &[],
+            compression: true,
+        };
+        let mut got = Vec::new();
+        encode_query(&mut got, rev, &q).unwrap();
+        let mut want = Vec::new();
+        put_uvarint(&mut want, 1);
+        s(&mut want, "q");
+        client_info(&mut want, rev);
+        s(&mut want, ""); // settings
+        if rev >= REV_EXTERNALLY_GRANTED_ROLES {
+            s(&mut want, "");
+        }
+        s(&mut want, ""); // interserver secret
+        put_uvarint(&mut want, 2);
+        put_u8(&mut want, 1);
+        s(&mut want, "S");
+        s(&mut want, ""); // parameters
+        assert_eq!(got, want, "rev {rev}");
+    }
 }

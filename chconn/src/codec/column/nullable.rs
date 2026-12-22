@@ -1,6 +1,7 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
-use super::{Column, read_part};
+use super::kinds::{Budget, Pick};
+use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -18,6 +19,11 @@ impl<C: Column> Nullable<C> {
             nulls: Vec::new(),
             inner,
         }
+    }
+
+    /// The null map (1 is NULL) and the values, taking them.
+    pub fn into_parts(self) -> (Vec<u8>, C) {
+        (self.nulls, self.inner)
     }
 
     /// Whether row `i` is NULL. Panics when `i >= len()`.
@@ -87,7 +93,7 @@ impl<C: Column> Nullable<C> {
         more: bool,
     ) -> Result<(), DecodeError> {
         let src = r.bytes(rows)?;
-        self.nulls.clear();
+        fit(&mut self.nulls, rows);
         self.nulls.extend_from_slice(src);
         read_part(&mut self.inner, r, rows, more)
     }
@@ -136,8 +142,16 @@ impl<C: Column> Column for Nullable<C> {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.inner.set_layout(layout);
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
         w.extend_from_slice(&self.nulls);
-        self.inner.write(w);
+        self.inner.write_layout(w, layout);
     }
 
     // As a LowCardinality dictionary the null map is implicit: index 0 is NULL.
@@ -186,6 +200,26 @@ impl<C: Column> Column for Nullable<C> {
 
     fn encoded_len(&self) -> usize {
         self.nulls.len() + self.inner.encoded_len()
+    }
+
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        // The values of a sparse Nullable are those that are not NULL.
+        read_part(&mut self.inner, r, rows, more)?;
+        self.nulls.clear();
+        self.nulls.resize(rows, 0);
+        Ok(())
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len())?;
+        self.inner.take_rows(pick, budget)?;
+        self.nulls = pick.gather(&self.nulls);
+        Ok(())
     }
 
     fn accepts(&self, t: &ChType) -> bool {

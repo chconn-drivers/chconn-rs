@@ -1,6 +1,7 @@
 //! `Nothing` column.
 
 use super::Column;
+use super::kinds::{Budget, Pick};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -55,6 +56,14 @@ impl Column for Nothing {
 
     fn encoded_len(&self) -> usize {
         self.rows
+    }
+
+    /// Charged the byte per row a write takes: held, the rows are a count.
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let rows = pick.len();
+        budget.charge(rows)?;
+        self.rows = rows;
+        Ok(())
     }
 
     fn accepts(&self, t: &ChType) -> bool {

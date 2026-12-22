@@ -1,6 +1,6 @@
 use super::conn::{Conn, ConnState, Incoming, ProgressFn, no_data};
 use crate::codec::block::{ColumnHeader, decode_block_any};
-use crate::codec::column::{AnyColumn, ColumnSet};
+use crate::codec::column::{AnyColumn, ColumnSet, StrLayout};
 use crate::error::{Error, Result};
 use crate::protocol::{ServerPacket, encode_ping};
 
@@ -63,6 +63,11 @@ impl<'c> Insert<'c> {
     /// The columns the insert takes, from the server's insert header.
     pub fn schema(&self) -> &[ColumnHeader] {
         &self.schema
+    }
+
+    /// How the connection lays out `String` values.
+    pub(crate) fn str_layout(&self) -> StrLayout {
+        self.conn.block_opts().str_layout()
     }
 
     /// Sends `cols` as one block. They must match the schema in count and
@@ -248,11 +253,17 @@ pub(crate) mod tests {
         put_uvarint(&mut w, 26);
         put_uvarint(&mut w, 8);
         put_uvarint(&mut w, CLIENT_REVISION);
+        put_uvarint(&mut w, 0); // parallel replicas protocol
         put_string(&mut w, b"UTC");
         put_string(&mut w, b"fake");
         put_uvarint(&mut w, 0); // patch
+        put_string(&mut w, b"notchunked");
+        put_string(&mut w, b"notchunked");
         put_uvarint(&mut w, 0); // no password rules
         w.extend_from_slice(&[0; 8]); // nonce
+        put_string(&mut w, b""); // no settings
+        put_uvarint(&mut w, 0); // query plan serialization
+        put_uvarint(&mut w, 0); // cluster function protocol
         w.extend(data_packet(header, cols, c));
         w
     }

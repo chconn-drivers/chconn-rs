@@ -3,8 +3,8 @@
 //! piece and fed to the stream decoder in several chunkings.
 
 use chconn::__fuzz::{
-    decode_block_bytes, decode_compressed_fragmented, decode_packet, decode_shared_value,
-    decode_stream_fragmented,
+    count_blocks, decode_block_bytes, decode_compressed_fragmented, decode_packet,
+    decode_shared_value, decode_stream_fragmented, native_as_tcp,
 };
 
 const BLOCK_SEEDS: &[&[u8]] = &[
@@ -17,10 +17,14 @@ const BLOCK_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/block_decode/dynamic_v1_shared"),
     include_bytes!("../fuzz/corpus/block_decode/dynamic_v2_shared"),
     include_bytes!("../fuzz/corpus/block_decode/json"),
+    include_bytes!("../fuzz/corpus/block_decode/sparse"),
+    include_bytes!("../fuzz/corpus/block_decode/replicated"),
 ];
-const STREAM_SEEDS: &[&[u8]] = &[include_bytes!(
-    "../fuzz/corpus/stream_fragmented/lowcard_nullable_fixedstring0"
-)];
+const STREAM_SEEDS: &[&[u8]] = &[
+    include_bytes!("../fuzz/corpus/stream_fragmented/lowcard_nullable_fixedstring0"),
+    include_bytes!("../fuzz/corpus/stream_fragmented/sparse"),
+    include_bytes!("../fuzz/corpus/stream_fragmented/replicated"),
+];
 
 const COMPRESSED_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/compressed_block/lz4_lowcard_nullable_fixedstring0"),
@@ -108,7 +112,7 @@ fn packet_decode_seeds() {
         assert_eq!(seed[0], 64, "seeds are at revision 54464");
         assert_eq!(decode_packet(seed).as_deref(), Some(*kind));
         let body = &seed[2..];
-        for rev in 0..65u8 {
+        for rev in 0..=u8::MAX {
             for flags in [0u8, 1] {
                 for end in 0..=body.len() {
                     let mut input = vec![rev, flags];
@@ -139,6 +143,40 @@ fn fixtures_decode_and_fragment_alike() {
             }
         }
     }
+}
+
+/// The fixtures as the TCP protocol frames them at the client's revision,
+/// with the `String` layout of 54492.
+#[test]
+fn fixtures_over_tcp_fragment_alike() {
+    let mut malformed = 0;
+    for native in fixtures() {
+        let Some(blocks) = count_blocks(&native, false) else {
+            malformed += 1;
+            continue;
+        };
+        assert!(blocks > 0);
+        let tcp = native_as_tcp(&native);
+        assert_eq!(count_blocks(&tcp, true), Some(blocks));
+        for chunks in CHUNKINGS {
+            let mut input = vec![chunks.len() as u8 | 0x10];
+            input.extend_from_slice(chunks);
+            input.extend_from_slice(&tcp);
+            decode_stream_fragmented(&input);
+        }
+    }
+    // lc_all_null.go and multi_block, which an old writer left malformed.
+    assert_eq!(malformed, 2);
+}
+
+/// Blocks without columns, first and after a data block, stay without.
+#[test]
+fn blocks_without_columns_over_tcp() {
+    let block = b"\x01\x01\x01n\x05UInt8\x07";
+    let native = [b"\0\0".as_slice(), block, b"\x80\0\0", block].concat();
+    let tcp = native_as_tcp(&native);
+    assert_eq!(count_blocks(&tcp, true), Some(4));
+    assert_eq!(tcp.windows(5).filter(|w| w == b"UInt8").count(), 2);
 }
 
 /// Every seed decodes, and cut short at every length it is an error, never

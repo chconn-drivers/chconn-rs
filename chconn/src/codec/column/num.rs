@@ -1,6 +1,7 @@
 //! Fixed-width numeric columns: one bulk copy each way.
 
-use super::Column;
+use super::kinds::{Budget, Pick};
+use super::{Column, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -59,6 +60,11 @@ impl<T: FixedWidth> Num<T> {
         &self.v
     }
 
+    /// The values, taking the column's allocation.
+    pub fn into_values(self) -> Vec<T> {
+        self.v
+    }
+
     pub fn values_mut(&mut self) -> &mut [T] {
         &mut self.v
     }
@@ -80,7 +86,7 @@ impl<T: FixedWidth> Column for Num<T> {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.v.clear();
+        fit(&mut self.v, rows);
         self.v.reserve(rows);
         // SAFETY: `reserve` made room for `rows` elements, and `copy_nonoverlapping`
         // writes all `n = rows * size_of::<T>()` bytes of them: `src` is exactly
@@ -127,6 +133,12 @@ impl<T: FixedWidth> Column for Num<T> {
 
     fn encoded_len(&self) -> usize {
         self.v.len() * size_of::<T>()
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len().saturating_mul(size_of::<T>()))?;
+        self.v = pick.gather(&self.v);
+        Ok(())
     }
 
     fn accepts(&self, t: &ChType) -> bool {

@@ -1,6 +1,7 @@
 //! The connection and its pool: queries, columnar and row selects, and
 //! columnar and row inserts.
 
+mod chunked;
 mod config;
 pub(crate) mod conn;
 mod insert;

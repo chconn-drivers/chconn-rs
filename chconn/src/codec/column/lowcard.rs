@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use foldhash::fast::RandomState;
 
-use super::{AnyColumn, Column, Str};
+use super::kinds::{Budget, Pick};
+use super::{AnyColumn, Column, Str, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_u64;
@@ -31,7 +32,9 @@ pub struct LowCardinality<C: Column> {
 }
 
 impl<C: Column> LowCardinality<C> {
-    pub fn new(dict: C) -> Self {
+    pub fn new(mut dict: C) -> Self {
+        // Written in the old layout whatever the revision.
+        dict.set_layout(StrLayout::Inline);
         Self {
             dict,
             keys: Vec::new(),
@@ -232,7 +235,7 @@ impl<C: Column> LowCardinality<C> {
             return Err(DecodeError::Corrupt("row count × width overflows".into()));
         };
         let src = r.bytes(n)?;
-        self.keys.clear();
+        fit(&mut self.keys, rows);
         self.keys.reserve(rows);
         match kind {
             0 => self.keys.extend(src.iter().map(|&b| u32::from(b))),
@@ -323,6 +326,18 @@ impl<C: Column> Column for LowCardinality<C> {
                 }
             }
         }
+    }
+
+    /// The dictionary keeps the old layout.
+    fn set_layout(&mut self, _layout: StrLayout) {
+        self.dict.set_layout(StrLayout::Inline);
+    }
+
+    // The dictionary stays as it is.
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        budget.charge(pick.len().saturating_mul(size_of::<u32>()))?;
+        self.keys = pick.gather(&self.keys);
+        Ok(())
     }
 
     // Nullable: key 0 (the NULL slot, created if missing). Otherwise one shared

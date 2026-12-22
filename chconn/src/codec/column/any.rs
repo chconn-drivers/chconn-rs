@@ -1,8 +1,9 @@
 //! [`AnyColumn`]: a column picked at run time from a server-declared type.
 
+use super::kinds::{Budget, Kinds, Pick};
 use super::{
     Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
-    Tuple, Uuid, Variant,
+    StrLayout, Tuple, Uuid, Variant,
 };
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -161,6 +162,14 @@ impl Column for AnyColumn {
         each!(self, c => c.write_prefix(w))
     }
 
+    fn set_layout(&mut self, layout: StrLayout) {
+        each!(self, c => c.set_layout(layout))
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        each!(self, c => c.write_layout(w, layout))
+    }
+
     fn write(&self, w: &mut Vec<u8>) {
         each!(self, c => c.write(w))
     }
@@ -215,5 +224,26 @@ impl Column for AnyColumn {
 
     fn type_name(&self) -> String {
         each!(self, c => c.type_name())
+    }
+
+    fn set_kinds(&mut self, kinds: &Kinds) {
+        each!(self, c => c.set_kinds(kinds))
+    }
+
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        each!(self, c => c.read_sparse_values(r, rows, more))
+    }
+
+    fn expand_elements(&mut self, rows: usize, budget: &mut Budget) -> Result<(), DecodeError> {
+        each!(self, c => c.expand_elements(rows, budget))
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        each!(self, c => c.take_rows(pick, budget))
     }
 }

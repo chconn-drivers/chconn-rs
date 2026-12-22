@@ -3,7 +3,8 @@
 //! otherwise the index of the member holding the row), then each member's
 //! rows as a column of its own.
 
-use super::{AnyColumn, Column};
+use super::kinds::{Budget, Pick};
+use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -250,7 +251,7 @@ impl Column for Variant {
         }
         let n = self.variants.len();
         let mut counts = vec![0u32; n];
-        self.offsets.clear();
+        fit(&mut self.offsets, rows);
         self.offsets.reserve(rows);
         for &d in src {
             if d == NULL {
@@ -267,7 +268,7 @@ impl Column for Variant {
             self.offsets.push(*c);
             *c += 1;
         }
-        self.discriminators.clear();
+        fit(&mut self.discriminators, rows);
         self.discriminators.extend_from_slice(src);
         for (c, &k) in self.variants.iter_mut().zip(&counts) {
             c.read(r, k as usize)?;
@@ -283,15 +284,62 @@ impl Column for Variant {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        for c in &mut self.variants {
+            c.set_layout(layout);
+        }
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
         w.extend_from_slice(&self.discriminators);
         for c in &self.variants {
-            c.write(w);
+            c.write_layout(w, layout);
         }
     }
 
     /// NULL, as the server's default for a Variant.
     fn push_default(&mut self) {
         self.push_null();
+    }
+
+    /// Charged the discriminator and member offset of each row, as held;
+    /// the members charge their own.
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let n = pick.len();
+        budget.charge(n.saturating_mul(1 + size_of::<u32>()))?;
+        // The rows each member keeps: charged while they are held.
+        let mut counts = vec![0usize; self.variants.len()];
+        pick.each(|i| {
+            if let Some(n) = counts.get_mut(usize::from(self.discriminators[i])) {
+                *n += 1;
+            }
+        });
+        let held = counts.iter().sum::<usize>() * size_of::<u32>();
+        budget.charge(held)?;
+        let mut members: Vec<Vec<u32>> = counts.into_iter().map(Vec::with_capacity).collect();
+        let mut discriminators = Vec::with_capacity(n);
+        let mut offsets = Vec::with_capacity(n);
+        pick.each(|i| {
+            let d = self.discriminators[i];
+            discriminators.push(d);
+            if d == NULL {
+                offsets.push(0);
+            } else {
+                let m = &mut members[usize::from(d)];
+                offsets.push(m.len() as u32);
+                m.push(self.offsets[i]);
+            }
+        });
+        for (c, m) in self.variants.iter_mut().zip(&members) {
+            c.take_rows(&Pick::Rows(m), budget)?;
+        }
+        budget.refund(held);
+        self.discriminators = discriminators;
+        self.offsets = offsets;
+        Ok(())
     }
 
     fn len(&self) -> usize {

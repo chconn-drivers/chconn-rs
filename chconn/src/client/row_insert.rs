@@ -61,9 +61,16 @@ impl<'c> Query<'c> {
                 got: "no such field; list the row's columns in the INSERT".into(),
             });
         }
+        // Strings pushed in the connection's layout: their encoded size is
+        // what the block takes on the wire.
+        let layout = insert.str_layout();
         let cols = schema
             .iter()
-            .map(|h| AnyColumn::for_type(&h.ty))
+            .map(|h| {
+                let mut c = AnyColumn::for_type(&h.ty)?;
+                c.set_layout(layout);
+                Ok(c)
+            })
             .collect::<Result<_>>()?;
         Ok(RowInsert {
             insert,

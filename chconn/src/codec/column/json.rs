@@ -9,9 +9,10 @@
 //! the typed paths' prefixes, the dynamic paths' prefixes and the shared
 //! data's. The data follows in the same order.
 
-use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str};
+use super::kinds::{Budget, Pick};
+use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
+use crate::codec::types::{ChType, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -65,6 +66,8 @@ pub struct Json {
     /// Sorted by path bytes, as the server lists them.
     dynamic: Vec<DynPath>,
     shared: Map<Str, Str>,
+    /// The layout reads take, for the dynamic paths of the next block too.
+    layout: StrLayout,
 }
 
 /// A dynamic path and its column.
@@ -94,7 +97,13 @@ impl Json {
             params: params.clone(),
             typed,
             dynamic: Vec::new(),
-            shared: Map::new(Str::new(), Str::new()),
+            // Written in the old layout whatever the revision.
+            shared: {
+                let mut shared = Map::new(Str::new(), Str::new());
+                shared.set_layout(StrLayout::Inline);
+                shared
+            },
+            layout: StrLayout::Inline,
         })
     }
 
@@ -202,15 +211,6 @@ impl Json {
                     .ok_or(at)
             })
     }
-
-    /// The type's `max_dynamic_paths`, never more than the server allows.
-    fn max_paths(&self) -> usize {
-        let n = self
-            .params
-            .max_dynamic_paths
-            .unwrap_or(DEFAULT_DYNAMIC_PATHS);
-        n.min(MAX_DYNAMIC_PATHS) as usize
-    }
 }
 
 /// The values of a row being pushed by [`Json::push_row`].
@@ -292,6 +292,7 @@ impl JsonRow<'_> {
                     )));
                 }
                 let mut d = Dynamic::new(self.json.params.max_dynamic_types);
+                d.set_layout(self.json.layout);
                 (0..self.rows).for_each(|_| d.push_null());
                 self.json.dynamic.insert(
                     k,
@@ -331,7 +332,8 @@ impl Column for Json {
             )))
         };
         // V1 gives the block's max_dynamic_paths, which may pass the type's
-        // (a block this crate wrote); V2 has the type's.
+        // (a block this crate wrote); V2 gives none, and a block may then
+        // hold more paths than the type's.
         let max = match r.u64()? {
             V1 => {
                 let max = r.uvarint()?;
@@ -344,7 +346,7 @@ impl Column for Json {
                 }
                 max
             }
-            V2 => self.max_paths() as u64,
+            V2 => u64::from(MAX_DYNAMIC_PATHS),
             STRING => return unsupported("String", "output_format_native_write_json_as_string"),
             FLATTENED => {
                 return unsupported(
@@ -379,10 +381,12 @@ impl Column for Json {
                     "JSON dynamic path {name} is also a typed path"
                 )));
             }
+            let mut col = Dynamic::new(self.params.max_dynamic_types);
+            col.set_layout(self.layout);
             dynamic.push(DynPath {
                 raw: (name.as_bytes() != bytes).then(|| bytes.to_vec()),
                 name: name.into_owned(),
-                col: Dynamic::new(self.params.max_dynamic_types),
+                col,
             });
         }
         // Paths that are not UTF-8 must not read as another path.
@@ -433,8 +437,23 @@ impl Column for Json {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
-        self.typed.iter().for_each(|c| c.write(w));
-        self.dynamic.iter().for_each(|p| p.col.write(w));
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    /// Not for the shared data, which keeps the old layout.
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.layout = layout;
+        self.typed.iter_mut().for_each(|c| c.set_layout(layout));
+        self.dynamic
+            .iter_mut()
+            .for_each(|p| p.col.set_layout(layout));
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        self.typed.iter().for_each(|c| c.write_layout(w, layout));
+        self.dynamic
+            .iter()
+            .for_each(|p| p.col.write_layout(w, layout));
         self.shared.write(w);
     }
 
@@ -445,6 +464,16 @@ impl Column for Json {
 
     fn len(&self) -> usize {
         self.shared.len()
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        for c in &mut self.typed {
+            c.take_rows(pick, budget)?;
+        }
+        for p in &mut self.dynamic {
+            p.col.take_rows(pick, budget)?;
+        }
+        self.shared.take_rows(pick, budget)
     }
 
     /// Keeps the dynamic paths until the next push.

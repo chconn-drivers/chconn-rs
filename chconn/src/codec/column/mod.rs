@@ -4,6 +4,7 @@ mod any;
 mod array;
 mod dynamic;
 mod json;
+pub(crate) mod kinds;
 mod lowcard;
 mod map;
 mod nothing;
@@ -35,6 +36,20 @@ pub use variant::Variant;
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
+use kinds::{Budget, Kinds, Pick};
+
+/// How a block lays out the values of its `String` columns, and of the
+/// `String`s nested in its columns (but not those of a `LowCardinality`
+/// dictionary or of JSON shared data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StrLayout {
+    /// Each value as a uvarint length, then its bytes.
+    #[default]
+    Inline,
+    /// From revision 54492 on: each value's end, a `UInt64` counted from
+    /// the first value's start, then all the bytes.
+    Sizes,
+}
 
 /// A column of one ClickHouse type, decoded from and encoded to the native format.
 ///
@@ -77,8 +92,22 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn write_prefix(&self, _w: &mut Vec<u8>) {}
 
+    /// Writes the rows with each `String` value laid out the old way, as
+    /// [`write_layout`](Column::write_layout) with [`StrLayout::Inline`].
     #[doc(hidden)]
     fn write(&self, w: &mut Vec<u8>);
+
+    /// Takes the layout of the `String` values in the block about to be
+    /// read, for the column and the columns it holds.
+    #[doc(hidden)]
+    fn set_layout(&mut self, _layout: StrLayout) {}
+
+    /// [`write`](Column::write), with the `String` values laid out as
+    /// `layout` says, which follows the connection written to.
+    #[doc(hidden)]
+    fn write_layout(&self, w: &mut Vec<u8>, _layout: StrLayout) {
+        self.write(w);
+    }
 
     /// Reads a LowCardinality dictionary of `rows` values. A `Nullable` column
     /// holds its NULL at index 0 and puts no null map on the wire there.
@@ -131,10 +160,12 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn truncate(&mut self, rows: usize);
 
-    /// About how many bytes [`write`](Column::write) (with the prefix) would
-    /// produce: exact for fixed-width and `String` columns, never short by
-    /// more than a few bytes per row plus a constant (a `LowCardinality`
-    /// dictionary's bookkeeping). Sizes the row insert's blocks.
+    /// About how many bytes a write (with the prefix) would produce: exact
+    /// for fixed-width columns and for a `String` column in the layout of
+    /// its form (the wire form in the old one, the offsets form in that of
+    /// 54492), never short by more than a few bytes per row plus a constant
+    /// (a `LowCardinality` dictionary's bookkeeping). Sizes the row
+    /// insert's blocks.
     #[doc(hidden)]
     fn encoded_len(&self) -> usize;
 
@@ -151,6 +182,57 @@ pub trait Column: Send + Sync {
 
     /// Name used in schema-mismatch errors, e.g. `Num<u64>`.
     fn type_name(&self) -> String;
+
+    /// Takes the custom serialization kinds of a block's column for the
+    /// parts the column reads itself: a `Tuple`'s elements. The block reads
+    /// the column's own kinds.
+    #[doc(hidden)]
+    fn set_kinds(&mut self, _kinds: &Kinds) {}
+
+    /// Reads the `rows` values of a sparse column, as
+    /// [`read`](Column::read), or with `more` as
+    /// [`read_more`](Column::read_more). A `Nullable` column's are its
+    /// values that are not NULL, without a null map.
+    #[doc(hidden)]
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        read_part(self, r, rows, more)
+    }
+
+    /// Spreads the values of the sparse elements of a `Tuple` over its `rows`
+    /// rows, after a read of the whole column: a read that runs out of input
+    /// in a later element then has only the values to keep.
+    #[doc(hidden)]
+    fn expand_elements(&mut self, _rows: usize, _budget: &mut Budget) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
+    /// Replaces the rows with the rows `pick` names of the current ones, in
+    /// that order; each is below [`len`](Column::len). Charges `budget` what
+    /// the new rows take before allocating them.
+    #[doc(hidden)]
+    fn take_rows(&mut self, _pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
+        Err(DecodeError::Unsupported(format!(
+            "{} in a sparse or replicated column",
+            self.type_name()
+        )))
+    }
+}
+
+/// Empties `v` for a read of `need` elements. An allocation over
+/// [`SHRINK_ABOVE`](crate::codec::stream::SHRINK_ABOVE) bytes and more than
+/// twice `need` is given back: what a sparse or replicated block expanded,
+/// which every later block would otherwise keep.
+pub(crate) fn fit<T>(v: &mut Vec<T>, need: usize) {
+    v.clear();
+    let held = v.capacity().saturating_mul(size_of::<T>());
+    if held > crate::codec::stream::SHRINK_ABOVE && v.capacity() / 2 > need {
+        *v = Vec::new();
+    }
 }
 
 /// `col`'s [`Column::read`], or with `more` its [`Column::read_more`].

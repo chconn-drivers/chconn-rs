@@ -1,7 +1,8 @@
 //! `Tuple(A, B, …)`: on the wire each element's prefix in order, then each
 //! element's data, one whole column after another.
 
-use super::{AnyColumn, Column, read_part};
+use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_values};
+use super::{AnyColumn, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -80,11 +81,18 @@ impl TupleColumns for Vec<AnyColumn> {
 #[derive(Debug, Clone, Default)]
 pub struct Tuple<S: TupleColumns> {
     columns: S,
+    /// Per element, from the block being read: whether it is sparse, and
+    /// where a read of it that ran out of input stopped. Empty when no
+    /// element is sparse.
+    sparse: Vec<(bool, SparseState)>,
 }
 
 impl<S: TupleColumns> Tuple<S> {
     pub fn new(columns: S) -> Self {
-        Self { columns }
+        Self {
+            columns,
+            sparse: Vec::new(),
+        }
     }
 
     pub fn columns(&self) -> &S {
@@ -105,7 +113,11 @@ impl<S: TupleColumns> Tuple<S> {
         more: bool,
     ) -> Result<(), DecodeError> {
         for i in 0..self.columns.element_count() {
-            read_part(self.columns.element_mut(i), r, rows, more)?;
+            let col = self.columns.element_mut(i);
+            match self.sparse.get_mut(i) {
+                Some((true, st)) => read_values(col, r, rows, st, more)?,
+                _ => read_part(col, r, rows, more)?,
+            }
         }
         Ok(())
     }
@@ -136,6 +148,40 @@ impl<S: TupleColumns> Column for Tuple<S> {
         for i in 0..self.columns.element_count() {
             self.columns.element_mut(i).forget_more();
         }
+        self.sparse.iter_mut().for_each(|(_, st)| st.reset());
+    }
+
+    fn set_kinds(&mut self, kinds: &Kinds) {
+        let n = self.columns.element_count();
+        let any = kinds.elements.iter().any(|k| k.sparse);
+        if any {
+            self.sparse.resize_with(n, Default::default);
+        }
+        for i in 0..n {
+            let k = kinds.elements.get(i).unwrap_or(&DEFAULT_KINDS);
+            if let Some((sparse, _)) = self.sparse.get_mut(i) {
+                *sparse = k.sparse;
+            }
+            self.columns.element_mut(i).set_kinds(k);
+        }
+    }
+
+    fn expand_elements(&mut self, rows: usize, budget: &mut Budget) -> Result<(), DecodeError> {
+        for i in 0..self.columns.element_count() {
+            let col = self.columns.element_mut(i);
+            match self.sparse.get_mut(i) {
+                Some((true, st)) => st.expand(col, rows, budget)?,
+                _ => col.expand_elements(rows, budget)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).take_rows(pick, budget)?;
+        }
+        Ok(())
     }
 
     fn write_prefix(&self, w: &mut Vec<u8>) {
@@ -145,8 +191,18 @@ impl<S: TupleColumns> Column for Tuple<S> {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
         for i in 0..self.columns.element_count() {
-            self.columns.element(i).write(w);
+            self.columns.element_mut(i).set_layout(layout);
+        }
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element(i).write_layout(w, layout);
         }
     }
 
