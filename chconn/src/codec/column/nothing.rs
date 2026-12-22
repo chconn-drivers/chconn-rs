@@ -57,6 +57,11 @@ impl Column for Nothing {
         self.rows
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        self.rows = idx.len();
+        Ok(())
+    }
+
     fn accepts(&self, t: &ChType) -> bool {
         matches!(&*t.resolved(), ChType::Nothing)
     }

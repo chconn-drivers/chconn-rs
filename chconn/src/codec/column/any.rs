@@ -1,5 +1,6 @@
 //! [`AnyColumn`]: a column picked at run time from a server-declared type.
 
+use super::kinds::Kinds;
 use super::{
     Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
     Tuple, Uuid, Variant,
@@ -215,5 +216,22 @@ impl Column for AnyColumn {
 
     fn type_name(&self) -> String {
         each!(self, c => c.type_name())
+    }
+
+    fn set_kinds(&mut self, kinds: &Kinds) {
+        each!(self, c => c.set_kinds(kinds))
+    }
+
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        each!(self, c => c.read_sparse_values(r, rows, more))
+    }
+
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        each!(self, c => c.take(idx))
     }
 }

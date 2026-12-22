@@ -1,8 +1,9 @@
 use super::{
     CLIENT_NAME, CLIENT_REVISION, REV_CLIENT_INFO, REV_DISTRIBUTED_DEPTH,
-    REV_INITIAL_QUERY_START_TIME, REV_INTERSERVER_SECRET, REV_OPENTELEMETRY, REV_PARALLEL_REPLICAS,
-    REV_PARAMETERS, REV_QUOTA_KEY_IN_CLIENT_INFO, REV_SETTINGS_AS_STRINGS, REV_VERSION_PATCH,
-    client, client_version,
+    REV_EXTERNALLY_GRANTED_ROLES, REV_INITIAL_QUERY_START_TIME, REV_INTERSERVER_SECRET,
+    REV_JWT_IN_INTERSERVER, REV_OPENTELEMETRY, REV_PARALLEL_REPLICAS, REV_PARAMETERS,
+    REV_QUERY_AND_LINE_NUMBERS, REV_QUOTA_KEY_IN_CLIENT_INFO, REV_SETTINGS_AS_STRINGS,
+    REV_VERSION_PATCH, client, client_version,
 };
 use crate::codec::block::{BlockOpts, ColumnHeader, encode_block};
 use crate::codec::column::{AnyColumn, ColumnSet};
@@ -72,6 +73,13 @@ fn encode_client_info(w: &mut Vec<u8>, revision: u64) {
         put_uvarint(w, 0); // count_participating_replicas
         put_uvarint(w, 0); // number_of_current_replica
     }
+    if revision >= REV_QUERY_AND_LINE_NUMBERS {
+        put_uvarint(w, 0); // script query number
+        put_uvarint(w, 0); // script line number
+    }
+    if revision >= REV_JWT_IN_INTERSERVER {
+        put_u8(w, 0); // no JWT
+    }
 }
 
 /// Writes a Query packet. `revision` is the negotiated revision. Settings the
@@ -102,6 +110,9 @@ pub(crate) fn encode_query(
         }
     }
     put_string(w, b""); // settings terminator
+    if revision >= REV_EXTERNALLY_GRANTED_ROLES {
+        put_string(w, b""); // no extra roles
+    }
     if revision >= REV_INTERSERVER_SECRET {
         put_string(w, b"");
     }

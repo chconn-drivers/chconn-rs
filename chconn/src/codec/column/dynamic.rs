@@ -193,7 +193,9 @@ impl Column for Dynamic {
                 }
                 max
             }
-            V2 => u64::from(self.max_types),
+            // None given: a block may hold more types than the type's
+            // max_types (the server's own reader checks only this).
+            V2 => u64::from(MAX_DYNAMIC_TYPES),
             FLATTENED => {
                 return Err(DecodeError::Unsupported(
                     "the flattened Dynamic serialization \

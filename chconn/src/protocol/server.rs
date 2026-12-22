@@ -1,7 +1,8 @@
-use super::hello::{ServerInfo, decode_server_hello, text};
+use super::hello::{HelloExtra, ServerInfo, decode_server_hello, text};
 use super::{
-    CLIENT_REVISION, REV_CLIENT_WRITE_INFO, REV_SERVER_QUERY_TIME_IN_PROGRESS,
-    REV_TOTAL_BYTES_IN_PROGRESS, srv,
+    CLIENT_REVISION, REV_CLIENT_WRITE_INFO, REV_COMPRESSED_LOGS_PROFILE_EVENTS,
+    REV_ROWS_BEFORE_AGGREGATION, REV_SERVER_QUERY_TIME_IN_PROGRESS, REV_TOTAL_BYTES_IN_PROGRESS,
+    srv,
 };
 use crate::codec::block::{BlockOpts, decode_block_any};
 use crate::codec::column::AnyColumn;
@@ -37,11 +38,13 @@ pub(crate) struct ProfileInfo {
     pub applied_limit: bool,
     pub rows_before_limit: u64,
     pub calculated_rows_before_limit: bool,
+    pub applied_aggregation: bool,
+    pub rows_before_aggregation: u64,
 }
 
 #[derive(Debug)]
 pub(crate) enum ServerPacket {
-    Hello(ServerInfo),
+    Hello(ServerInfo, HelloExtra),
     /// The temporary table name was read; the block follows and the caller decodes it.
     Data,
     Exception(ServerException),
@@ -127,15 +130,29 @@ fn read_progress(r: &mut Reader<'_>, v: u64) -> Result<Progress, DecodeError> {
     })
 }
 
-fn read_profile_info(r: &mut Reader<'_>) -> Result<ProfileInfo, DecodeError> {
-    Ok(ProfileInfo {
+fn read_profile_info(r: &mut Reader<'_>, v: u64) -> Result<ProfileInfo, DecodeError> {
+    let mut p = ProfileInfo {
         rows: r.uvarint()?,
         blocks: r.uvarint()?,
         bytes: r.uvarint()?,
         applied_limit: r.u8()? != 0,
         rows_before_limit: r.uvarint()?,
         calculated_rows_before_limit: r.u8()? != 0,
-    })
+        ..ProfileInfo::default()
+    };
+    if v >= REV_ROWS_BEFORE_AGGREGATION {
+        p.applied_aggregation = r.u8()? != 0;
+        p.rows_before_aggregation = r.uvarint()?;
+    }
+    Ok(p)
+}
+
+/// Reads the body of a TableColumns packet: a table name and its columns'
+/// description, which nobody uses.
+pub(crate) fn read_table_columns(r: &mut Reader<'_>) -> Result<(), DecodeError> {
+    r.string()?;
+    r.string()?;
+    Ok(())
 }
 
 /// Reads a block nobody uses.
@@ -146,10 +163,11 @@ pub(crate) fn skip_block(r: &mut Reader<'_>, opts: BlockOpts) -> Result<(), Deco
 }
 
 /// Decodes one server packet up to its block: `Data` returns after the table
-/// name (the caller decodes the block); Log and ProfileEvents (never framed
-/// below revision 54481, above [`CLIENT_REVISION`]) are consumed
-/// whole, and so are Totals and Extremes unless `compressed`, when they too
-/// return after the table name and the caller reads their framed block.
+/// name (the caller decodes the block); Totals and Extremes are consumed
+/// whole unless `compressed`, when they too return after the table name and
+/// the caller reads their framed block; so are Log and ProfileEvents, whose
+/// blocks are framed only from revision 54481 on, and TableColumns, whose
+/// table name and columns are then framed too: it returns after the code.
 /// `revision` is the negotiated revision.
 ///
 /// On any error the reader position is unspecified; on `NeedMore` the caller
@@ -164,8 +182,7 @@ pub(crate) fn decode_packet_head(
         revision: v,
         with_info: true,
     };
-    // Table name, then a block nobody reads. Log and ProfileEvents blocks are
-    // framed only from revision 54481 on; CLIENT_REVISION (54464) is below it.
+    // Table name, then a block nobody reads.
     let skip_packet = |r: &mut Reader<'_>| -> Result<(), DecodeError> {
         r.string()?;
         skip_block(r, opts)
@@ -178,9 +195,21 @@ pub(crate) fn decode_packet_head(
         }
         skip_packet(r)
     };
+    // Log and ProfileEvents blocks and TableColumns, from revision 54481 on.
+    let logs_framed = compressed && v >= REV_COMPRESSED_LOGS_PROFILE_EVENTS;
+    let skip_log = |r: &mut Reader<'_>| -> Result<(), DecodeError> {
+        if logs_framed {
+            r.string()?;
+            return Ok(());
+        }
+        skip_packet(r)
+    };
     let code = r.uvarint()?;
     Ok(match code {
-        srv::HELLO => ServerPacket::Hello(decode_server_hello(r)?),
+        srv::HELLO => {
+            let (info, extra) = decode_server_hello(r)?;
+            ServerPacket::Hello(info, extra)
+        }
         srv::DATA => {
             r.string()?;
             ServerPacket::Data
@@ -189,7 +218,7 @@ pub(crate) fn decode_packet_head(
         srv::PROGRESS => ServerPacket::Progress(read_progress(r, v)?),
         srv::PONG => ServerPacket::Pong,
         srv::END_OF_STREAM => ServerPacket::EndOfStream,
-        srv::PROFILE_INFO => ServerPacket::ProfileInfo(read_profile_info(r)?),
+        srv::PROFILE_INFO => ServerPacket::ProfileInfo(read_profile_info(r, v)?),
         srv::TOTALS => {
             skip_unless_framed(r)?;
             ServerPacket::Totals
@@ -199,16 +228,17 @@ pub(crate) fn decode_packet_head(
             ServerPacket::Extremes
         }
         srv::LOG => {
-            skip_packet(r)?;
+            skip_log(r)?;
             ServerPacket::Log
         }
         srv::TABLE_COLUMNS => {
-            r.string()?;
-            r.string()?;
+            if !logs_framed {
+                read_table_columns(r)?;
+            }
             ServerPacket::TableColumns
         }
         srv::PROFILE_EVENTS => {
-            skip_packet(r)?;
+            skip_log(r)?;
             ServerPacket::ProfileEvents
         }
         srv::TIMEZONE_UPDATE => ServerPacket::TimezoneUpdate(text(r)?),

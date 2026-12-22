@@ -248,11 +248,17 @@ pub(crate) mod tests {
         put_uvarint(&mut w, 26);
         put_uvarint(&mut w, 8);
         put_uvarint(&mut w, CLIENT_REVISION);
+        put_uvarint(&mut w, 0); // parallel replicas protocol
         put_string(&mut w, b"UTC");
         put_string(&mut w, b"fake");
         put_uvarint(&mut w, 0); // patch
+        put_string(&mut w, b"notchunked");
+        put_string(&mut w, b"notchunked");
         put_uvarint(&mut w, 0); // no password rules
         w.extend_from_slice(&[0; 8]); // nonce
+        put_string(&mut w, b""); // no settings
+        put_uvarint(&mut w, 0); // query plan serialization
+        put_uvarint(&mut w, 0); // cluster function protocol
         w.extend(data_packet(header, cols, c));
         w
     }

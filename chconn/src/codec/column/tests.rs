@@ -2386,6 +2386,14 @@ fn dynamic_hostile_prefix_is_an_error() {
     let mut w = le64(2);
     w.extend([0xff, 0x01]);
     assert!(matches!(read(&w), Err(DecodeError::Corrupt(_))));
+    // V2 gives no max_types: a block may list more types than the type's.
+    let mut w = le64(2);
+    w.push(2);
+    w.extend(wire_str(b"Int8"));
+    w.extend(wire_str(b"String"));
+    w.extend(le64(0));
+    let mut d = dynamic_of("Dynamic(max_types=1)");
+    d.read_prefix(&mut Reader::new(&w)).unwrap();
     // A name longer than the type parser takes, or nested past 32.
     let mut w = le64(1);
     w.extend([2, 1]);
@@ -3145,13 +3153,30 @@ fn json_hostile_prefix_is_an_error() {
         );
     };
     // More paths than max_dynamic_paths, before any is read: V1's own, or
-    // V2's from the type (1024 by default).
+    // in V2, which gives none, the server's bound: a block may hold more
+    // than the type's.
     let mut short = v1(2, &[]);
     short[8] = 1;
     corrupt("JSON", &short, "more than its max_dynamic_paths 1");
     let mut v2 = le64(2);
-    crate::codec::write::put_uvarint(&mut v2, 1025);
-    corrupt("JSON", &v2, "more than its max_dynamic_paths 1024");
+    crate::codec::write::put_uvarint(&mut v2, 10001);
+    corrupt(
+        "JSON(max_dynamic_paths=2)",
+        &v2,
+        "more than its max_dynamic_paths 10000",
+    );
+    let mut v2 = le64(2);
+    crate::codec::write::put_uvarint(&mut v2, 3);
+    for p in ["a", "b", "c"] {
+        v2.extend(wire_str(p.as_bytes()));
+    }
+    for _ in 0..3 {
+        // Each path's Dynamic prefix: V1 with no types, then its Variant's.
+        v2.extend(le64(1));
+        v2.extend([0, 0]);
+        v2.extend(le64(0));
+    }
+    read("JSON(max_dynamic_paths=2)", &v2).unwrap();
     let mut none = le64(0);
     crate::codec::write::put_uvarint(&mut none, 0);
     crate::codec::write::put_uvarint(&mut none, 1 << 40);

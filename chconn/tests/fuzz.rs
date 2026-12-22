@@ -17,10 +17,12 @@ const BLOCK_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/block_decode/dynamic_v1_shared"),
     include_bytes!("../fuzz/corpus/block_decode/dynamic_v2_shared"),
     include_bytes!("../fuzz/corpus/block_decode/json"),
+    include_bytes!("../fuzz/corpus/block_decode/sparse"),
 ];
-const STREAM_SEEDS: &[&[u8]] = &[include_bytes!(
-    "../fuzz/corpus/stream_fragmented/lowcard_nullable_fixedstring0"
-)];
+const STREAM_SEEDS: &[&[u8]] = &[
+    include_bytes!("../fuzz/corpus/stream_fragmented/lowcard_nullable_fixedstring0"),
+    include_bytes!("../fuzz/corpus/stream_fragmented/sparse"),
+];
 
 const COMPRESSED_SEEDS: &[&[u8]] = &[
     include_bytes!("../fuzz/corpus/compressed_block/lz4_lowcard_nullable_fixedstring0"),
@@ -108,7 +110,7 @@ fn packet_decode_seeds() {
         assert_eq!(seed[0], 64, "seeds are at revision 54464");
         assert_eq!(decode_packet(seed).as_deref(), Some(*kind));
         let body = &seed[2..];
-        for rev in 0..65u8 {
+        for rev in 0..=u8::MAX {
             for flags in [0u8, 1] {
                 for end in 0..=body.len() {
                     let mut input = vec![rev, flags];

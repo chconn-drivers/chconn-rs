@@ -11,7 +11,7 @@
 
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str};
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
+use crate::codec::types::{ChType, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -202,15 +202,6 @@ impl Json {
                     .ok_or(at)
             })
     }
-
-    /// The type's `max_dynamic_paths`, never more than the server allows.
-    fn max_paths(&self) -> usize {
-        let n = self
-            .params
-            .max_dynamic_paths
-            .unwrap_or(DEFAULT_DYNAMIC_PATHS);
-        n.min(MAX_DYNAMIC_PATHS) as usize
-    }
 }
 
 /// The values of a row being pushed by [`Json::push_row`].
@@ -331,7 +322,8 @@ impl Column for Json {
             )))
         };
         // V1 gives the block's max_dynamic_paths, which may pass the type's
-        // (a block this crate wrote); V2 has the type's.
+        // (a block this crate wrote); V2 gives none, and a block may then
+        // hold more paths than the type's.
         let max = match r.u64()? {
             V1 => {
                 let max = r.uvarint()?;
@@ -344,7 +336,7 @@ impl Column for Json {
                 }
                 max
             }
-            V2 => self.max_paths() as u64,
+            V2 => u64::from(MAX_DYNAMIC_PATHS),
             STRING => return unsupported("String", "output_format_native_write_json_as_string"),
             FLATTENED => {
                 return unsupported(

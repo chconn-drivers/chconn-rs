@@ -70,6 +70,11 @@ impl Column for Uuid {
         self.v.len() * 16
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        self.v = idx.iter().map(|&i| self.v[i as usize]).collect();
+        Ok(())
+    }
+
     fn accepts(&self, t: &ChType) -> bool {
         matches!(&*t.resolved(), ChType::Uuid)
     }

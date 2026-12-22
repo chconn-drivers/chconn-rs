@@ -11,11 +11,11 @@ use crate::codec::compress::{Compression, inflate, put_frame, take_frame};
 use crate::codec::reader::Reader;
 use crate::codec::stream::StreamDecoder;
 use crate::error::{DecodeError, Error};
-use crate::protocol::{ServerPacket, decode_packet_head};
+use crate::protocol::{CLIENT_REVISION, ServerPacket, decode_packet_head};
 
 fn opts(with_info: bool) -> BlockOpts {
     BlockOpts {
-        revision: if with_info { 54464 } else { 0 },
+        revision: if with_info { CLIENT_REVISION } else { 0 },
         with_info,
     }
 }
@@ -261,7 +261,8 @@ pub fn decode_compressed_fragmented(data: &[u8]) {
     }
 }
 
-/// Input layout: byte 0 = the negotiated revision, `54400 + b % 65`; byte 1,
+/// Input layout: byte 0 = the negotiated revision, `54400 + b` up to
+/// [`CLIENT_REVISION`], wrapping; byte 1,
 /// bit 0 = `compressed`; the rest is one server packet and, after a `Data`
 /// head (or, when `compressed`, a `Totals` or `Extremes` head: the packets
 /// whose block a connection reads next), that block. The block bytes are
@@ -271,7 +272,7 @@ pub fn decode_packet(data: &[u8]) -> Option<String> {
     let [rev, flags, rest @ ..] = data else {
         return None;
     };
-    let revision = 54400 + u64::from(*rev) % 65;
+    let revision = 54400 + u64::from(*rev) % (CLIENT_REVISION - 54399);
     let compressed = flags & 1 != 0;
     let mut r = Reader::new(rest);
     let packet = decode_packet_head(&mut r, revision, compressed).ok()?;

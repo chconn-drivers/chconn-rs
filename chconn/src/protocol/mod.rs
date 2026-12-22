@@ -5,16 +5,16 @@ mod query;
 mod server;
 
 pub use hello::ServerInfo;
-pub(crate) use hello::{encode_addendum, encode_hello};
+pub(crate) use hello::{Chunked, encode_addendum, encode_hello};
 pub(crate) use query::{
     QueryPacket, encode_cancel, encode_data, encode_data_head, encode_ping, encode_query,
 };
 pub use server::Progress;
-pub(crate) use server::{ServerPacket, decode_packet_head};
+pub(crate) use server::{ServerPacket, decode_packet_head, read_table_columns};
 
 /// Client protocol revision advertised in the hello; the negotiated revision is
 /// `min(CLIENT_REVISION, server revision)`.
-pub const CLIENT_REVISION: u64 = 54464;
+pub const CLIENT_REVISION: u64 = 54481;
 
 /// Client packet codes.
 pub(crate) mod client {
@@ -61,6 +61,16 @@ pub(crate) const REV_SERVER_QUERY_TIME_IN_PROGRESS: u64 = 54460;
 pub(crate) const REV_PASSWORD_COMPLEXITY_RULES: u64 = 54461;
 pub(crate) const REV_INTERSERVER_SECRET_V2: u64 = 54462;
 pub(crate) const REV_TOTAL_BYTES_IN_PROGRESS: u64 = 54463;
+pub(crate) const REV_ROWS_BEFORE_AGGREGATION: u64 = 54469;
+pub(crate) const REV_CHUNKED_PACKETS: u64 = 54470;
+pub(crate) const REV_VERSIONED_PARALLEL_REPLICAS: u64 = 54471;
+pub(crate) const REV_EXTERNALLY_GRANTED_ROLES: u64 = 54472;
+pub(crate) const REV_SERVER_SETTINGS: u64 = 54474;
+pub(crate) const REV_QUERY_AND_LINE_NUMBERS: u64 = 54475;
+pub(crate) const REV_JWT_IN_INTERSERVER: u64 = 54476;
+pub(crate) const REV_QUERY_PLAN_SERIALIZATION: u64 = 54477;
+pub(crate) const REV_VERSIONED_CLUSTER_FUNCTION: u64 = 54479;
+pub(crate) const REV_COMPRESSED_LOGS_PROFILE_EVENTS: u64 = 54481;
 
 /// Client name sent in the hello and in the query's client info.
 pub(crate) const CLIENT_NAME: &str = "chconn-rs";

@@ -370,6 +370,35 @@ impl Column for Str {
         self.data.as_bytes().len()
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        let src = self.data.as_bytes();
+        let prefix = |n: usize| (u64::BITS - (n as u64 | 1).leading_zeros()).div_ceil(7) as usize;
+        let total = idx.iter().fold(0usize, |t, &i| {
+            let (start, end) = self.spans[i as usize];
+            let n = (end - start) as usize;
+            t.saturating_add(prefix(n) + n)
+        });
+        if total > u32::MAX as usize {
+            return Err(DecodeError::Limit {
+                what: "String column bytes",
+                value: total as u64,
+                max: u64::from(u32::MAX),
+            });
+        }
+        let mut data = Vec::with_capacity(total);
+        let mut spans = Vec::with_capacity(idx.len());
+        for &i in idx {
+            let (start, end) = self.spans[i as usize];
+            put_uvarint(&mut data, u64::from(end - start));
+            let at = data.len() as u32;
+            data.extend_from_slice(&src[start as usize..end as usize]);
+            spans.push((at, data.len() as u32));
+        }
+        self.data = wire(data, &spans, Vec::new());
+        self.spans = spans;
+        Ok(())
+    }
+
     fn accepts(&self, t: &ChType) -> bool {
         matches!(&*t.resolved(), ChType::String)
     }
@@ -471,6 +500,18 @@ impl Column for FixedStr {
 
     fn encoded_len(&self) -> usize {
         self.data.len()
+    }
+
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        let n = self.n;
+        let mut data = Vec::with_capacity(idx.len().saturating_mul(n));
+        for &i in idx {
+            let i = i as usize;
+            data.extend_from_slice(&self.data[i * n..(i + 1) * n]);
+        }
+        self.data = data;
+        self.rows = idx.len();
+        Ok(())
     }
 
     fn accepts(&self, t: &ChType) -> bool {

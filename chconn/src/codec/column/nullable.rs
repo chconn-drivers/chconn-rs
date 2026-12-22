@@ -188,6 +188,25 @@ impl<C: Column> Column for Nullable<C> {
         self.nulls.len() + self.inner.encoded_len()
     }
 
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        // The values of a sparse Nullable are those that are not NULL.
+        read_part(&mut self.inner, r, rows, more)?;
+        self.nulls.clear();
+        self.nulls.resize(rows, 0);
+        Ok(())
+    }
+
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        self.inner.take(idx)?;
+        self.nulls = idx.iter().map(|&i| self.nulls[i as usize]).collect();
+        Ok(())
+    }
+
     fn accepts(&self, t: &ChType) -> bool {
         matches!(&*t.resolved(), ChType::Nullable(i) if self.inner.accepts(i))
     }

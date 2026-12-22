@@ -129,6 +129,11 @@ impl<T: FixedWidth> Column for Num<T> {
         self.v.len() * size_of::<T>()
     }
 
+    fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
+        self.v = idx.iter().map(|&i| self.v[i as usize]).collect();
+        Ok(())
+    }
+
     fn accepts(&self, t: &ChType) -> bool {
         T::accepts(&t.resolved())
     }

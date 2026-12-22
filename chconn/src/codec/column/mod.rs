@@ -4,6 +4,7 @@ mod any;
 mod array;
 mod dynamic;
 mod json;
+pub(crate) mod kinds;
 mod lowcard;
 mod map;
 mod nothing;
@@ -35,6 +36,7 @@ pub use variant::Variant;
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
+use kinds::Kinds;
 
 /// A column of one ClickHouse type, decoded from and encoded to the native format.
 ///
@@ -151,6 +153,36 @@ pub trait Column: Send + Sync {
 
     /// Name used in schema-mismatch errors, e.g. `Num<u64>`.
     fn type_name(&self) -> String;
+
+    /// Takes the custom serialization kinds of a block's column for the
+    /// parts the column reads itself: a `Tuple`'s elements. The block reads
+    /// the column's own kinds.
+    #[doc(hidden)]
+    fn set_kinds(&mut self, _kinds: &Kinds) {}
+
+    /// Reads the `rows` values of a sparse column, as
+    /// [`read`](Column::read), or with `more` as
+    /// [`read_more`](Column::read_more). A `Nullable` column's are its
+    /// values that are not NULL, without a null map.
+    #[doc(hidden)]
+    fn read_sparse_values(
+        &mut self,
+        r: &mut Reader<'_>,
+        rows: usize,
+        more: bool,
+    ) -> Result<(), DecodeError> {
+        read_part(self, r, rows, more)
+    }
+
+    /// Replaces the rows with rows `idx` of the current ones, in that
+    /// order; each index is below [`len`](Column::len).
+    #[doc(hidden)]
+    fn take(&mut self, _idx: &[u32]) -> Result<(), DecodeError> {
+        Err(DecodeError::Unsupported(format!(
+            "{} in a sparse or replicated column",
+            self.type_name()
+        )))
+    }
 }
 
 /// `col`'s [`Column::read`], or with `more` its [`Column::read_more`].
