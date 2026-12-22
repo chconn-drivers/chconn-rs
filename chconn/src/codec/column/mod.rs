@@ -203,6 +203,14 @@ pub trait Column: Send + Sync {
         read_part(self, r, rows, more)
     }
 
+    /// Spreads the values of the sparse elements of a `Tuple` over its `rows`
+    /// rows, after a read of the whole column: a read that runs out of input
+    /// in a later element then has only the values to keep.
+    #[doc(hidden)]
+    fn expand_elements(&mut self, _rows: usize, _budget: &mut Budget) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
     /// Replaces the rows with the rows `pick` names of the current ones, in
     /// that order; each is below [`len`](Column::len). Charges `budget` what
     /// the new rows take before allocating them.

@@ -659,7 +659,7 @@ impl Column for Str {
             // The next row's length prefix starts where the last kept row ends.
             self.spans.last().map_or(0, |&(_, end)| end as usize)
         } else {
-            self.offsets.truncate(rows + 1);
+            self.offsets.truncate(rows.saturating_add(1));
             self.offsets[self.offsets.len() - 1] as usize
         };
         if end < self.data.as_bytes().len() {
@@ -676,12 +676,14 @@ impl Column for Str {
     /// budget keeps the bytes below 2^32, as `push` and the spans need.
     fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let n = pick.len();
+        // Before the rows are visited: they can be far more than the input.
+        budget.charge(n.saturating_mul(8))?;
         let src = self.data.as_bytes();
         if !self.offsets.is_empty() {
             let o = &self.offsets;
             let mut total = 0usize;
             pick.runs(|s, e| total = total.saturating_add((o[e] - o[s]) as usize));
-            budget.charge(total.saturating_add(n.saturating_mul(8)))?;
+            budget.charge(total)?;
             let mut data = Vec::with_capacity(total);
             let mut offsets = Vec::with_capacity(n + 1);
             offsets.push(0);
@@ -704,7 +706,7 @@ impl Column for Str {
             let len = (end - start) as usize;
             total = total.saturating_add(prefix(len) + len);
         });
-        budget.charge(total.saturating_add(n.saturating_mul(8)))?;
+        budget.charge(total)?;
         let mut data = Vec::with_capacity(total);
         let mut spans = Vec::with_capacity(n);
         pick.each(|i| {

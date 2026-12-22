@@ -292,6 +292,7 @@ impl JsonRow<'_> {
                     )));
                 }
                 let mut d = Dynamic::new(self.json.params.max_dynamic_types);
+                d.set_layout(self.json.layout);
                 (0..self.rows).for_each(|_| d.push_null());
                 self.json.dynamic.insert(
                     k,

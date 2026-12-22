@@ -470,6 +470,8 @@ fn decode_column(
     // ClickHouse writes no data, not even serialization prefixes, for a 0-row block.
     if rows == 0 {
         col.clear();
+        // The empty column is in the form of this server's layout too.
+        col.set_layout(o.str_layout());
         return Ok(());
     }
     col.set_kinds(&kinds);
@@ -1174,6 +1176,93 @@ mod tests {
             ),
             "{e:?}"
         );
+    }
+
+    /// A sparse element read whole is spread over its rows once the elements
+    /// after it are too: input that arrives a byte at a time gives the same
+    /// rows, and charges the budget once.
+    #[test]
+    fn sparse_tuple_elements_a_byte_at_a_time() {
+        let ty = "Tuple(a UInt64, b Tuple(c String, d UInt8), e String)";
+        let rows = 1000;
+        let mut rest = vec![1, 0, 1, 0, 1, 0, 0];
+        rest.extend(groups(rows, &[3, 500]));
+        rest.extend(5u64.to_le_bytes());
+        rest.extend(6u64.to_le_bytes());
+        rest.extend(groups(rows, &[999]));
+        rest.extend(b"\x02zz");
+        rest.extend(vec![7; rows]);
+        rest.extend(b"\x01e".repeat(rows));
+        let bytes = raw_block(rows, &[("t", ty, rest)]);
+        let (mut whole, mut schema) = (Vec::new(), None);
+        let mut r = Reader::new(&bytes);
+        decode_block_any(&mut r, TCP, &mut whole, &mut schema).unwrap();
+        let spent = r.budget.spent;
+        assert!(spent > 0);
+        let encode = |cols: &Vec<AnyColumn>| {
+            let mut w = Vec::new();
+            encode_block(&mut w, TCP, schema.as_ref().unwrap(), cols);
+            w
+        };
+        let (mut cols, mut headers, mut partial) = (Vec::new(), None, None);
+        let mut start = 0;
+        for end in 0..=bytes.len() {
+            let mut r = Reader::new(&bytes[start..end]);
+            match decode_block_any_resume(&mut r, TCP, &mut cols, &mut headers, &mut partial) {
+                Ok(n) => {
+                    assert_eq!((n, end), (rows, bytes.len()));
+                    assert_eq!(r.budget.spent, spent);
+                }
+                Err(DecodeError::NeedMore(_)) => {
+                    start += partial.as_mut().map_or(0, Partial::commit);
+                }
+                Err(e) => panic!("{end} bytes: {e:?}"),
+            }
+        }
+        assert_eq!(encode(&cols), encode(&whole));
+    }
+
+    /// An empty column is in the form of the layout the server sends.
+    #[test]
+    fn empty_block_sets_the_string_form() {
+        for (o, offsets) in [(TCP, false), (SIZES, true), (TCP, false)] {
+            let mut s = Str::new();
+            let empty = Str::new();
+            let mut w = Vec::new();
+            encode_block(
+                &mut w,
+                o,
+                &headers(&[("s", "String")]),
+                &vec![AnyColumn::Str(empty)],
+            );
+            decode_block(&mut Reader::new(&w), o, &mut (&mut s,), &mut None).unwrap();
+            assert_eq!(s.offsets_and_bytes().is_some(), offsets);
+        }
+    }
+
+    /// Replicated, a few bytes name any number of `Nothing` elements, which
+    /// a write gives a byte each.
+    #[test]
+    fn replicated_nothing_is_bounded() {
+        let n = BLOCK_BUDGET / 64;
+        let mut data = (n as u64).to_le_bytes().to_vec();
+        data.extend(vec![b'0'; n]);
+        let bytes = |rows: usize| {
+            let rest = replicated(&[1, 4], &[], &vec![0; rows], 1, 1, &data);
+            raw_block(rows, &[("a", "Array(Nothing)", rest)])
+        };
+        let decode =
+            |b: &[u8]| decode_block_any(&mut Reader::new(b), TCP, &mut Vec::new(), &mut None);
+        assert_eq!(decode(&bytes(60)), Ok(60));
+        assert!(matches!(decode(&bytes(65)), Err(DecodeError::Limit { .. })));
+    }
+
+    #[test]
+    fn truncate_past_the_end_keeps_all_rows() {
+        let mut s = Str::new();
+        s.push_str("a");
+        s.truncate(usize::MAX);
+        assert_eq!((s.len(), s.get(0)), (1, &b"a"[..]));
     }
 
     /// The bytes of a replicated column after its type: its kinds

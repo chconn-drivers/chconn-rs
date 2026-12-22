@@ -58,8 +58,11 @@ impl Column for Nothing {
         self.rows
     }
 
-    fn take(&mut self, pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
-        self.rows = pick.len();
+    /// Charged the byte per row a write takes: held, the rows are a count.
+    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        let rows = pick.len();
+        budget.charge(rows)?;
+        self.rows = rows;
         Ok(())
     }
 

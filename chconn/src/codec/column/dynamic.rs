@@ -133,7 +133,8 @@ impl Dynamic {
                 "a Dynamic block holds at most {MAX_DYNAMIC_TYPES} types; {name} would be one more"
             )));
         }
-        let col = AnyColumn::for_type(&ty)?;
+        let mut col = AnyColumn::for_type(&ty)?;
+        col.set_layout(self.layout);
         let d = self.variant.insert_member(name, ty.clone(), col);
         self.types.insert(d, Some(ty));
         if let Err(e) = self.variant.push_at(d, f) {

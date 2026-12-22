@@ -3,7 +3,7 @@
 //! default, then those values. Replicated: an index per row into the values,
 //! then the values.
 
-use super::Column;
+use super::{Column, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -268,8 +268,8 @@ pub(crate) struct SparseState {
     len: usize,
     /// The last group was read: the values follow.
     done: bool,
-    /// A read of the values ran out of input: the next one goes on with
-    /// [`Column::read_more`].
+    /// The values were read, or a read of them ran out of input: the next one
+    /// goes on with [`Column::read_more`].
     values_more: bool,
 }
 
@@ -282,6 +282,34 @@ impl SparseState {
         self.done = false;
         self.values_more = false;
     }
+
+    /// Spreads the values [`read_values`] read into `col` over `rows` rows:
+    /// value `j` to row `values[j]`, the default everywhere else.
+    pub(crate) fn expand(
+        &mut self,
+        col: &mut dyn Column,
+        rows: usize,
+        budget: &mut Budget,
+    ) -> Result<(), DecodeError> {
+        self.values_more = false;
+        let k = self.values.len();
+        debug_assert_eq!(col.len(), k);
+        if k < rows {
+            col.push_default();
+            let at = &self.values;
+            col.take(&Pick::Sparse { at, fill: k, rows }, budget)?;
+        }
+        release(&mut self.values);
+        Ok(())
+    }
+}
+
+/// Gives back a large list of rows, done with; a small one is kept for the
+/// next block.
+fn release(v: &mut Vec<u32>) {
+    if v.capacity().saturating_mul(size_of::<u32>()) > crate::codec::stream::SHRINK_ABOVE {
+        *v = Vec::new();
+    }
 }
 
 /// Reads `rows` rows of a sparse column into `col`: each value's row as the
@@ -289,6 +317,18 @@ impl SparseState {
 /// With `more`, goes on from where the last read, which ran out of input,
 /// left `st`; otherwise starts over.
 pub(crate) fn read_sparse(
+    col: &mut dyn Column,
+    r: &mut Reader<'_>,
+    rows: usize,
+    st: &mut SparseState,
+    more: bool,
+) -> Result<(), DecodeError> {
+    read_values(col, r, rows, st, more)?;
+    st.expand(col, rows, &mut r.budget)
+}
+
+/// [`read_sparse`] up to the values, which [`SparseState::expand`] spreads.
+pub(crate) fn read_values(
     col: &mut dyn Column,
     r: &mut Reader<'_>,
     rows: usize,
@@ -334,8 +374,9 @@ pub(crate) fn read_sparse(
         st.values_more = matches!(e, DecodeError::NeedMore(_));
         return Err(e);
     }
-    st.values_more = false;
-    expand(col, &st.values, rows, &mut r.budget)
+    // Read again, when what follows runs out of input, from what was found.
+    st.values_more = true;
+    Ok(())
 }
 
 fn too_large(rows: usize) -> DecodeError {
@@ -344,23 +385,6 @@ fn too_large(rows: usize) -> DecodeError {
         value: rows as u64,
         max: u64::from(u32::MAX),
     }
-}
-
-/// Spreads the values `col` holds over `rows` rows: value `j` to row
-/// `at[j]`, the default everywhere else.
-fn expand(
-    col: &mut dyn Column,
-    at: &[u32],
-    rows: usize,
-    budget: &mut Budget,
-) -> Result<(), DecodeError> {
-    let k = at.len();
-    debug_assert_eq!(col.len(), k);
-    if k == rows {
-        return Ok(());
-    }
-    col.push_default();
-    col.take(&Pick::Sparse { at, fill: k, rows }, budget)
 }
 
 /// Where a read of a replicated column that ran out of input stopped.
@@ -464,7 +488,12 @@ pub(crate) fn read_replicated(
         return Err(e);
     }
     st.values_more = false;
-    col.take(&Pick::Rows(&st.idx), &mut r.budget)
+    if !sparse {
+        col.expand_elements(n, &mut r.budget)?;
+    }
+    col.take(&Pick::Rows(&st.idx), &mut r.budget)?;
+    release(&mut st.idx);
+    Ok(())
 }
 
 /// Where a read of a column with custom serialization that ran out of
@@ -489,10 +518,9 @@ pub(crate) fn read_rows(
         read_replicated(col, r, rows, kinds.sparse, &mut st.replicated, more)
     } else if kinds.sparse {
         read_sparse(col, r, rows, &mut st.sparse, more)
-    } else if more {
-        col.read_more(r, rows)
     } else {
-        col.read(r, rows)
+        read_part(col, r, rows, more)?;
+        col.expand_elements(rows, &mut r.budget)
     }
 }
 
@@ -512,10 +540,10 @@ pub(crate) fn take_ranges(
     pick.runs(|s, e| {
         let start = if s == 0 { 0 } else { ends[s - 1] };
         for &end in &ends[s..e] {
-            new_ends.push(total + (end - start));
+            new_ends.push(total.saturating_add(end - start));
         }
         let end = ends[e - 1];
-        total += end - start;
+        total = total.saturating_add(end - start);
         let (a, b) = (start as usize, end as usize);
         match runs.last_mut() {
             _ if a == b => {}
@@ -523,5 +551,13 @@ pub(crate) fn take_ranges(
             _ => runs.push((a, b)),
         }
     });
+    // The elements are counted as `usize`, which 32 bits do not always hold.
+    if usize::try_from(total).is_err() || total == u64::MAX {
+        return Err(DecodeError::Limit {
+            what: "elements of a sparse or replicated column",
+            value: total,
+            max: usize::MAX as u64,
+        });
+    }
     Ok((new_ends, runs))
 }

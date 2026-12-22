@@ -1,7 +1,7 @@
 //! `Tuple(A, B, …)`: on the wire each element's prefix in order, then each
 //! element's data, one whole column after another.
 
-use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_sparse};
+use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_values};
 use super::{AnyColumn, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -115,7 +115,7 @@ impl<S: TupleColumns> Tuple<S> {
         for i in 0..self.columns.element_count() {
             let col = self.columns.element_mut(i);
             match self.sparse.get_mut(i) {
-                Some((true, st)) => read_sparse(col, r, rows, st, more)?,
+                Some((true, st)) => read_values(col, r, rows, st, more)?,
                 _ => read_part(col, r, rows, more)?,
             }
         }
@@ -164,6 +164,17 @@ impl<S: TupleColumns> Column for Tuple<S> {
             }
             self.columns.element_mut(i).set_kinds(k);
         }
+    }
+
+    fn expand_elements(&mut self, rows: usize, budget: &mut Budget) -> Result<(), DecodeError> {
+        for i in 0..self.columns.element_count() {
+            let col = self.columns.element_mut(i);
+            match self.sparse.get_mut(i) {
+                Some((true, st)) => st.expand(col, rows, budget)?,
+                _ => col.expand_elements(rows, budget)?,
+            }
+        }
+        Ok(())
     }
 
     fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {

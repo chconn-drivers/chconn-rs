@@ -239,6 +239,10 @@ impl Column for AnyColumn {
         each!(self, c => c.read_sparse_values(r, rows, more))
     }
 
+    fn expand_elements(&mut self, rows: usize, budget: &mut Budget) -> Result<(), DecodeError> {
+        each!(self, c => c.expand_elements(rows, budget))
+    }
+
     fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         each!(self, c => c.take(pick, budget))
     }
