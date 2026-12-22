@@ -477,6 +477,15 @@ fn client_info(w: &mut Vec<u8>, rev: u64) {
     if rev >= REV_JWT_IN_INTERSERVER {
         put_u8(w, 0);
     }
+    if rev >= 54485 {
+        s(w, ""); // client agent
+    }
+    if rev >= 54486 {
+        put_u8(w, 0); // is internal
+    }
+    if rev >= 54488 {
+        put_u8(w, 0); // no current roles
+    }
 }
 
 #[test]
@@ -664,7 +673,17 @@ fn encode_addendum_framing_and_replicas_version() {
 /// client info's fields of the revision sent.
 #[test]
 fn encode_query_by_revision() {
-    for rev in [54464, 54472, 54475, 54476, CLIENT_REVISION] {
+    for rev in [
+        54464,
+        54472,
+        54475,
+        54476,
+        54485,
+        54486,
+        54487,
+        54488,
+        CLIENT_REVISION,
+    ] {
         let q = QueryPacket {
             query_id: "q",
             sql: "S",

@@ -14,7 +14,7 @@ pub(crate) use server::{ServerPacket, decode_packet_head, read_table_columns};
 
 /// Client protocol revision advertised in the hello; the negotiated revision is
 /// `min(CLIENT_REVISION, server revision)`.
-pub const CLIENT_REVISION: u64 = 54483;
+pub const CLIENT_REVISION: u64 = 54491;
 
 /// Client packet codes.
 pub(crate) mod client {
@@ -71,6 +71,9 @@ pub(crate) const REV_JWT_IN_INTERSERVER: u64 = 54476;
 pub(crate) const REV_QUERY_PLAN_SERIALIZATION: u64 = 54477;
 pub(crate) const REV_VERSIONED_CLUSTER_FUNCTION: u64 = 54479;
 pub(crate) const REV_COMPRESSED_LOGS_PROFILE_EVENTS: u64 = 54481;
+pub(crate) const REV_CLIENT_AGENT: u64 = 54485;
+pub(crate) const REV_INTERNAL_QUERY_FLAG: u64 = 54486;
+pub(crate) const REV_INTERSERVER_CURRENT_ROLES: u64 = 54488;
 
 /// Client name sent in the hello and in the query's client info.
 pub(crate) const CLIENT_NAME: &str = "chconn-rs";

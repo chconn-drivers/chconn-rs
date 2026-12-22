@@ -536,3 +536,54 @@ async fn replicated_rows_of_join() {
     }
     conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
 }
+
+/// An async insert that waits for its data to be written ends with a
+/// Progress packet from revision 54484 on. (Servers up to 26.8 report no
+/// rows in it.)
+#[tokio::test]
+async fn progress_of_an_async_insert() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_async_insert";
+    conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    conn.exec(&format!(
+        "CREATE TABLE {table} (id UInt64, s String) ENGINE = MergeTree ORDER BY id"
+    ))
+    .await
+    .unwrap();
+    let reports = conn.server().revision >= 54484;
+    let mut reported = 0;
+    let mut ins = conn
+        .query(&format!("INSERT INTO {table}"))
+        .setting("async_insert", 1)
+        .setting("wait_for_async_insert", 1)
+        .on_progress(|_| reported += 1)
+        .insert()
+        .await
+        .unwrap();
+    let (mut id, mut s) = (Num::<u64>::new(), Str::new());
+    for i in 0..1000u64 {
+        id.push(i);
+        s.push_str(&format!("v{i}"));
+    }
+    ins.write(&(&mut id, &mut s)).await.unwrap();
+    ins.finish().await.unwrap();
+    if reports {
+        assert!(reported > 0);
+    }
+    let mut n = Num::<u64>::new();
+    let mut sel = conn
+        .query(&format!(
+            "SELECT count() FROM {table} WHERE s = concat('v', toString(id))"
+        ))
+        .select((&mut n,))
+        .await
+        .unwrap();
+    assert!(sel.next().await.unwrap());
+    assert_eq!(sel.columns().0.values(), &[1000]);
+    drop(sel);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
