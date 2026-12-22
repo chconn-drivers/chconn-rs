@@ -15,7 +15,7 @@ every workload, and the row API was faster than or level with the rest
 
 ```toml
 [dependencies]
-chconn = "0.1"
+chconn = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] } # for the row API
 ```
