@@ -2527,7 +2527,7 @@ async fn json_path_with_value_and_nested_paths_is_an_error() {
     struct J {
         j: serde_json::Value,
     }
-    let Some(e) = first_error::<J>(r#"SELECT '{"a": 1, "a": {"b": 2}}'::JSON AS j"#).await else {
+    let Some(e) = first_error::<J>(r#"SELECT '{"a": 1, "a.b": 2}'::JSON AS j"#).await else {
         return;
     };
     assert!(e.contains("`j`") && e.contains("`a`"), "{e}");
