@@ -1278,6 +1278,29 @@ mod tests {
         );
     }
 
+    /// A replicated String holds no more than it is charged for, with the
+    /// second copy of its longer length prefixes.
+    #[test]
+    fn long_inline_strings_are_charged_whole() {
+        let mut value = Vec::new();
+        put_uvarint(&mut value, 128);
+        value.extend([b'x'; 128]);
+        let rest = replicated(&[1, 4], &[], &[0; 100], 1, 1, &value);
+        let bytes = raw_block(100, &[("s", "String", rest)]);
+        let (mut r, mut s) = (Reader::new(&bytes), Str::new());
+        decode_block(&mut r, TCP, &mut (&mut s,), &mut None).unwrap();
+        assert_eq!(r.budget.spent, 100 * (8 + 2 + 128 + 2));
+        // The index list of a Variant's member is refunded.
+        let ty = "Variant(String, UInt8)";
+        let data = [&0u64.to_le_bytes()[..], &[1, 0xff], &[7]].concat();
+        let (prefix, data) = data.split_at(8);
+        let rest = replicated(&[1, 4], prefix, &[0, 0, 1, 0], 1, 2, data);
+        let bytes = raw_block(4, &[("v", ty, rest)]);
+        let mut r = Reader::new(&bytes);
+        decode_block_any(&mut r, TCP, &mut Vec::new(), &mut None).unwrap();
+        assert_eq!(r.budget.spent, 4 * (1 + 4) + 3);
+    }
+
     /// A column that goes from the offsets form to the wire form gives a large
     /// offsets allocation back.
     #[test]

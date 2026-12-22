@@ -310,7 +310,16 @@ impl Column for Variant {
     fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let n = pick.len();
         budget.charge(n.saturating_mul(1 + size_of::<u32>()))?;
-        let mut members: Vec<Vec<u32>> = vec![Vec::new(); self.variants.len()];
+        // The rows each member keeps: charged while they are held.
+        let mut counts = vec![0usize; self.variants.len()];
+        pick.each(|i| {
+            if let Some(n) = counts.get_mut(usize::from(self.discriminators[i])) {
+                *n += 1;
+            }
+        });
+        let held = counts.iter().sum::<usize>() * size_of::<u32>();
+        budget.charge(held)?;
+        let mut members: Vec<Vec<u32>> = counts.into_iter().map(Vec::with_capacity).collect();
         let mut discriminators = Vec::with_capacity(n);
         let mut offsets = Vec::with_capacity(n);
         pick.each(|i| {
@@ -327,6 +336,7 @@ impl Column for Variant {
         for (c, m) in self.variants.iter_mut().zip(&members) {
             c.take_rows(&Pick::Rows(m), budget)?;
         }
+        budget.refund(held);
         self.discriminators = discriminators;
         self.offsets = offsets;
         Ok(())

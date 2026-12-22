@@ -700,13 +700,17 @@ impl Column for Str {
             return Ok(());
         }
         let prefix = |n: usize| (u64::BITS - (n as u64 | 1).leading_zeros()).div_ceil(7) as usize;
-        let mut total = 0usize;
+        let (mut total, mut masked) = (0usize, 0usize);
         pick.each(|i| {
             let (start, end) = self.spans[i];
             let len = (end - start) as usize;
             total = total.saturating_add(prefix(len) + len);
+            // [`wire`] may keep a second copy of these.
+            if len >= 0x80 {
+                masked = masked.saturating_add(prefix(len));
+            }
         });
-        budget.charge(total)?;
+        budget.charge(total.saturating_add(masked))?;
         let mut data = Vec::with_capacity(total);
         let mut spans = Vec::with_capacity(n);
         pick.each(|i| {
