@@ -177,9 +177,9 @@ impl<S: TupleColumns> Column for Tuple<S> {
         Ok(())
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         for i in 0..self.columns.element_count() {
-            self.columns.element_mut(i).take(pick, budget)?;
+            self.columns.element_mut(i).take_rows(pick, budget)?;
         }
         Ok(())
     }

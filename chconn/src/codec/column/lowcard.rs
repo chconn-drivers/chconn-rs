@@ -334,7 +334,7 @@ impl<C: Column> Column for LowCardinality<C> {
     }
 
     // The dictionary stays as it is.
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len().saturating_mul(size_of::<u32>()))?;
         self.keys = pick.gather(&self.keys);
         Ok(())

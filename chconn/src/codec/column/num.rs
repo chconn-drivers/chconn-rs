@@ -135,7 +135,7 @@ impl<T: FixedWidth> Column for Num<T> {
         self.v.len() * size_of::<T>()
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len().saturating_mul(size_of::<T>()))?;
         self.v = pick.gather(&self.v);
         Ok(())

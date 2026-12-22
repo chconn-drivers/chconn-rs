@@ -1222,6 +1222,27 @@ mod tests {
         assert_eq!(encode(&cols), encode(&whole));
     }
 
+    /// A column that goes from the offsets form to the wire form gives a large
+    /// offsets allocation back.
+    #[test]
+    fn inline_read_releases_large_offsets() {
+        let block = |o, rows: usize| {
+            let mut s = Str::new();
+            (0..rows).for_each(|_| s.push(b""));
+            let mut w = Vec::new();
+            encode_block(&mut w, o, &headers(&[("s", "String")]), &(&mut s,));
+            w
+        };
+        let (mut s, mut schema) = (Str::new(), None);
+        let rows = 1 << 20;
+        for (o, rows) in [(SIZES, rows), (TCP, 1)] {
+            let b = block(o, rows);
+            let got = decode_block(&mut Reader::new(&b), o, &mut (&mut s,), &mut schema);
+            assert_eq!(got, Ok(rows));
+        }
+        assert!(s.capacity() < rows, "{} bytes held", s.capacity());
+    }
+
     /// An empty column is in the form of the layout the server sends.
     #[test]
     fn empty_block_sets_the_string_form() {

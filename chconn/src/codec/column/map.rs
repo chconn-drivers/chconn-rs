@@ -162,11 +162,11 @@ impl<K: Column, V: Column> Column for Map<K, V> {
         self.ends.push(end);
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let (ends, runs) = take_ranges(&self.ends, pick, budget)?;
         let runs = Pick::Runs(&runs);
-        self.keys.take(&runs, budget)?;
-        self.values.take(&runs, budget)?;
+        self.keys.take_rows(&runs, budget)?;
+        self.values.take_rows(&runs, budget)?;
         self.ends = ends;
         Ok(())
     }

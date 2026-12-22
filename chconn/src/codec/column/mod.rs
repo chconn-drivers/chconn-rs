@@ -215,7 +215,7 @@ pub trait Column: Send + Sync {
     /// that order; each is below [`len`](Column::len). Charges `budget` what
     /// the new rows take before allocating them.
     #[doc(hidden)]
-    fn take(&mut self, _pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, _pick: &Pick<'_>, _budget: &mut Budget) -> Result<(), DecodeError> {
         Err(DecodeError::Unsupported(format!(
             "{} in a sparse or replicated column",
             self.type_name()

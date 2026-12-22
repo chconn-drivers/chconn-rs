@@ -215,9 +215,9 @@ impl<C: Column> Column for Nullable<C> {
         Ok(())
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len())?;
-        self.inner.take(pick, budget)?;
+        self.inner.take_rows(pick, budget)?;
         self.nulls = pick.gather(&self.nulls);
         Ok(())
     }

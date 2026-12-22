@@ -138,9 +138,9 @@ impl<C: Column> Column for Array<C> {
         self.ends.push(self.inner.len() as u64);
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let (ends, runs) = take_ranges(&self.ends, pick, budget)?;
-        self.inner.take(&Pick::Runs(&runs), budget)?;
+        self.inner.take_rows(&Pick::Runs(&runs), budget)?;
         self.ends = ends;
         Ok(())
     }

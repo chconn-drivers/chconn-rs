@@ -307,7 +307,7 @@ impl Column for Variant {
 
     /// Charged the discriminator and member offset of each row, as held;
     /// the members charge their own.
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let n = pick.len();
         budget.charge(n.saturating_mul(1 + size_of::<u32>()))?;
         let mut members: Vec<Vec<u32>> = vec![Vec::new(); self.variants.len()];
@@ -325,7 +325,7 @@ impl Column for Variant {
             }
         });
         for (c, m) in self.variants.iter_mut().zip(&members) {
-            c.take(&Pick::Rows(m), budget)?;
+            c.take_rows(&Pick::Rows(m), budget)?;
         }
         self.discriminators = discriminators;
         self.offsets = offsets;

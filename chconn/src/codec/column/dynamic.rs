@@ -287,8 +287,8 @@ impl Column for Dynamic {
         self.push_null();
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
-        self.variant.take(pick, budget)
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        self.variant.take_rows(pick, budget)
     }
 
     fn len(&self) -> usize {

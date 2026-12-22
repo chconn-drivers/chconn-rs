@@ -392,7 +392,7 @@ impl Str {
 
     /// Reads `rows` rows from `r`, going on after those `spans` holds.
     fn read_rows(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
-        self.offsets.clear();
+        fit(&mut self.offsets, 0);
         #[cfg(test)]
         let before = self.spans.len();
         // Every row takes at least its one-byte length.
@@ -542,7 +542,7 @@ impl Column for Str {
         self.layout = layout;
         if self.is_empty() && self.found_data.is_none() && self.found.is_empty() {
             match layout {
-                StrLayout::Inline => self.offsets.clear(),
+                StrLayout::Inline => fit(&mut self.offsets, 0),
                 StrLayout::Sizes if self.offsets.is_empty() => self.offsets.push(0),
                 StrLayout::Sizes => {}
             }
@@ -674,7 +674,7 @@ impl Column for Str {
 
     /// Charged the bytes and an offset or span per row, as held. The
     /// budget keeps the bytes below 2^32, as `push` and the spans need.
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let n = pick.len();
         // Before the rows are visited: they can be far more than the input.
         budget.charge(n.saturating_mul(8))?;
@@ -824,7 +824,7 @@ impl Column for FixedStr {
         self.data.len()
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         let (n, rows) = (self.n, pick.len());
         budget.charge(rows.saturating_mul(n))?;
         let mut data = Vec::with_capacity(rows.saturating_mul(n));

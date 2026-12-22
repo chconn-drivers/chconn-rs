@@ -243,7 +243,7 @@ impl Column for AnyColumn {
         each!(self, c => c.expand_elements(rows, budget))
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
-        each!(self, c => c.take(pick, budget))
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        each!(self, c => c.take_rows(pick, budget))
     }
 }

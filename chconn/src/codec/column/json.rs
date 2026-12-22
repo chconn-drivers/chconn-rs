@@ -466,14 +466,14 @@ impl Column for Json {
         self.shared.len()
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         for c in &mut self.typed {
-            c.take(pick, budget)?;
+            c.take_rows(pick, budget)?;
         }
         for p in &mut self.dynamic {
-            p.col.take(pick, budget)?;
+            p.col.take_rows(pick, budget)?;
         }
-        self.shared.take(pick, budget)
+        self.shared.take_rows(pick, budget)
     }
 
     /// Keeps the dynamic paths until the next push.

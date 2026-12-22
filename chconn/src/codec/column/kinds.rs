@@ -49,7 +49,7 @@ impl Budget {
 /// Rows `s..e` of a column, as `(s, e)`.
 pub(crate) type Run = (usize, usize);
 
-/// The rows a [`Column::take`] keeps, in order. No variant holds an index
+/// The rows a [`Column::take_rows`] keeps, in order. No variant holds an index
 /// per row it does not have to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Pick<'a> {
@@ -297,7 +297,7 @@ impl SparseState {
         if k < rows {
             col.push_default();
             let at = &self.values;
-            col.take(&Pick::Sparse { at, fill: k, rows }, budget)?;
+            col.take_rows(&Pick::Sparse { at, fill: k, rows }, budget)?;
         }
         release(&mut self.values);
         Ok(())
@@ -491,7 +491,7 @@ pub(crate) fn read_replicated(
     if !sparse {
         col.expand_elements(n, &mut r.budget)?;
     }
-    col.take(&Pick::Rows(&st.idx), &mut r.budget)?;
+    col.take_rows(&Pick::Rows(&st.idx), &mut r.budget)?;
     release(&mut st.idx);
     Ok(())
 }
@@ -524,7 +524,7 @@ pub(crate) fn read_rows(
     }
 }
 
-/// For [`Column::take`] of an `Array` or `Map` with cumulative end offsets
+/// For [`Column::take_rows`] of an `Array` or `Map` with cumulative end offsets
 /// `ends`: the new end offsets, charged to `budget`, and the runs of
 /// elements the inner columns keep.
 pub(crate) fn take_ranges(

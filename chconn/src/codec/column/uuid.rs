@@ -71,7 +71,7 @@ impl Column for Uuid {
         self.v.len() * 16
     }
 
-    fn take(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+    fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len().saturating_mul(16))?;
         self.v = pick.gather(&self.v);
         Ok(())
