@@ -84,12 +84,15 @@ impl StreamDecoder {
     }
 
     /// Drops the first `n` pending bytes, which a decode that ran out of
-    /// input is done with (the finished columns of a block). The throttle
-    /// keeps its place relative to the bytes that remain.
+    /// input is done with (the finished columns of a block). The next attempt
+    /// parses only the bytes that remain, so the throttle doubles those.
     pub fn commit(&mut self, n: usize) {
         self.buf.advance(n);
         self.needed = self.needed.saturating_sub(n);
-        self.retry_at = self.retry_at.saturating_sub(n);
+        self.retry_at = self
+            .retry_at
+            .saturating_sub(n)
+            .min(self.needed.max(self.buf.len().saturating_mul(2)));
     }
 
     /// Whether [`try_decode`](Self::try_decode) would call its closure.
@@ -615,6 +618,27 @@ mod tests {
         assert!(d.should_retry(), "over the limit forces an attempt");
         assert_eq!(d.try_decode(record).unwrap(), Some(200 * MIB - 8));
         assert_eq!(d.buffer_mut().len(), 57 * MIB);
+    }
+
+    /// Input that never pauses: the retry threshold follows what a commit
+    /// leaves pending, so it does not creep up from column to column.
+    #[test]
+    fn commits_keep_pending_near_a_column() {
+        const COLUMN: usize = 1000;
+        const CHUNK: usize = 370;
+        let mut d = StreamDecoder::new();
+        let mut most = 0;
+        for _ in 0..1000 {
+            d.buffer_mut().extend_from_slice(&[0; CHUNK]);
+            let pending = d.buffer_mut().len();
+            most = most.max(pending);
+            if d.should_retry() {
+                let short = DecodeError::NeedMore(COLUMN - pending % COLUMN);
+                assert_eq!(d.try_decode(|_| Err::<(), _>(short)).unwrap(), None);
+                d.commit(pending / COLUMN * COLUMN);
+            }
+        }
+        assert!(most <= 2 * COLUMN + CHUNK, "{most} bytes pending");
     }
 
     #[test]
