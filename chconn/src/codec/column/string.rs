@@ -198,7 +198,7 @@ impl Str {
     }
 
     /// Row `i`'s byte range in `data`. Panics when `i >= len()`.
-    #[inline]
+    #[inline(always)]
     fn range(&self, i: usize) -> Range<usize> {
         if self.offsets.is_empty() {
             let (start, end) = self.spans[i];
@@ -209,13 +209,15 @@ impl Str {
     }
 
     /// Row `i` as raw bytes. Panics when `i >= len()`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> &[u8] {
         &self.data.as_bytes()[self.range(i)]
     }
 
     /// Row `i` as UTF-8; invalid bytes are an [`Error::Corrupt`] naming the row.
-    #[inline]
+    // Read once per value: with two forms to tell apart, `#[inline]` alone
+    // left a call per row.
+    #[inline(always)]
     pub fn get_str(&self, i: usize) -> Result<&str, Error> {
         if let Wire::Utf8(s) | Wire::Masked(s, _) = &self.data {
             // Valid UTF-8 as a whole, a row is valid when it starts and ends
