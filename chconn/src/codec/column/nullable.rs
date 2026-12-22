@@ -1,7 +1,7 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
 use super::kinds::check_expanded;
-use super::{Column, read_part};
+use super::{Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -137,8 +137,16 @@ impl<C: Column> Column for Nullable<C> {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.inner.set_layout(layout);
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
         w.extend_from_slice(&self.nulls);
-        self.inner.write(w);
+        self.inner.write_layout(w, layout);
     }
 
     // As a LowCardinality dictionary the null map is implicit: index 0 is NULL.

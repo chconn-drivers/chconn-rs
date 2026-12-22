@@ -4,7 +4,7 @@
 
 use chconn::__fuzz::{
     decode_block_bytes, decode_compressed_fragmented, decode_packet, decode_shared_value,
-    decode_stream_fragmented,
+    decode_stream_fragmented, native_as_tcp,
 };
 
 const BLOCK_SEEDS: &[&[u8]] = &[
@@ -141,6 +141,22 @@ fn fixtures_decode_and_fragment_alike() {
                 input.extend_from_slice(&native);
                 decode_compressed_fragmented(&input);
             }
+        }
+    }
+}
+
+/// The fixtures as the TCP protocol frames them at the client's revision,
+/// with the `String` layout of 54492.
+#[test]
+fn fixtures_over_tcp_fragment_alike() {
+    for native in fixtures() {
+        let tcp = native_as_tcp(&native);
+        decode_block_bytes(&tcp, true);
+        for chunks in CHUNKINGS {
+            let mut input = vec![chunks.len() as u8 | 0x10];
+            input.extend_from_slice(chunks);
+            input.extend_from_slice(&tcp);
+            decode_stream_fragmented(&input);
         }
     }
 }

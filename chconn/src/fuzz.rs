@@ -36,6 +36,21 @@ fn snapshot(
     (rows, out)
 }
 
+/// The blocks a Native file decodes to, re-encoded as the TCP protocol at
+/// [`CLIENT_REVISION`] frames them (in its `String` layout), for the
+/// targets that take `with_info`.
+pub fn native_as_tcp(native: &[u8]) -> Vec<u8> {
+    let (blocks, _) = one_shot(native, opts(false));
+    let mut out = Vec::new();
+    let mut r = Reader::new(native);
+    let (mut cols, mut schema) = (Vec::new(), None);
+    for _ in &blocks {
+        decode_block_any(&mut r, opts(false), &mut cols, &mut schema).unwrap();
+        encode_block(&mut out, opts(true), schema.as_ref().unwrap(), &cols);
+    }
+    out
+}
+
 /// Decodes blocks from `data` until it is used up or a decode fails,
 /// re-encoding each decoded block. Must never panic.
 pub fn decode_block_bytes(data: &[u8], with_info: bool) {

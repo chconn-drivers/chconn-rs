@@ -9,7 +9,7 @@
 //! the typed paths' prefixes, the dynamic paths' prefixes and the shared
 //! data's. The data follows in the same order.
 
-use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str};
+use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
 use crate::codec::write::{put_string, put_uvarint};
@@ -65,6 +65,8 @@ pub struct Json {
     /// Sorted by path bytes, as the server lists them.
     dynamic: Vec<DynPath>,
     shared: Map<Str, Str>,
+    /// The layout reads take, for the dynamic paths of the next block too.
+    layout: StrLayout,
 }
 
 /// A dynamic path and its column.
@@ -95,6 +97,7 @@ impl Json {
             typed,
             dynamic: Vec::new(),
             shared: Map::new(Str::new(), Str::new()),
+            layout: StrLayout::Inline,
         })
     }
 
@@ -371,10 +374,12 @@ impl Column for Json {
                     "JSON dynamic path {name} is also a typed path"
                 )));
             }
+            let mut col = Dynamic::new(self.params.max_dynamic_types);
+            col.set_layout(self.layout);
             dynamic.push(DynPath {
                 raw: (name.as_bytes() != bytes).then(|| bytes.to_vec()),
                 name: name.into_owned(),
-                col: Dynamic::new(self.params.max_dynamic_types),
+                col,
             });
         }
         // Paths that are not UTF-8 must not read as another path.
@@ -425,8 +430,23 @@ impl Column for Json {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
-        self.typed.iter().for_each(|c| c.write(w));
-        self.dynamic.iter().for_each(|p| p.col.write(w));
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    /// Not for the shared data, which keeps the old layout.
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.layout = layout;
+        self.typed.iter_mut().for_each(|c| c.set_layout(layout));
+        self.dynamic
+            .iter_mut()
+            .for_each(|p| p.col.set_layout(layout));
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        self.typed.iter().for_each(|c| c.write_layout(w, layout));
+        self.dynamic
+            .iter()
+            .for_each(|p| p.col.write_layout(w, layout));
         self.shared.write(w);
     }
 

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::kinds::take_ranges;
-use super::{Column, read_part};
+use super::{Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -117,13 +117,21 @@ impl<C: Column> Column for Array<C> {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.inner.set_layout(layout);
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
         #[cfg(target_endian = "little")]
         w.extend_from_slice(bytemuck::cast_slice(&self.ends));
         #[cfg(target_endian = "big")]
         for x in &self.ends {
             w.extend_from_slice(&x.to_le_bytes());
         }
-        self.inner.write(w);
+        self.inner.write_layout(w, layout);
     }
 
     fn push_default(&mut self) {

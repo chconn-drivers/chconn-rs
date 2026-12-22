@@ -38,6 +38,19 @@ use crate::codec::types::ChType;
 use crate::error::DecodeError;
 use kinds::Kinds;
 
+/// How a block lays out the values of its `String` columns, and of the
+/// `String`s nested in its columns (but not those of a `LowCardinality`
+/// dictionary or of JSON shared data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StrLayout {
+    /// Each value as a uvarint length, then its bytes.
+    #[default]
+    Inline,
+    /// From revision 54492 on: each value's end, a `UInt64` counted from
+    /// the first value's start, then all the bytes.
+    Sizes,
+}
+
 /// A column of one ClickHouse type, decoded from and encoded to the native format.
 ///
 /// The `read*`/`write*` methods are the crate's wire plumbing; use the typed
@@ -79,8 +92,22 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn write_prefix(&self, _w: &mut Vec<u8>) {}
 
+    /// Writes the rows with each `String` value laid out the old way, as
+    /// [`write_layout`](Column::write_layout) with [`StrLayout::Inline`].
     #[doc(hidden)]
     fn write(&self, w: &mut Vec<u8>);
+
+    /// Takes the layout of the `String` values in the block about to be
+    /// read, for the column and the columns it holds.
+    #[doc(hidden)]
+    fn set_layout(&mut self, _layout: StrLayout) {}
+
+    /// [`write`](Column::write), with the `String` values laid out as
+    /// `layout` says, which follows the connection written to.
+    #[doc(hidden)]
+    fn write_layout(&self, w: &mut Vec<u8>, _layout: StrLayout) {
+        self.write(w);
+    }
 
     /// Reads a LowCardinality dictionary of `rows` values. A `Nullable` column
     /// holds its NULL at index 0 and puts no null map on the wire there.

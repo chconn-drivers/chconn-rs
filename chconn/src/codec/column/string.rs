@@ -1,21 +1,32 @@
 //! `String` and `FixedString` columns.
 
-use super::Column;
+use std::ops::Range;
+
 use super::kinds::check_expanded;
+use super::{Column, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_uvarint;
 use crate::error::{DecodeError, Error};
 
-/// A `String` column, kept in its wire form: each row is a uvarint length
-/// followed by its bytes. Decoding is one bulk copy plus a scan of the
-/// lengths, and encoding is one bulk copy.
+/// A `String` column. Read with the layout of revisions before 54492, it is
+/// kept in its wire form: each row is a uvarint length followed by its
+/// bytes, so decoding is one bulk copy plus a scan of the lengths, and
+/// encoding is one bulk copy. Read with the layout of 54492 on, it is kept
+/// as the rows' bytes back to back and their offsets, which
+/// [`offsets_and_bytes`](Self::offsets_and_bytes) gives. Either form
+/// writes in either layout.
 #[derive(Debug, Clone, Default)]
 pub struct Str {
+    /// The wire bytes, or in the offsets form the rows' bytes.
     pub(super) data: Wire,
     /// Each row's byte range in `data`, without its length prefix. `u32`
-    /// halves their size; a column's data is at most 4 GiB.
+    /// halves their size; a column's data is at most 4 GiB. Empty in the
+    /// offsets form.
     pub(super) spans: Vec<(u32, u32)>,
+    /// The offsets form: 0, then each row's end in `data`. Empty in the
+    /// wire form.
+    offsets: Vec<u64>,
     /// The spans of the whole rows a read that ran out of input found, in
     /// that input: [`read_more`](Column::read_more) goes on after them.
     /// `clear` keeps them, as block decoding clears such a column.
@@ -23,6 +34,8 @@ pub struct Str {
     /// The bytes of a whole column that [`clear_for_more`](Column::clear_for_more)
     /// put aside, with its spans in `found`: `read_more` takes it back.
     found_data: Option<Wire>,
+    /// The layout reads take, from [`set_layout`](Column::set_layout).
+    layout: StrLayout,
 }
 
 /// The wire bytes of a [`Str`]. A decoded column whose bytes are valid UTF-8
@@ -150,23 +163,52 @@ impl Str {
         Self::default()
     }
 
+    /// Row `i`'s byte range in `data`. Panics when `i >= len()`.
+    #[inline]
+    fn range(&self, i: usize) -> Range<usize> {
+        if self.offsets.is_empty() {
+            let (start, end) = self.spans[i];
+            start as usize..end as usize
+        } else {
+            self.offsets[i] as usize..self.offsets[i + 1] as usize
+        }
+    }
+
     /// Row `i` as raw bytes. Panics when `i >= len()`.
     #[inline]
     pub fn get(&self, i: usize) -> &[u8] {
-        let (start, end) = self.spans[i];
-        &self.data.as_bytes()[start as usize..end as usize]
+        &self.data.as_bytes()[self.range(i)]
     }
 
     /// Row `i` as UTF-8; invalid bytes are an [`Error::Corrupt`] naming the row.
     #[inline]
     pub fn get_str(&self, i: usize) -> Result<&str, Error> {
         if let Wire::Utf8(s) | Wire::Masked(s, _) = &self.data {
-            let (start, end) = self.spans[i];
-            if let Some(v) = s.get(start as usize..end as usize) {
+            // Valid UTF-8 as a whole, a row is valid when it starts and ends
+            // on character boundaries, which `get` checks.
+            if let Some(v) = s.get(self.range(i)) {
                 return Ok(v);
             }
         }
         self.validate(i)
+    }
+
+    /// Whether every row is valid UTF-8.
+    pub fn is_utf8(&self) -> bool {
+        (0..self.len()).all(|i| self.get_str(i).is_ok())
+    }
+
+    /// The rows as offsets and bytes, in the form a column read with the
+    /// `String` layout of protocol revision 54492 on keeps: row `i` is
+    /// `bytes[offsets[i]..offsets[i + 1]]`, and `offsets` starts at 0 and
+    /// has one more entry than there are rows. `None` for a column in its
+    /// wire form: one read from an older server, or built with
+    /// [`push`](Self::push) from [`new`](Self::new).
+    pub fn offsets_and_bytes(&self) -> Option<(&[u64], &[u8])> {
+        if self.offsets.is_empty() {
+            return None;
+        }
+        Some((&self.offsets, self.data.as_bytes()))
     }
 
     /// Row `i` checked as UTF-8: out of line, so `get_str` stays small
@@ -184,6 +226,16 @@ impl Str {
     ///
     /// If the column's bytes would pass 4 GiB; the column is then unchanged.
     pub fn push(&mut self, s: &[u8]) {
+        if !self.offsets.is_empty() {
+            let data = self.data.bytes_mut(&[]);
+            assert!(
+                data.len() + s.len() <= u32::MAX as usize,
+                "a Str column holds at most 4 GiB"
+            );
+            data.extend_from_slice(s);
+            self.offsets.push(data.len() as u64);
+            return;
+        }
         // The length prefix is one byte per 7 bits of the length.
         let prefix = (u64::BITS - (s.len() as u64 | 1).leading_zeros()).div_ceil(7) as usize;
         let start = self.data.as_bytes().len() + prefix;
@@ -203,14 +255,56 @@ impl Str {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        let data = self.data.as_bytes();
-        self.spans
-            .iter()
-            .map(move |&(start, end)| &data[start as usize..end as usize])
+        (0..self.len()).map(|i| self.get(i))
+    }
+
+    /// Reads `rows` rows in the layout of revision 54492 on: their ends,
+    /// then their bytes. Every attempt reads from the start: the ends say
+    /// how much input the whole column takes.
+    fn read_sized(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.forget_more();
+        self.spans.clear();
+        self.offsets.clear();
+        let Some(n) = rows.checked_mul(8) else {
+            return Err(DecodeError::Corrupt("row count × width overflows".into()));
+        };
+        let src = r.bytes(n)?;
+        let mut offsets = std::mem::take(&mut self.offsets);
+        offsets.resize(rows + 1, 0);
+        let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut offsets[1..]);
+        dst.copy_from_slice(src);
+        #[cfg(target_endian = "big")]
+        dst.chunks_exact_mut(8).for_each(<[u8]>::reverse);
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            self.clear();
+            return Err(DecodeError::Corrupt(
+                "String offsets are not non-decreasing".into(),
+            ));
+        }
+        let total = offsets[rows];
+        if total > u64::from(u32::MAX) {
+            self.clear();
+            return Err(DecodeError::Limit {
+                what: "String column bytes",
+                value: total,
+                max: u64::from(u32::MAX),
+            });
+        }
+        let bytes = r.bytes(total as usize)?;
+        let mut data = self.data.take();
+        data.clear();
+        data.extend_from_slice(bytes);
+        self.data = match utf8(data) {
+            Ok(s) => Wire::Utf8(s),
+            Err(data) => Wire::Bytes(data),
+        };
+        self.offsets = offsets;
+        Ok(())
     }
 
     /// Reads `rows` rows from `r`, going on after those `spans` holds.
     fn read_rows(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.offsets.clear();
         #[cfg(test)]
         let before = self.spans.len();
         // Every row takes at least its one-byte length.
@@ -297,12 +391,19 @@ fn scan(spans: &mut Vec<(u32, u32)>, src: &[u8], rows: usize) -> Result<usize, D
 #[allow(private_interfaces)]
 impl Column for Str {
     fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        if self.layout == StrLayout::Sizes {
+            return self.read_sized(r, rows);
+        }
         self.spans.clear();
         self.forget_more();
         self.read_rows(r, rows)
     }
 
     fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        if self.layout == StrLayout::Sizes {
+            return self.read_sized(r, rows);
+        }
+        self.offsets.clear();
         self.spans = std::mem::take(&mut self.found);
         if let Some(data) = self.found_data.take() {
             // The whole column, read before: its bytes are already in `data`.
@@ -318,6 +419,7 @@ impl Column for Str {
         self.found_data = None;
     }
 
+    // A column read in the offsets form is read again whole.
     fn clear_for_more(&mut self) {
         if self.spans.is_empty() {
             self.clear();
@@ -328,10 +430,49 @@ impl Column for Str {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
-        let at = w.len();
-        w.extend_from_slice(self.data.as_bytes());
-        if let Wire::Masked(_, prefixes) = &self.data {
-            unmask(&mut w[at..], &self.spans, prefixes);
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        self.layout = layout;
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        match (layout, self.offsets.is_empty()) {
+            (StrLayout::Inline, true) => {
+                let at = w.len();
+                w.extend_from_slice(self.data.as_bytes());
+                if let Wire::Masked(_, prefixes) = &self.data {
+                    unmask(&mut w[at..], &self.spans, prefixes);
+                }
+            }
+            (StrLayout::Inline, false) => {
+                w.reserve(self.data.as_bytes().len() + self.len());
+                for v in self.iter() {
+                    put_uvarint(w, v.len() as u64);
+                    w.extend_from_slice(v);
+                }
+            }
+            (StrLayout::Sizes, true) => {
+                w.reserve(self.len() * 8);
+                let mut end = 0u64;
+                for &(start, stop) in &self.spans {
+                    end += u64::from(stop - start);
+                    w.extend_from_slice(&end.to_le_bytes());
+                }
+                for v in self.iter() {
+                    w.extend_from_slice(v);
+                }
+            }
+            (StrLayout::Sizes, false) => {
+                #[cfg(target_endian = "little")]
+                w.extend_from_slice(bytemuck::cast_slice(&self.offsets[1..]));
+                #[cfg(target_endian = "big")]
+                for x in &self.offsets[1..] {
+                    w.extend_from_slice(&x.to_le_bytes());
+                }
+                w.extend_from_slice(self.data.as_bytes());
+            }
         }
     }
 
@@ -340,9 +481,14 @@ impl Column for Str {
     }
 
     fn len(&self) -> usize {
-        self.spans.len()
+        if self.offsets.is_empty() {
+            self.spans.len()
+        } else {
+            self.offsets.len() - 1
+        }
     }
 
+    /// Keeps the form, empty.
     fn clear(&mut self) {
         if let Wire::Masked(s, prefixes) = &mut self.data {
             // Empty, it is still validly masked, and keeps the buffer of
@@ -355,24 +501,51 @@ impl Column for Str {
             self.data = Wire::Bytes(data);
         }
         self.spans.clear();
+        self.offsets.truncate(1);
     }
 
     // The bytes past the last kept row even when no row is dropped.
     fn truncate(&mut self, rows: usize) {
-        self.spans.truncate(rows);
-        // The next row's length prefix starts where the last kept row ends.
-        let end = self.spans.last().map_or(0, |&(_, end)| end as usize);
+        let end = if self.offsets.is_empty() {
+            self.spans.truncate(rows);
+            // The next row's length prefix starts where the last kept row ends.
+            self.spans.last().map_or(0, |&(_, end)| end as usize)
+        } else {
+            self.offsets.truncate(rows + 1);
+            self.offsets[self.offsets.len() - 1] as usize
+        };
         if end < self.data.as_bytes().len() {
             self.data.bytes_mut(&self.spans).truncate(end);
         }
     }
 
+    /// In the layout of the form.
     fn encoded_len(&self) -> usize {
-        self.data.as_bytes().len()
+        self.data.as_bytes().len() + (self.offsets.len().saturating_sub(1)) * 8
     }
 
     fn take(&mut self, idx: &[u32]) -> Result<(), DecodeError> {
         let src = self.data.as_bytes();
+        if !self.offsets.is_empty() {
+            let total = idx.iter().fold(0usize, |t, &i| {
+                t.saturating_add(self.range(i as usize).len())
+            });
+            // Below 2^32 too, as `push` keeps it.
+            check_expanded(total.max(idx.len().saturating_mul(8)))?;
+            let mut data = Vec::with_capacity(total);
+            let mut offsets = Vec::with_capacity(idx.len() + 1);
+            offsets.push(0);
+            for &i in idx {
+                data.extend_from_slice(&src[self.range(i as usize)]);
+                offsets.push(data.len() as u64);
+            }
+            self.data = match utf8(data) {
+                Ok(s) => Wire::Utf8(s),
+                Err(data) => Wire::Bytes(data),
+            };
+            self.offsets = offsets;
+            return Ok(());
+        }
         let prefix = |n: usize| (u64::BITS - (n as u64 | 1).leading_zeros()).div_ceil(7) as usize;
         let total = idx.iter().fold(0usize, |t, &i| {
             let (start, end) = self.spans[i as usize];

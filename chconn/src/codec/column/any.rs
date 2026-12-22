@@ -3,7 +3,7 @@
 use super::kinds::Kinds;
 use super::{
     Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
-    Tuple, Uuid, Variant,
+    StrLayout, Tuple, Uuid, Variant,
 };
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -160,6 +160,14 @@ impl Column for AnyColumn {
 
     fn write_prefix(&self, w: &mut Vec<u8>) {
         each!(self, c => c.write_prefix(w))
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        each!(self, c => c.set_layout(layout))
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        each!(self, c => c.write_layout(w, layout))
     }
 
     fn write(&self, w: &mut Vec<u8>) {

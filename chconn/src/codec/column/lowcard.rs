@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use foldhash::fast::RandomState;
 
 use super::kinds::check_expanded;
-use super::{AnyColumn, Column, Str};
+use super::{AnyColumn, Column, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_u64;
@@ -324,6 +324,11 @@ impl<C: Column> Column for LowCardinality<C> {
                 }
             }
         }
+    }
+
+    /// The dictionary keeps the old layout.
+    fn set_layout(&mut self, _layout: StrLayout) {
+        self.dict.set_layout(StrLayout::Inline);
     }
 
     // The dictionary stays as it is.

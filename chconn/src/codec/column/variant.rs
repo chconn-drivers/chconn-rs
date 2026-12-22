@@ -4,7 +4,7 @@
 //! rows as a column of its own.
 
 use super::kinds::check_expanded;
-use super::{AnyColumn, Column};
+use super::{AnyColumn, Column, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -284,9 +284,19 @@ impl Column for Variant {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
+        for c in &mut self.variants {
+            c.set_layout(layout);
+        }
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
         w.extend_from_slice(&self.discriminators);
         for c in &self.variants {
-            c.write(w);
+            c.write_layout(w, layout);
         }
     }
 

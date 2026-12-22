@@ -1,7 +1,7 @@
 //! Native blocks: header, BlockInfo and column data.
 
 use super::column::kinds::{Kinds, KindsState, MAX_EXPANDED, read_kinds, read_rows};
-use super::column::{AnyColumn, Column, ColumnSet};
+use super::column::{AnyColumn, Column, ColumnSet, StrLayout};
 use super::reader::Reader;
 use super::types::{ChType, parse};
 use super::write::{put_i32, put_string, put_u8, put_uvarint};
@@ -9,6 +9,8 @@ use crate::error::{DecodeError, Error};
 
 /// First revision whose column headers carry a custom-serialization byte.
 const REVISION_WITH_CUSTOM_SERIALIZATION: u64 = 54454;
+/// `String` values as their ends, then their bytes.
+const REVISION_WITH_STRING_SIZE_STREAM: u64 = 54492;
 
 /// One column of a block header.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +34,15 @@ pub struct BlockOpts {
 impl BlockOpts {
     fn custom_serialization(self) -> bool {
         self.revision >= REVISION_WITH_CUSTOM_SERIALIZATION
+    }
+
+    /// How the block lays out its `String` values.
+    fn str_layout(self) -> StrLayout {
+        if self.revision >= REVISION_WITH_STRING_SIZE_STREAM {
+            StrLayout::Sizes
+        } else {
+            StrLayout::Inline
+        }
     }
 }
 
@@ -382,6 +393,7 @@ fn decode_column(
             return Ok(());
         }
         col.set_kinds(&kinds);
+        col.set_layout(o.str_layout());
         // Out of input in the prefix, the column has read no rows to keep.
         let mut in_rows = false;
         let read = col.read_prefix(r).and_then(|()| {
@@ -451,6 +463,7 @@ fn decode_column(
         return Ok(());
     }
     col.set_kinds(&kinds);
+    col.set_layout(o.str_layout());
     // Out of input in the prefix, the column still holds the last block's
     // rows, which `clear_for_more` would keep as this block's.
     let mut in_rows = false;
@@ -552,7 +565,7 @@ pub(crate) fn encode_column(
     }
     if rows > 0 {
         col.write_prefix(w);
-        col.write(w);
+        col.write_layout(w, o.str_layout());
     }
 }
 
@@ -774,27 +787,32 @@ mod tests {
     /// Decodes `bytes` whole, and in every pair of pieces, resuming; checks
     /// that every decode re-encodes as `want` (the dense block).
     fn decodes_as(bytes: &[u8], want: &[u8]) {
+        decodes_as_at(TCP, bytes, want);
+    }
+
+    /// [`decodes_as`] at `o`.
+    fn decodes_as_at(o: BlockOpts, bytes: &[u8], want: &[u8]) {
         let encode_any = |schema: &Option<Vec<ColumnHeader>>, cols: &Vec<AnyColumn>| {
             let mut w = Vec::new();
-            encode_block(&mut w, TCP, schema.as_ref().unwrap(), cols);
+            encode_block(&mut w, o, schema.as_ref().unwrap(), cols);
             w
         };
         let (mut cols, mut schema) = (Vec::new(), None);
         let mut r = Reader::new(bytes);
-        let rows = decode_block_any(&mut r, TCP, &mut cols, &mut schema).unwrap();
+        let rows = decode_block_any(&mut r, o, &mut cols, &mut schema).unwrap();
         assert_eq!(r.remaining(), 0);
         assert!(cols.iter().all(|c| c.len() == rows));
         assert_eq!(encode_any(&schema, &cols), want);
         // Skipped, it takes the same bytes.
         let mut r = Reader::new(bytes);
-        assert_eq!(skip_block_resume(&mut r, TCP, &mut None), Ok(rows));
+        assert_eq!(skip_block_resume(&mut r, o, &mut None), Ok(rows));
         assert_eq!(r.remaining(), 0);
         for cut in 0..bytes.len() {
             let (mut cols, mut schema, mut partial) = (Vec::new(), None, None);
             let mut start = 0;
             for end in [cut, bytes.len()] {
                 let mut r = Reader::new(&bytes[start..end]);
-                match decode_block_any_resume(&mut r, TCP, &mut cols, &mut schema, &mut partial) {
+                match decode_block_any_resume(&mut r, o, &mut cols, &mut schema, &mut partial) {
                     Ok(n) => assert_eq!((n, end), (rows, bytes.len())),
                     Err(DecodeError::NeedMore(_)) => {
                         assert!(end < bytes.len());
@@ -808,7 +826,7 @@ mod tests {
             let mut start = 0;
             for end in [cut, bytes.len()] {
                 let mut r = Reader::new(&bytes[start..end]);
-                match skip_block_resume(&mut r, TCP, &mut partial) {
+                match skip_block_resume(&mut r, o, &mut partial) {
                     Ok(n) => assert_eq!(n, rows),
                     Err(DecodeError::NeedMore(_)) => {
                         start += partial.as_mut().map_or(0, Partial::commit);
@@ -1310,6 +1328,269 @@ mod tests {
         let e = decode_block_any(&mut Reader::new(&bytes), TCP, &mut Vec::new(), &mut None)
             .unwrap_err();
         assert!(matches!(e, DecodeError::Limit { .. }), "{e:?}");
+    }
+
+    /// Revision 54492: `String` values as their ends, then their bytes.
+    const SIZES: BlockOpts = BlockOpts {
+        revision: 54492,
+        with_info: true,
+    };
+
+    fn dense_at(o: BlockOpts, h: &[(&str, &str)], cols: &dyn ColumnSet) -> Vec<u8> {
+        let mut w = Vec::new();
+        encode_block(&mut w, o, &headers(h), cols);
+        w
+    }
+
+    /// [`dense_at`] with an empty BlockInfo, as [`raw_block`] writes it.
+    fn encode_at(o: BlockOpts, h: &[(&str, &str)], cols: &dyn ColumnSet) -> Vec<u8> {
+        let mut w = dense_at(o, h, cols);
+        let info = [1, 0, 2, 255, 255, 255, 255, 0];
+        assert_eq!(w[..info.len()], info);
+        w.splice(..info.len(), [0]);
+        w
+    }
+
+    /// The data of a `String` column of `values` in the layout of 54492.
+    fn sized(values: &[&[u8]]) -> Vec<u8> {
+        let mut w = Vec::new();
+        let mut end = 0u64;
+        for v in values {
+            end += v.len() as u64;
+            w.extend(end.to_le_bytes());
+        }
+        values.iter().for_each(|v| w.extend(*v));
+        w
+    }
+
+    #[test]
+    fn strings_with_sizes() {
+        let values: [&[u8]; 4] = [b"", b"ab", "\u{e9}".as_bytes(), &[b'x'; 200]];
+        let mut s = Str::new();
+        values.iter().for_each(|v| s.push(v));
+        let mut rest = vec![0];
+        rest.extend(sized(&values));
+        let bytes = raw_block(4, &[("s", "String", rest)]);
+        // Written from the wire form, in either layout.
+        assert_eq!(encode_at(SIZES, &[("s", "String")], &(&mut s,)), bytes);
+        let inline = dense(&[("s", "String")], &(&mut s,));
+        decodes_as_at(
+            SIZES,
+            &bytes,
+            &dense_at(SIZES, &[("s", "String")], &(&mut s,)),
+        );
+        let (mut cols, mut schema) = (Vec::new(), None);
+        assert_eq!(
+            decode_block_any(&mut Reader::new(&bytes), SIZES, &mut cols, &mut schema),
+            Ok(4)
+        );
+        let AnyColumn::Str(got) = &mut cols[0] else {
+            panic!()
+        };
+        // Read, it is in the offsets form, which writes either layout too.
+        let (offsets, data) = got.offsets_and_bytes().unwrap();
+        assert_eq!(offsets, [0, 0, 2, 4, 204]);
+        assert_eq!(data, values.concat());
+        assert_eq!(got.iter().collect::<Vec<_>>(), values);
+        assert_eq!(got.get_str(2).unwrap(), "\u{e9}");
+        assert!(got.is_utf8());
+        let mut w = Vec::new();
+        encode_block(&mut w, TCP, schema.as_ref().unwrap(), &cols);
+        assert_eq!(w, inline);
+        // Pushed to, truncated and cleared, it keeps the form.
+        let AnyColumn::Str(got) = &mut cols[0] else {
+            panic!()
+        };
+        got.push(b"zz");
+        assert_eq!(got.offsets_and_bytes().unwrap().0, [0, 0, 2, 4, 204, 206]);
+        got.truncate(2);
+        assert_eq!(
+            got.offsets_and_bytes().unwrap(),
+            (&[0, 0, 2][..], &b"ab"[..])
+        );
+        got.clear();
+        assert_eq!(got.offsets_and_bytes().unwrap(), (&[0][..], &b""[..]));
+        assert!(Str::new().offsets_and_bytes().is_none());
+        // Read the old way, the column is back in its wire form.
+        let mut r = Reader::new(&inline);
+        assert_eq!(decode_block_any(&mut r, TCP, &mut cols, &mut schema), Ok(4));
+        let AnyColumn::Str(got) = &cols[0] else {
+            panic!()
+        };
+        assert!(got.offsets_and_bytes().is_none());
+        assert_eq!(got.iter().collect::<Vec<_>>(), values);
+    }
+
+    /// The values of a sparse or replicated `String` take the layout too.
+    #[test]
+    fn sparse_and_replicated_strings_with_sizes() {
+        let mut rest = vec![1, 1];
+        rest.extend(groups(4, &[1, 2]));
+        rest.extend(sized(&[b"a", b"bc"]));
+        let bytes = raw_block(4, &[("s", "String", rest)]);
+        let mut want = Str::new();
+        ["", "a", "bc", ""].iter().for_each(|v| want.push_str(v));
+        decodes_as_at(
+            SIZES,
+            &bytes,
+            &dense_at(SIZES, &[("s", "String")], &(&mut want,)),
+        );
+
+        let rest = replicated(&[1, 4], &[], &[1, 0, 1], 1, 2, &sized(&[b"x", b"yy"]));
+        let bytes = raw_block(3, &[("s", "String", rest)]);
+        let mut want = Str::new();
+        ["yy", "x", "yy"].iter().for_each(|v| want.push_str(v));
+        decodes_as_at(
+            SIZES,
+            &bytes,
+            &dense_at(SIZES, &[("s", "String")], &(&mut want,)),
+        );
+    }
+
+    /// UTF-8 as a whole, a row is UTF-8 only when its offsets are character
+    /// boundaries.
+    #[test]
+    fn sized_rows_split_inside_a_character() {
+        let e = "\u{e9}".as_bytes();
+        let mut rest = vec![0];
+        rest.extend(sized(&[&e[..1], &e[1..], b"a"]));
+        let bytes = raw_block(3, &[("s", "String", rest)]);
+        let (mut cols, mut schema) = (Vec::new(), None);
+        assert_eq!(
+            decode_block_any(&mut Reader::new(&bytes), SIZES, &mut cols, &mut schema),
+            Ok(3)
+        );
+        let AnyColumn::Str(s) = &cols[0] else {
+            panic!()
+        };
+        assert!(s.get_str(0).is_err());
+        assert!(s.get_str(1).is_err());
+        assert_eq!(s.get_str(2).unwrap(), "a");
+        assert!(!s.is_utf8());
+    }
+
+    #[test]
+    fn sized_offsets_are_checked() {
+        let decode = |rest: Vec<u8>, rows: usize| {
+            let bytes = raw_block(rows, &[("s", "String", rest)]);
+            decode_block_any(&mut Reader::new(&bytes), SIZES, &mut Vec::new(), &mut None)
+        };
+        // Decreasing.
+        let mut rest = vec![0];
+        rest.extend(le(&[2, 1]));
+        rest.extend(b"ab");
+        let e = decode(rest, 2).unwrap_err();
+        assert!(
+            matches!(&e, DecodeError::Corrupt(m) if m.contains("non-decreasing")),
+            "{e:?}"
+        );
+        // Past 4 GiB: a limit, not a wait for that much input.
+        let mut rest = vec![0];
+        rest.extend(le(&[1 << 32]));
+        let e = decode(rest, 1).unwrap_err();
+        assert!(matches!(e, DecodeError::Limit { .. }), "{e:?}");
+        // Short: the exact bytes missing.
+        let mut rest = vec![0];
+        rest.extend(le(&[5]));
+        rest.extend(b"ab");
+        assert_eq!(decode(rest, 1), Err(DecodeError::NeedMore(3)));
+    }
+
+    /// Strings nested in each type, in both layouts: the layout of 54492
+    /// reaches every `String` but those of a `LowCardinality` dictionary
+    /// and of JSON shared data.
+    #[test]
+    fn nested_strings_with_sizes() {
+        fn s(c: &mut AnyColumn) -> &mut Str {
+            let AnyColumn::Str(s) = c else {
+                panic!("{c:?}")
+            };
+            s
+        }
+        let mut cases: Vec<(&str, AnyColumn, Vec<u8>)> = Vec::new();
+        let ty = "Array(String)";
+        let mut c = AnyColumn::for_type(&parse(ty).unwrap()).unwrap();
+        let AnyColumn::Array(a) = &mut c else {
+            panic!()
+        };
+        a.push_with(|c| ["a", "bc"].iter().for_each(|v| s(c).push_str(v)));
+        a.push_with(|_| {});
+        a.push_with(|c| s(c).push_str("d"));
+        let mut data = le(&[2, 2, 3]);
+        data.extend(sized(&[b"a", b"bc", b"d"]));
+        cases.push((ty, c, data));
+
+        let ty = "Nullable(String)";
+        let mut c = AnyColumn::for_type(&parse(ty).unwrap()).unwrap();
+        let AnyColumn::Nullable(n) = &mut c else {
+            panic!()
+        };
+        n.push_with(|c| s(c).push_str("x"));
+        n.push_null();
+        let mut data = vec![0, 1];
+        data.extend(sized(&[b"x", b""]));
+        cases.push((ty, c, data));
+
+        let ty = "Map(String, String)";
+        let mut c = AnyColumn::for_type(&parse(ty).unwrap()).unwrap();
+        let AnyColumn::Map(m) = &mut c else { panic!() };
+        s(m.keys_mut()).push_str("k");
+        s(m.values_mut()).push_str("vv");
+        m.push_row(1);
+        let mut data = le(&[1]);
+        data.extend(sized(&[b"k"]));
+        data.extend(sized(&[b"vv"]));
+        cases.push((ty, c, data));
+
+        // A Tuple's elements, one of them LowCardinality: its dictionary
+        // keeps the old layout.
+        let ty = "Tuple(String, LowCardinality(String))";
+        let mut c = AnyColumn::for_type(&parse(ty).unwrap()).unwrap();
+        let AnyColumn::Tuple(t) = &mut c else {
+            panic!()
+        };
+        let [a, AnyColumn::LowCardinality(l)] = &mut t.columns_mut()[..] else {
+            panic!()
+        };
+        s(a).push_str("t");
+        assert!(l.push_bytes(b"lc"));
+        let mut data = le(&[1]); // LowCardinality keys version
+        data.extend(sized(&[b"t"]));
+        data.extend(le(&[0x600, 1])); // keys of a byte, a new dictionary of 1
+        data.extend(b"\x02lc");
+        data.extend(le(&[1]));
+        data.push(0);
+        cases.push((ty, c, data));
+
+        let ty = "Variant(String, UInt8)";
+        let mut c = AnyColumn::for_type(&parse(ty).unwrap()).unwrap();
+        let AnyColumn::Variant(v) = &mut c else {
+            panic!()
+        };
+        v.push("String", |c| {
+            s(c).push_str("s");
+            Ok(())
+        })
+        .unwrap();
+        v.push_null();
+        let mut data = le(&[0]); // discriminators mode
+        data.extend([0, 255]);
+        data.extend(sized(&[b"s"]));
+        cases.push((ty, c, data));
+
+        for (ty, mut c, data) in cases {
+            let want = raw_block(c.len(), &[("a", ty, [vec![0], data].concat())]);
+            let got = encode_at(SIZES, &[("a", ty)], &(&mut c,));
+            assert_eq!(got, want, "{ty}");
+            decodes_as_at(SIZES, &want, &dense_at(SIZES, &[("a", ty)], &(&mut c,)));
+            // Read in this layout, written in the old one, as written from
+            // the column itself.
+            let (mut cols, mut schema) = (Vec::new(), None);
+            decode_block_any(&mut Reader::new(&want), SIZES, &mut cols, &mut schema).unwrap();
+            let mut w = Vec::new();
+            encode_block(&mut w, TCP, schema.as_ref().unwrap(), &cols);
+            assert_eq!(w, dense(&[("a", ty)], &(&mut c,)), "{ty}");
+        }
     }
 
     #[test]

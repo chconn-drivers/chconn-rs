@@ -1,7 +1,10 @@
 //! What a server sends by protocol revision beyond a column's type: sparse
-//! and replicated columns, and Log and ProfileEvents blocks that are
-//! compressed with the data. Integration tests against a live server named by
-//! `CHCONN_TEST_URL`; skipped when it is unset.
+//! and replicated columns, `String` values laid out as their ends then their
+//! bytes, and Log and ProfileEvents blocks that are compressed with the
+//! data. Integration tests against a live server named by `CHCONN_TEST_URL`;
+//! skipped when it is unset. `CHCONN_TEST_URL_OTHER`, when set, names a
+//! second server (of another revision) that columns read from the first are
+//! inserted into.
 
 use chconn::codec::column::{
     AnyColumn, Array, Column, DynValue, FixedStr, LowCardinality, Map, Nullable, Num, Str, Tuple,
@@ -586,4 +589,159 @@ async fn progress_of_an_async_insert() {
     assert_eq!(sel.columns().0.values(), &[1000]);
     drop(sel);
     conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
+
+/// Types holding `String` values in each place a server may lay them out
+/// by revision, with a value for row `number`.
+const SHAPES: &[(&str, &str)] = &[
+    (
+        "String",
+        "if(number % 7 = 0, '', concat('s', toString(number), repeat('\u{e9}', number % 5)))",
+    ),
+    ("String", "if(number % 40 = 0, toString(number), '')"),
+    (
+        "Array(String)",
+        "arrayMap(i -> concat('a', toString(i)), range(number % 4))",
+    ),
+    (
+        "Array(Array(String))",
+        "arrayMap(i -> arrayMap(j -> repeat('x', j), range(i)), range(number % 3))",
+    ),
+    (
+        "Map(String, String)",
+        "mapFromArrays(arrayMap(i -> toString(i), range(number % 3)), \
+         arrayMap(i -> repeat('v', i), range(number % 3)))",
+    ),
+    (
+        "Nullable(String)",
+        "if(number % 3 = 0, NULL, toString(number))",
+    ),
+    (
+        "Tuple(a String, b UInt32, c Array(Nullable(String)))",
+        "(toString(number), number, [toString(number), NULL, ''])",
+    ),
+    (
+        "Variant(String, UInt64)",
+        "if(number % 2 = 0, toString(number)::Variant(String, UInt64), \
+         number::Variant(String, UInt64))",
+    ),
+    (
+        "Dynamic",
+        "multiIf(number % 3 = 0, toString(number)::Dynamic, number % 3 = 1, \
+         number::Dynamic, [toString(number)]::Dynamic)",
+    ),
+    // Types past the first go to the shared variant.
+    (
+        "Dynamic(max_types=1)",
+        "multiIf(number % 3 = 0, toString(number)::Dynamic, number % 3 = 1, \
+         number::Dynamic, [toString(number)]::Dynamic)",
+    ),
+    (
+        "JSON(t String)",
+        "concat('{\"t\":\"', toString(number), '\",\"a\":\"x', toString(number), \
+         '\",\"n\":', toString(number), '}')::JSON(t String)",
+    ),
+    // Paths past the first go to the shared data.
+    (
+        "JSON(max_dynamic_paths=1)",
+        "concat('{\"a\":\"', toString(number), '\",\"b\":\"y', toString(number), \
+         '\",\"c\":[\"', toString(number), '\"]}')::JSON(max_dynamic_paths=1)",
+    ),
+    // Every value in the shared variant.
+    (
+        "Dynamic(max_types=0)",
+        "if(number % 2 = 0, toString(number)::Dynamic, number::Dynamic)",
+    ),
+    (
+        "JSON(max_dynamic_paths=0)",
+        "concat('{\"a\":\"', toString(number), '\"}')::JSON",
+    ),
+    (
+        "Array(LowCardinality(String))",
+        "[toString(number % 5), '']",
+    ),
+    ("LowCardinality(String)", "toString(number % 10)"),
+    (
+        "Array(LowCardinality(Nullable(String)))",
+        "[toString(number % 5), NULL, '']",
+    ),
+    (
+        "Map(LowCardinality(String), Array(String))",
+        "map(toString(number % 4), [toString(number), ''])",
+    ),
+];
+
+/// Each of [`SHAPES`] read back from the server and inserted again,
+/// through another connection (to another server with
+/// `CHCONN_TEST_URL_OTHER`): the server compares both tables.
+#[tokio::test]
+async fn strings_of_each_shape_round_trip() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let other = match std::env::var("CHCONN_TEST_URL_OTHER") {
+        Ok(url) => Config::from_url(&url).expect("CHCONN_TEST_URL_OTHER"),
+        Err(_) => cfg.clone(),
+    };
+    let mut src = Conn::connect(&cfg).await.unwrap();
+    let mut dst = Conn::connect(&other).await.unwrap();
+    let sized = src.server().revision >= 54492;
+    for (i, (ty, value)) in SHAPES.iter().enumerate() {
+        let (from, to) = (
+            format!("chconn_test_shape_{i}"),
+            format!("chconn_test_shape_{i}_copy"),
+        );
+        for (conn, table) in [(&mut src, &from), (&mut dst, &to)] {
+            conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+                .await
+                .unwrap();
+            conn.exec(&format!(
+                "CREATE TABLE {table} (id UInt64, v {ty}) ENGINE = MergeTree ORDER BY id"
+            ))
+            .await
+            .unwrap();
+        }
+        src.exec(&format!(
+            "INSERT INTO {from} SELECT number, {value} FROM numbers(5000)"
+        ))
+        .await
+        .unwrap();
+        let mut sel = src
+            .query(&format!("SELECT id, v FROM {from} ORDER BY id"))
+            .setting("max_block_size", 1500)
+            .select_any()
+            .await
+            .unwrap();
+        let mut ins = dst
+            .query(&format!("INSERT INTO {to}"))
+            .insert()
+            .await
+            .unwrap();
+        while sel.next().await.unwrap() {
+            if let AnyColumn::Str(s) = &sel.columns()[1] {
+                assert_eq!(s.offsets_and_bytes().is_some(), sized, "{ty}");
+            }
+            ins.write(sel.columns()).await.unwrap();
+        }
+        drop(sel);
+        ins.finish().await.unwrap();
+        let mut sums = Vec::new();
+        for (conn, table) in [(&mut src, &from), (&mut dst, &to)] {
+            let (mut n, mut h) = (Num::<u64>::new(), Num::<u64>::new());
+            let mut q = conn
+                .query(&format!(
+                    "SELECT count(), sum(cityHash64(id, toString(tuple(v)))) FROM {table}"
+                ))
+                .select((&mut n, &mut h))
+                .await
+                .unwrap();
+            assert!(q.next().await.unwrap());
+            let (n, h) = q.columns();
+            sums.push((n.values()[0], h.values()[0]));
+        }
+        assert_eq!(sums[0].0, 5000, "{ty}");
+        assert_eq!(sums[0], sums[1], "{ty}");
+        src.exec(&format!("DROP TABLE {from}")).await.unwrap();
+        dst.exec(&format!("DROP TABLE {to}")).await.unwrap();
+    }
 }

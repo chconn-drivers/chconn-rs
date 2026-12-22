@@ -2,7 +2,7 @@
 //! element's data, one whole column after another.
 
 use super::kinds::{DEFAULT_KINDS, Kinds, SparseState, read_sparse};
-use super::{AnyColumn, Column, read_part};
+use super::{AnyColumn, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
@@ -180,8 +180,18 @@ impl<S: TupleColumns> Column for Tuple<S> {
     }
 
     fn write(&self, w: &mut Vec<u8>) {
+        self.write_layout(w, StrLayout::Inline);
+    }
+
+    fn set_layout(&mut self, layout: StrLayout) {
         for i in 0..self.columns.element_count() {
-            self.columns.element(i).write(w);
+            self.columns.element_mut(i).set_layout(layout);
+        }
+    }
+
+    fn write_layout(&self, w: &mut Vec<u8>, layout: StrLayout) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element(i).write_layout(w, layout);
         }
     }
 
