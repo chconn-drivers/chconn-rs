@@ -9,7 +9,7 @@ use super::{AnyColumn, Column, Str, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_u64;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 
 const KEYS_VERSION: u64 = 1;
 const NEED_GLOBAL_DICTIONARY: u64 = 1 << 8;
@@ -160,6 +160,57 @@ impl LowCardinality<AnyColumn> {
         self.index.insert(v.to_vec(), k);
         self.keys.push(k);
         true
+    }
+}
+
+impl LowCardinality<AnyColumn> {
+    /// Appends a row whose value `f` pushes, as exactly one value, to the
+    /// dictionary, of any type: for a `Nullable` dictionary, to its inner
+    /// column. Each row so pushed adds a dictionary entry; [`push_bytes`]
+    /// adds a `String` once. On an error nothing is appended.
+    ///
+    /// [`push_bytes`]: Self::push_bytes
+    pub fn push_value(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let before = self.dict.len();
+        let r = match &mut self.dict {
+            AnyColumn::Nullable(n) => {
+                // Key 0 of a Nullable dictionary is NULL.
+                if n.is_empty() {
+                    n.push_null();
+                }
+                let inner = n.inner().len();
+                n.try_push_with(|c| {
+                    f(c)?;
+                    if c.len() == inner + 1 {
+                        Ok(())
+                    } else {
+                        Err(Error::Usage(
+                            "push_value must push exactly one value".into(),
+                        ))
+                    }
+                })
+            }
+            d => f(d).and_then(|()| {
+                if d.len() == before + 1 {
+                    Ok(())
+                } else {
+                    Err(Error::Usage(
+                        "push_value must push exactly one value".into(),
+                    ))
+                }
+            }),
+        };
+        if let Err(e) = r {
+            self.dict.truncate(before);
+            return Err(e);
+        }
+        self.index_valid = false;
+        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        self.keys.push(k);
+        Ok(())
     }
 }
 

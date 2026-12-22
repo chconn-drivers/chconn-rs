@@ -477,6 +477,61 @@ fn lowcard_huge_key_count_does_not_allocate() {
     ));
 }
 
+/// `push_value` fills a dictionary of any type, Nullable or not, and
+/// leaves the column as it was when the value is refused.
+#[test]
+fn lowcard_push_value_takes_any_dictionary() {
+    let ty = crate::codec::types::parse("LowCardinality(Nullable(FixedString(2)))").unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    let AnyColumn::LowCardinality(c) = &mut col else {
+        panic!("a LowCardinality column")
+    };
+    assert!(!c.push_bytes(b"ab"));
+    let fixed = |v: &'static [u8]| {
+        move |c: &mut AnyColumn| match c {
+            AnyColumn::FixedStr(f) => {
+                f.push(v);
+                Ok(())
+            }
+            _ => Err(Error::Usage("not FixedString".into())),
+        }
+    };
+    c.push_value(fixed(b"ab")).unwrap();
+    assert!(c.push_null());
+    c.push_value(fixed(b"cd")).unwrap();
+    let e = c.push_value(|_| Err(Error::Usage("refused".into())));
+    assert!(matches!(e, Err(Error::Usage(m)) if m == "refused"));
+    assert!(c.push_value(|_| Ok(())).is_err());
+    assert_eq!(c.keys(), &[1, 0, 2]);
+    assert_eq!(c.dict().len(), 3);
+    assert!(col.consistent());
+
+    let ty = crate::codec::types::parse("LowCardinality(UInt32)").unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    let AnyColumn::LowCardinality(c) = &mut col else {
+        panic!("a LowCardinality column")
+    };
+    for v in [7u32, 7] {
+        c.push_value(|c| match c {
+            AnyColumn::U32(n) => {
+                n.push(v);
+                Ok(())
+            }
+            _ => Err(Error::Usage("not UInt32".into())),
+        })
+        .unwrap();
+    }
+    assert_eq!(c.keys(), &[0, 1]);
+    let mut w = Vec::new();
+    col.write(&mut w);
+    let mut back = AnyColumn::for_type(&ty).unwrap();
+    back.read(&mut Reader::new(&w), 2).unwrap();
+    let AnyColumn::LowCardinality(b) = &back else {
+        panic!("a LowCardinality column")
+    };
+    assert_eq!(b.keys(), &[0, 1]);
+}
+
 #[test]
 fn lowcard_dictionary_index_out_of_range_is_corrupt() {
     let bytes = lc_bytes(LC_FLAGS, &[b"a"], &[0, 1], 2);
