@@ -46,8 +46,14 @@ pub fn native_as_tcp(native: &[u8]) -> Vec<u8> {
     let mut r = Reader::new(native);
     let (mut cols, mut schema) = (Vec::new(), None);
     for _ in &blocks {
+        let no_columns = native[r.position()] == 0;
         decode_block_any(&mut r, opts(false), &mut cols, &mut schema).unwrap();
-        encode_block(&mut out, opts(true), schema.as_ref().unwrap(), &cols);
+        if no_columns {
+            // It leaves the schema as it was.
+            encode_block(&mut out, opts(true), &[], &Vec::<AnyColumn>::new());
+        } else {
+            encode_block(&mut out, opts(true), schema.as_ref().unwrap(), &cols);
+        }
     }
     out
 }
