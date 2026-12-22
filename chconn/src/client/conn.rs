@@ -7,7 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::chunked::{Dechunk, frame};
+use super::chunked::{Dechunk, MAX_CHUNK, frame};
 use super::config::Config;
 #[cfg(feature = "tls")]
 use super::config::{TlsConfig, TlsRoots};
@@ -32,6 +32,9 @@ const READ_CHUNK: usize = 1 << 20;
 
 /// What a write buffer over [`SHRINK_ABOVE`] is shrunk to once a query ends.
 const KEEP_WRITE: usize = 1 << 20;
+/// A chunked message up to this size is moved for its header, to go out in
+/// one write with it.
+const SMALL_MESSAGE: usize = 64 << 10;
 
 /// A block being sent goes out whenever this much of it is encoded.
 const SEND_CHUNK: usize = 1 << 20;
@@ -248,9 +251,7 @@ pub struct Conn {
     wbuf: Vec<u8>,
     /// Which directions frame their packets in chunks.
     chunked: Chunked,
-    /// With chunked reads: bytes as received, before their chunk headers
-    /// are taken out into `dec`.
-    raw: bytes::BytesMut,
+    /// With chunked reads: takes the chunk headers out of what is received.
     dechunk: Dechunk,
     /// With chunked writes: a message was begun and not yet ended.
     chunk_open: bool,
@@ -320,7 +321,6 @@ impl Conn {
             frames: FrameScratch::default(),
             wbuf: Vec::new(),
             chunked: Chunked::default(),
-            raw: bytes::BytesMut::new(),
             dechunk: Dechunk::default(),
             chunk_open: false,
             server: ServerInfo {
@@ -437,7 +437,6 @@ impl Conn {
     pub fn buffer_capacity(&self) -> usize {
         self.dec.capacity()
             + self.plain.capacity()
-            + self.raw.capacity()
             + self.wbuf.capacity()
             + self.frames.body.capacity()
             + self.frames.out.capacity()
@@ -605,9 +604,6 @@ impl Conn {
         self.state = ConnState::Idle;
         self.dec.shrink();
         self.plain.shrink();
-        if self.raw.capacity() > SHRINK_ABOVE && self.raw.is_empty() {
-            self.raw = bytes::BytesMut::new();
-        }
         for v in [&mut self.wbuf, &mut self.frames.body, &mut self.frames.out] {
             if v.capacity() > SHRINK_ABOVE {
                 v.shrink_to(KEEP_WRITE);
@@ -653,10 +649,29 @@ impl Conn {
             if self.wbuf.is_empty() && !self.chunk_open {
                 return Ok(());
             }
-            for (head, body) in frame(&self.wbuf, end) {
-                self.stream.write_all(&head).await?;
-                if !body.is_empty() {
-                    self.stream.write_all(body).await?;
+            let n = self.wbuf.len();
+            if n > MAX_CHUNK {
+                for (head, body) in frame(&self.wbuf, end) {
+                    self.stream.write_all(&head).await?;
+                    if !body.is_empty() {
+                        self.stream.write_all(body).await?;
+                    }
+                }
+            } else {
+                // One chunk and the end in the buffer, so a write (a TLS
+                // record) each takes whole messages; a large body is not
+                // moved for its header, which goes out on its own.
+                if end {
+                    self.wbuf.extend_from_slice(&[0; 4]);
+                }
+                let head = (n as u32).to_le_bytes();
+                if n > SMALL_MESSAGE {
+                    self.stream.write_all(&head).await?;
+                } else if n > 0 {
+                    self.wbuf.splice(..0, head);
+                }
+                if !self.wbuf.is_empty() {
+                    self.stream.write_all(&self.wbuf).await?;
                 }
             }
             self.chunk_open = !end;
@@ -831,11 +846,11 @@ impl Conn {
         Ok(inflate(self.dec.buffer_mut(), &mut self.plain)?)
     }
 
-    /// With chunked reads, moves what was received to the decoder without
-    /// its chunk headers.
-    fn unchunk(&mut self) -> Result<()> {
+    /// With chunked reads, takes the chunk headers out of what was received
+    /// into the decoder's buffer from `from` on.
+    fn unchunk(&mut self, from: usize) -> Result<()> {
         if self.chunked.recv {
-            self.dechunk.unchunk(&mut self.raw, self.dec.buffer_mut())?;
+            self.dechunk.unchunk(self.dec.buffer_mut(), from)?;
         }
         Ok(())
     }
@@ -847,12 +862,9 @@ impl Conn {
             if self.ready()? {
                 return Ok(true);
             }
-            let buf = if self.chunked.recv {
-                &mut self.raw
-            } else {
-                self.dec.buffer_mut()
-            };
+            let buf = self.dec.buffer_mut();
             grow(buf, READ_CHUNK);
+            let from = buf.len();
             let r = match &mut self.stream {
                 Transport::Plain(s) => s.try_read_buf(buf),
                 #[cfg(feature = "tls")]
@@ -860,7 +872,7 @@ impl Conn {
             };
             match r {
                 Ok(0) => return Err(closed()),
-                Ok(_) => self.unchunk()?,
+                Ok(_) => self.unchunk(from)?,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if self.block.is_some() && self.compression != Compression::None {
                         self.plain.mark_idle();
@@ -877,15 +889,12 @@ impl Conn {
                         Transport::Plain(s) => s.readable().await?,
                         #[cfg(feature = "tls")]
                         Transport::Tls(s) => {
-                            let buf = if self.chunked.recv {
-                                &mut self.raw
-                            } else {
-                                self.dec.buffer_mut()
-                            };
+                            let buf = self.dec.buffer_mut();
+                            let from = buf.len();
                             if s.read_buf(buf).await? == 0 {
                                 return Err(closed());
                             }
-                            self.unchunk()?;
+                            self.unchunk(from)?;
                         }
                     }
                 }

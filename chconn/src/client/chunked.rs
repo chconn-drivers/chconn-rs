@@ -2,53 +2,67 @@
 //! message on the wire is one or more chunks, `[u32 LE size][size bytes]`,
 //! then a zero size that ends it. A message holds whole packets.
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 
 use crate::error::Error;
 
-/// Takes chunk headers out of received bytes.
+/// Takes chunk headers out of received bytes, in place.
 #[derive(Debug, Default)]
 pub(crate) struct Dechunk {
     /// Bytes of the current chunk still to come.
     left: usize,
     /// Inside a message: a zero size ends it rather than being an empty chunk.
     open: bool,
+    /// A chunk header cut short, kept out of the buffer.
+    head: [u8; 4],
+    /// How much of `head` was received.
+    head_len: usize,
 }
 
 impl Dechunk {
-    /// Moves the payload in `raw` to `out`, leaving in `raw` only a chunk
-    /// header cut short.
-    pub(crate) fn unchunk(&mut self, raw: &mut BytesMut, out: &mut BytesMut) -> Result<(), Error> {
-        loop {
+    /// Takes the chunk headers out of the bytes received into `buf` from
+    /// `from` on, moving the payload after each one back over it; the bytes
+    /// before `from` are payload already. A header cut short at the end is
+    /// kept here until the rest arrives.
+    pub(crate) fn unchunk(&mut self, buf: &mut BytesMut, from: usize) -> Result<(), Error> {
+        let (mut r, mut w) = (from, from);
+        let result = loop {
             if self.left > 0 {
-                let n = self.left.min(raw.len());
+                let n = self.left.min(buf.len() - r);
                 if n == 0 {
-                    return Ok(());
+                    break Ok(());
                 }
-                out.extend_from_slice(&raw[..n]);
-                raw.advance(n);
+                if r != w {
+                    buf.copy_within(r..r + n, w);
+                }
+                (r, w) = (r + n, w + n);
                 self.left -= n;
                 continue;
             }
-            let Some(head) = raw.get(..4) else {
-                return Ok(());
-            };
-            let size = u32::from_le_bytes(head.try_into().expect("4 bytes"));
-            raw.advance(4);
-            match (size, self.open) {
+            let n = (4 - self.head_len).min(buf.len() - r);
+            self.head[self.head_len..self.head_len + n].copy_from_slice(&buf[r..r + n]);
+            self.head_len += n;
+            r += n;
+            if self.head_len < 4 {
+                break Ok(());
+            }
+            self.head_len = 0;
+            match (u32::from_le_bytes(self.head), self.open) {
                 (0, true) => self.open = false,
-                (0, false) => return Err(Error::Protocol("empty chunk received".into())),
+                (0, false) => break Err(Error::Protocol("empty chunk received".into())),
                 (n, _) => {
                     self.open = true;
                     self.left = n as usize;
                 }
             }
-        }
+        };
+        buf.truncate(w);
+        result
     }
 }
 
 /// The largest chunk written; a chunk's size is a u32.
-const MAX_CHUNK: usize = 1 << 30;
+pub(crate) const MAX_CHUNK: usize = 1 << 30;
 
 /// The chunk headers that frame `body`, as the pieces to write in turn: one
 /// header before each piece of at most [`MAX_CHUNK`] bytes, and with `end` a
@@ -81,13 +95,20 @@ mod tests {
         let wire = framed(&[&[b"abc", b"de"], &[b"f"], &[b"ghij"]]);
         for step in 1..=wire.len() {
             let mut d = Dechunk::default();
-            let (mut raw, mut out) = (BytesMut::new(), BytesMut::new());
+            // Payload received before, and taken by the decoder as it goes.
+            let mut buf = BytesMut::from(&b"__"[..]);
+            let mut got = Vec::new();
             for piece in wire.chunks(step) {
-                raw.extend_from_slice(piece);
-                d.unchunk(&mut raw, &mut out).unwrap();
+                let from = buf.len();
+                buf.extend_from_slice(piece);
+                d.unchunk(&mut buf, from).unwrap();
+                if buf.len() > 3 {
+                    got.extend_from_slice(&buf.split_to(3));
+                }
             }
-            assert_eq!(&out[..], b"abcdefghij", "step {step}");
-            assert!(raw.is_empty() && d.left == 0 && !d.open);
+            got.extend_from_slice(&buf);
+            assert_eq!(&got[..], b"__abcdefghij", "step {step}");
+            assert!(d.left == 0 && !d.open && d.head_len == 0);
         }
     }
 
@@ -98,8 +119,8 @@ mod tests {
             framed(&[&[b"a"]]).into_iter().chain([0; 4]).collect(),
         ] {
             let mut d = Dechunk::default();
-            let mut raw = BytesMut::from(&wire[..]);
-            let e = d.unchunk(&mut raw, &mut BytesMut::new()).unwrap_err();
+            let mut buf = BytesMut::from(&wire[..]);
+            let e = d.unchunk(&mut buf, 0).unwrap_err();
             assert!(matches!(e, Error::Protocol(_)), "{e}");
         }
     }
