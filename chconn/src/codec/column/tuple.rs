@@ -232,7 +232,8 @@ impl Tuple<Vec<AnyColumn>> {
                 Order::Moved(i) => Order::Moved(*i),
             };
         }
-        // A second struct that reads the same column.
+        // A second struct that reads the same column: only the first one is
+        // kept, so this is worked out for each row.
         match Order::of(&self.names, fields) {
             Order::Position => Order::Position,
             Order::Names(o) => Order::Names(Cow::Owned(o)),
