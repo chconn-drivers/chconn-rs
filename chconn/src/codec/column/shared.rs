@@ -186,6 +186,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
                 let name = utf8(r, "Enum8 name")?;
                 v.push((name, r.u8()? as i8));
             }
+            v.sort_by_key(|&(_, value)| value);
             ChType::Enum8(v)
         }
         0x18 => {
@@ -195,6 +196,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
                 let b = r.bytes(2)?;
                 v.push((name, i16::from_le_bytes([b[0], b[1]])));
             }
+            v.sort_by_key(|&(_, value)| value);
             ChType::Enum16(v)
         }
         0x19..=0x1c => {

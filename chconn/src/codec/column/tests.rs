@@ -6106,3 +6106,67 @@ fn enum_default_survives_clear_and_decode() {
     let AnyColumn::I16(col) = col else { panic!() };
     assert_eq!(col.values(), &[258, -300]);
 }
+
+#[test]
+fn json_column_of_another_enum_takes_the_paths_default() {
+    let column = |ty: &str| {
+        let ty = crate::codec::types::parse(ty).unwrap();
+        AnyColumn::for_type(&ty).unwrap()
+    };
+    for (path, other, want) in [
+        ("Enum8('a' = 1, 'b' = 5)", "Enum8('x' = 3, 'b' = 5)", 1i16),
+        ("Int8", "Enum8('x' = 3, 'b' = 5)", 0),
+        (
+            "Enum16('a' = -300, 'b' = 5)",
+            "Enum16('x' = 3, 'b' = 5)",
+            -300,
+        ),
+        ("Int16", "Enum16('x' = 3, 'b' = 5)", 0),
+        (
+            "SimpleAggregateFunction(any, Enum8('a' = 1, 'b' = 5))",
+            "Enum8('x' = 3, 'b' = 5)",
+            1,
+        ),
+    ] {
+        for tuple in [false, true] {
+            let wrap = |ty: &str| match tuple {
+                true => format!("Tuple({ty})"),
+                false => ty.to_string(),
+            };
+            let mut json = json_of(&format!("JSON(p {})", wrap(path)));
+            let mut put = column(&wrap(other));
+            put.push_default();
+            json.push_row(|row| {
+                row.typed("p", |col| {
+                    *col = put;
+                    Ok(())
+                })
+            })
+            .unwrap();
+            json.push_row(|_| Ok(())).unwrap();
+            let JsonValue::Typed { col, .. } = json.get("p", 1) else {
+                panic!()
+            };
+            let col = match col {
+                AnyColumn::Tuple(t) => &t.columns()[0],
+                col => col,
+            };
+            let got: Vec<i16> = match col {
+                AnyColumn::I8(c) => c.values().iter().map(|&x| x.into()).collect(),
+                AnyColumn::I16(c) => c.values().to_vec(),
+                _ => panic!(),
+            };
+            assert_eq!(got, [3, want], "{path} {tuple}");
+        }
+    }
+}
+
+#[test]
+fn binary_enum_type_has_its_values_in_order() {
+    let ty = [0x17, 2, 1, b'b', 5, 1, b'a', 0xff];
+    let got = super::shared::read_type(&mut Reader::new(&ty), 0).unwrap();
+    assert_eq!(got.to_string(), "Enum8('a' = -1, 'b' = 5)");
+    let ty = [0x18, 2, 1, b'b', 5, 0, 1, b'a', 0xff, 0xff];
+    let got = super::shared::read_type(&mut Reader::new(&ty), 0).unwrap();
+    assert_eq!(got.to_string(), "Enum16('a' = -1, 'b' = 5)");
+}

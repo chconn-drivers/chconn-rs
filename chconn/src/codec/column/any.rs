@@ -108,25 +108,28 @@ impl AnyColumn {
 }
 
 impl AnyColumn {
-    /// Sets the default of an Enum in a column of type `t` that
-    /// [`for_type`](Self::for_type) did not make.
-    pub(super) fn init_default(&mut self, t: &ChType) {
+    /// Gives a column that was put in the place of one of type `t` the
+    /// default of `t`.
+    pub(super) fn set_default(&mut self, t: &ChType) {
         match (self, t) {
-            (c, ChType::SimpleAggregateFunction(_, t)) => c.init_default(t),
-            (Self::I8(c), ChType::Enum8(v)) => c.init_default(|| lowest(v)),
-            (Self::I16(c), ChType::Enum16(v)) => c.init_default(|| lowest(v)),
+            (c, ChType::SimpleAggregateFunction(_, t)) => c.set_default(t),
+            (Self::I8(c), ChType::Enum8(v)) => c.set_default(lowest(v)),
+            (Self::I16(c), ChType::Enum16(v)) => c.set_default(lowest(v)),
+            (Self::I8(c), _) => c.set_default(None),
+            (Self::I16(c), _) => c.set_default(None),
             (Self::Tuple(c), ChType::Tuple(v)) => {
                 let cols = c.columns_mut().iter_mut();
-                cols.zip(v).for_each(|(c, (_, t))| c.init_default(t));
+                cols.zip(v).for_each(|(c, (_, t))| c.set_default(t));
             }
             _ => {}
         }
     }
 }
 
-/// An Enum's default, as the server's: its lowest value.
-fn lowest<T: Copy + Ord + Default>(values: &[(String, T)]) -> T {
-    values.iter().map(|(_, x)| *x).min().unwrap_or_default()
+/// An Enum's default, as the server's: its lowest value. A parsed type has
+/// its values in order.
+fn lowest<T: Copy>(values: &[(String, T)]) -> Option<T> {
+    values.first().map(|(_, x)| *x)
 }
 
 macro_rules! each {

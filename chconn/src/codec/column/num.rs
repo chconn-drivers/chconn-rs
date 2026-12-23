@@ -89,15 +89,14 @@ impl<T: FixedWidth> Num<T> {
         }
     }
 
-    /// Sets the default if there is none.
-    pub(super) fn init_default(&mut self, default: impl FnOnce() -> T) {
-        self.default.get_or_insert_with(default);
+    pub(super) fn set_default(&mut self, default: Option<T>) {
+        self.default = default;
     }
 
-    pub(super) fn with_default(default: T) -> Self {
+    pub(super) fn with_default(default: Option<T>) -> Self {
         Self {
             v: Vec::new(),
-            default: Some(default),
+            default,
         }
     }
 

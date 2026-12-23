@@ -36,7 +36,7 @@ impl<C: Column> Nullable<C> {
         &self.nulls
     }
 
-    /// The values, with the inner default in NULL rows.
+    /// The values, with a zero or empty one in NULL rows.
     pub fn inner(&self) -> &C {
         &self.inner
     }

@@ -192,7 +192,7 @@ impl Json {
         for ((c, t), seen) in self.typed.iter_mut().zip(types).zip(typed_seen) {
             if !seen {
                 // A callback may have put another column in the place.
-                c.init_default(t);
+                c.set_default(t);
                 c.push_default();
             }
         }
