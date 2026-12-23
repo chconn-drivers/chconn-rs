@@ -4931,3 +4931,41 @@ fn json_refuses_copied_values_of_types_the_server_has_not() {
         }
     }
 }
+
+/// The error of a value a shared path cannot take names what is wrong.
+#[test]
+fn json_shared_value_errors_say_why() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    type Push = fn(&mut AnyColumn) -> Result<(), Error>;
+    let cases: [(&str, Push, &str); 4] = [
+        ("Int64", |_| Ok(()), "must push 1 value, not 0"),
+        (
+            "Int64",
+            |c| int64(1)(c).and_then(|()| int64(2)(c)),
+            "must push 1 value, not 2",
+        ),
+        (
+            "Int64",
+            |c| {
+                *c = AnyColumn::for_type(&ChType::String).unwrap();
+                string("x")(c)
+            },
+            "its column was replaced by a Str",
+        ),
+        (
+            "Tuple(Int64, Int64)",
+            |c| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                int64(1)(&mut t.columns_mut()[0])
+            },
+            "has parts of different row counts",
+        ),
+    ];
+    for (ty, push, why) in cases {
+        let e = j.push_row(|r| r.dynamic("p", ty, push));
+        let Err(Error::Usage(m)) = e else {
+            panic!("{e:?}")
+        };
+        assert!(m.contains(ty) && m.contains(why), "{m}");
+    }
+}

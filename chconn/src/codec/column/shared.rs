@@ -1042,9 +1042,21 @@ impl SharedWriter {
         } = self;
         col.clear();
         f(col)?;
-        if col.len() != 1 || !col.consistent() || !col.accepts(ty) {
+        if !col.accepts(ty) {
             return Err(Error::Usage(format!(
-                "a shared value of {ty} must push 1 value"
+                "a shared value of {ty}: its column was replaced by a {}",
+                col.type_name()
+            )));
+        }
+        if !col.consistent() {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} has parts of different row counts"
+            )));
+        }
+        if col.len() != 1 {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} must push 1 value, not {}",
+                col.len()
             )));
         }
         let mut w = head.clone();
