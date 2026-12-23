@@ -52,10 +52,12 @@ impl AnyColumn {
     pub fn for_type(t: &ChType) -> Result<AnyColumn, Error> {
         use ChType as T;
         Ok(match t {
-            T::Int8 | T::Enum8(_) => Self::I8(Num::new()),
+            T::Int8 => Self::I8(Num::new()),
+            T::Enum8(v) => Self::I8(Num::with_default(lowest(v))),
             T::UInt8 => Self::U8(Num::new()),
             T::Bool => Self::Bool(Num::new()),
-            T::Int16 | T::Enum16(_) => Self::I16(Num::new()),
+            T::Int16 => Self::I16(Num::new()),
+            T::Enum16(v) => Self::I16(Num::with_default(lowest(v))),
             T::UInt16 | T::Date => Self::U16(Num::new()),
             T::Int32 | T::Date32 | T::Decimal(..=9, _) | T::Time => Self::I32(Num::new()),
             T::UInt32 | T::DateTime(_) | T::Ipv4 => Self::U32(Num::new()),
@@ -103,6 +105,11 @@ impl AnyColumn {
             other => return Err(Error::Unsupported(other.to_string())),
         })
     }
+}
+
+/// An Enum's default, as the server's: its lowest value.
+fn lowest<T: Copy + Ord + Default>(values: &[(String, T)]) -> T {
+    values.iter().map(|(_, x)| *x).min().unwrap_or_default()
 }
 
 macro_rules! each {
@@ -196,6 +203,10 @@ impl Column for AnyColumn {
 
     fn push_default(&mut self) {
         each!(self, c => c.push_default())
+    }
+
+    fn push_sparse_default(&mut self) {
+        each!(self, c => c.push_sparse_default())
     }
 
     fn len(&self) -> usize {

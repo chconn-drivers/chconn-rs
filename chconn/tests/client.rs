@@ -2453,3 +2453,57 @@ async fn dynamic_types_that_versions_order_differently() {
         .await
         .unwrap();
 }
+
+/// The typed Enum paths that a JSON row lacks, against the server's own row.
+#[tokio::test]
+async fn json_enum_defaults_match_the_server() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_enum_default";
+    conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    let e = "Enum8('b' = 2, 'a' = 1)";
+    conn.query(&format!(
+        "CREATE TABLE {table} (j JSON(e {e}, t Tuple({e}, UInt8), u Nullable({e}), \
+         n.e Enum16('a' = 3, 'z' = 0, 'b' = -2), j JSON(e {e}))) ENGINE = Memory"
+    ))
+    .setting("allow_experimental_json_type", 1)
+    .exec()
+    .await
+    .unwrap();
+    let mut ins = conn
+        .query(&format!("INSERT INTO {table}"))
+        .setting("async_insert", 0)
+        .insert()
+        .await
+        .unwrap();
+    let mut col = AnyColumn::for_type(&ins.schema()[0].ty).unwrap();
+    let AnyColumn::Json(j) = &mut col else {
+        panic!("{col:?}")
+    };
+    j.push_row(|_| Ok(())).unwrap();
+    ins.write(&vec![col]).await.unwrap();
+    ins.finish().await.unwrap();
+    conn.exec(&format!("INSERT INTO {table} VALUES ('{{}}')"))
+        .await
+        .unwrap();
+
+    let mut text = Str::new();
+    let mut sel = conn
+        .query(&format!("SELECT toString(j) FROM {table}"))
+        .select((&mut text,))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    while sel.next().await.unwrap() {
+        let c = &sel.columns().0;
+        rows.extend((0..c.len()).map(|i| c.get_str(i).unwrap().to_string()));
+    }
+    drop(sel);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+    assert!(rows[0].contains("\"a\""), "{}", rows[0]);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}

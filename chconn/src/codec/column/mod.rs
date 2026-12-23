@@ -140,9 +140,17 @@ pub trait Column: Send + Sync {
         false
     }
 
-    /// Appends one default value (zero, empty, or NULL for `Nullable`).
+    /// Appends one default value (zero, empty, an Enum's lowest, or NULL for
+    /// `Nullable`).
     #[doc(hidden)]
     fn push_default(&mut self);
+
+    /// Appends the value of the rows that a sparse column leaves out: as
+    /// [`push_default`](Column::push_default), but 0 for an Enum too.
+    #[doc(hidden)]
+    fn push_sparse_default(&mut self) {
+        self.push_default();
+    }
 
     fn len(&self) -> usize;
 

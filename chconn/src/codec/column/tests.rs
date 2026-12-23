@@ -5854,3 +5854,50 @@ fn nested_values_do_not_change_type_in_shared_data() {
     let e = j.check_write(Some((26, 8))).unwrap_err();
     assert!(e.to_string().contains(nested), "{e}");
 }
+
+/// The default of an Enum is its lowest value, as the server's; it may have
+/// no 0.
+#[test]
+fn enum_default_is_its_lowest_value() {
+    let e = "Enum8('b' = 2, 'a' = 1)";
+    let any = format!("SimpleAggregateFunction(any, {e})");
+    let tuple = format!("Tuple({e}, UInt8)");
+    for (ty, want) in [
+        (e, vec![1]),
+        (&any, vec![1]),
+        ("Enum8('z' = 0, 'n' = -2)", vec![0xFE]),
+        ("Enum16('a' = 300, 'b' = 258)", vec![2, 1]),
+        (&tuple, vec![1, 0]),
+    ] {
+        let bytes = |c: &AnyColumn| {
+            let mut w = Vec::new();
+            c.write(&mut w);
+            w
+        };
+        let t = crate::codec::types::parse(ty).unwrap();
+        let mut c = AnyColumn::for_type(&t).unwrap();
+        c.push_default();
+        assert_eq!(bytes(&c), want, "{ty}");
+        // A typed JSON path that a row lacks, in a shared value too (which has
+        // no SimpleAggregateFunction).
+        let mut j = json_of(&format!("JSON(p {ty})"));
+        j.push_row(|_| Ok(())).unwrap();
+        let JsonValue::Typed { col, .. } = j.get("p", 0) else {
+            panic!()
+        };
+        assert_eq!(bytes(col), want, "{ty}");
+        if ty == any {
+            continue;
+        }
+        let t = crate::codec::types::parse(&format!("JSON(p {ty})")).unwrap();
+        let mut w = Vec::new();
+        crate::codec::column::shared::write_value_type(&t, &mut w).unwrap();
+        w.push(0); // No paths.
+        let (_, c) = decode_shared(&w).unwrap();
+        let AnyColumn::Json(j) = c else { panic!() };
+        let JsonValue::Typed { col, .. } = j.get("p", 0) else {
+            panic!()
+        };
+        assert_eq!(bytes(col), want, "{ty}");
+    }
+}

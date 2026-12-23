@@ -1028,6 +1028,28 @@ mod tests {
         }
     }
 
+    /// The rows without a value are 0, not the default of the type.
+    #[test]
+    fn sparse_enum_rows_are_zero() {
+        for (ty, tuple) in [
+            ("Enum8('n' = -1, 'z' = 0)", false),
+            ("Tuple(Enum8('n' = -1, 'z' = 0))", true),
+        ] {
+            let mut rest = if tuple { vec![1, 0, 1] } else { vec![1, 1] };
+            rest.extend(groups(5, &[1, 3]));
+            rest.extend([0xFF, 0xFF]);
+            let bytes = raw_block(5, &[("a", ty, rest)]);
+            let mut n = Num::<i8>::new();
+            n.extend_from_slice(&[0, -1, 0, -1, 0]);
+            let n = AnyColumn::I8(n);
+            let want = vec![match tuple {
+                true => AnyColumn::Tuple(Box::new(crate::codec::column::Tuple::new(vec![n]))),
+                false => n,
+            }];
+            decodes_as_at(TCP, &bytes, &dense_at(TCP, &[("a", ty)], &want));
+        }
+    }
+
     /// Where the type cannot be sparse, the server reads a sparse kind as
     /// the default one, and so does the client.
     #[test]

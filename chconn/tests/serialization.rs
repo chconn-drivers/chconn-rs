@@ -775,3 +775,57 @@ async fn replicated_arrays_of_narrow_elements() {
     }
     assert_eq!(rows, 9000);
 }
+
+/// The rows a sparse Enum leaves out are 0, also when the Enum has a lower
+/// value, which is its default elsewhere.
+#[tokio::test]
+async fn sparse_enum_from_merge_tree() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_sparse_enum";
+    let e = "Enum8('n' = -1, 'z' = 0, 'a' = 1)";
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!(
+            "CREATE TABLE {table} (id UInt64, e {e}, t Tuple(x {e})) ENGINE = MergeTree \
+             ORDER BY id SETTINGS ratio_of_defaults_for_sparse_serialization = 0.1, \
+             min_bytes_for_wide_part = 0"
+        ),
+        format!(
+            "INSERT INTO {table} SELECT number, if(number % 13 = 0, 'a', 'z'), \
+             tuple(if(number % 13 = 0, 'n', 'z')) FROM numbers(1000)"
+        ),
+    ] {
+        conn.exec(&sql).await.unwrap();
+    }
+    let k = kinds(&mut conn, table).await;
+    for c in ["e", "t.x"] {
+        assert!(
+            k.iter().any(|(n, k)| n == c && k.contains("Sparse")),
+            "{c} is not sparse: {k:?}"
+        );
+    }
+    let mut sel = conn
+        .query(&format!("SELECT * FROM {table} ORDER BY id"))
+        .select_any()
+        .await
+        .unwrap();
+    let mut rows = 0;
+    while sel.next().await.unwrap() {
+        let [AnyColumn::U64(id), AnyColumn::I8(e), AnyColumn::Tuple(t)] = &sel.columns()[..] else {
+            panic!("{:?}", sel.columns())
+        };
+        let AnyColumn::I8(x) = &t.columns()[0] else {
+            panic!()
+        };
+        for (i, id) in id.values().iter().enumerate() {
+            let on = i8::from(id % 13 == 0);
+            assert_eq!((e.values()[i], x.values()[i]), (on, -on), "id {id}");
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 1000);
+    drop(sel);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
