@@ -63,19 +63,35 @@ const INTERVALS: [IntervalKind; 11] = [
 /// (`FixedString(N)` is N bytes), at least one. So a value with very many
 /// NULLs of a wide type is [`Error::Corrupt`] even when the server sent it.
 pub fn decode_shared(bytes: &[u8]) -> Result<(ChType, AnyColumn), Error> {
-    decode(bytes).map_err(|e| match e {
+    decode_checked(bytes, false)
+}
+
+/// [`decode_shared`]; when `strict`, also an error when the value holds a
+/// Dynamic or JSON value of a type no server has.
+fn decode_checked(bytes: &[u8], strict: bool) -> Result<(ChType, AnyColumn), Error> {
+    decode(bytes, strict).map_err(|e| match e {
         DecodeError::NeedMore(_) => Error::Corrupt("truncated shared variant value".into()),
         e => e.into(),
     })
 }
 
-fn decode(bytes: &[u8]) -> Result<(ChType, AnyColumn), DecodeError> {
+/// The cells a value being decoded may still add.
+struct Cells {
+    left: usize,
+    /// Holds the types encoded to check them, when [`decode_checked`] does.
+    strict: Option<Vec<u8>>,
+}
+
+fn decode(bytes: &[u8], strict: bool) -> Result<(ChType, AnyColumn), DecodeError> {
     let mut r = Reader::new(bytes);
     let t = read_type(&mut r, 1)?;
     let mut col = AnyColumn::for_type(&t).map_err(wire_error)?;
     // Every Array and Map element and every default cell of the whole value
     // spends from one budget, so the work stays linear in the input.
-    let mut budget = BASE_CELLS + bytes.len();
+    let mut budget = Cells {
+        left: BASE_CELLS + bytes.len(),
+        strict: strict.then(Vec::new),
+    };
     let mut g = Gather::of(&t, 1, &mut budget)?;
     g.add(&mut r, &mut budget)?;
     if r.remaining() != 0 {
@@ -263,6 +279,16 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
     })
 }
 
+/// The type of a value inside a Dynamic or JSON value.
+fn inner_type(r: &mut Reader<'_>, depth: usize, budget: &mut Cells) -> Result<ChType, DecodeError> {
+    let t = read_type(r, depth)?;
+    if let Some(w) = &mut budget.strict {
+        w.clear();
+        write_type(&t, w).map_err(|e| DecodeError::Corrupt(e.to_string()))?;
+    }
+    Ok(t)
+}
+
 /// The parameters of a binary-encoded JSON type, named as the server names
 /// the type.
 fn read_json_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, DecodeError> {
@@ -319,7 +345,7 @@ fn slots(t: &ChType) -> usize {
 /// multiply.
 fn count(
     r: &mut Reader<'_>,
-    budget: &mut usize,
+    budget: &mut Cells,
     types: &[&ChType],
     each: usize,
 ) -> Result<usize, DecodeError> {
@@ -331,8 +357,8 @@ fn count(
         )));
     }
     match usize::try_from(n) {
-        Ok(n) if n.checked_mul(each).is_some_and(|c| c <= *budget) => {
-            *budget -= n * each;
+        Ok(n) if n.checked_mul(each).is_some_and(|c| c <= budget.left) => {
+            budget.left -= n * each;
             Ok(n)
         }
         _ => Err(over_budget()),
@@ -344,10 +370,10 @@ fn over_budget() -> DecodeError {
 }
 
 /// Spends `n` from `budget`, as the cells of a default value.
-fn spend(budget: &mut usize, n: usize) -> Result<(), DecodeError> {
-    match budget.checked_sub(n) {
+fn spend(budget: &mut Cells, n: usize) -> Result<(), DecodeError> {
+    match budget.left.checked_sub(n) {
         Some(left) => {
-            *budget = left;
+            budget.left = left;
             Ok(())
         }
         None => Err(over_budget()),
@@ -443,7 +469,7 @@ struct JsonGather {
 
 impl Gather {
     /// A gather of `t`; a default it starts with spends from `budget`.
-    fn of(t: &ChType, depth: usize, budget: &mut usize) -> Result<Gather, DecodeError> {
+    fn of(t: &ChType, depth: usize, budget: &mut Cells) -> Result<Gather, DecodeError> {
         let next = depth + 1;
         let t = t.resolved();
         Ok(match &*t {
@@ -556,7 +582,7 @@ impl Gather {
     }
 
     /// Reads one binary value.
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         match self {
             Gather::Scalar { col, data, .. } => {
                 let rest = r.rest();
@@ -776,9 +802,9 @@ impl Gather {
 }
 
 impl DynGather {
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         let start = r.rest();
-        let t = read_type(r, self.depth + 1)?;
+        let t = inner_type(r, self.depth + 1, budget)?;
         if t == ChType::Nothing {
             self.rows.push(None);
             return Ok(());
@@ -868,7 +894,7 @@ impl JsonGather {
     /// A binary JSON value: the number of paths, then each path and its
     /// value, of the path's type when it is a typed path, else a binary type
     /// and a value of it (as in a Dynamic).
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         let n = items(r, "JSON paths")?;
         let mut seen = vec![false; self.typed.len()];
         let start = self.shared.len();
@@ -899,7 +925,7 @@ impl JsonGather {
                 continue;
             }
             let value = r.rest();
-            let t = read_type(r, self.depth + 1)?;
+            let t = inner_type(r, self.depth + 1, budget)?;
             if t == ChType::Nothing {
                 continue; // NULL: the path is absent
             }
@@ -1024,7 +1050,7 @@ impl SharedWriter {
         let mut w = head.clone();
         write_value(ty, col, 0, &mut w)?;
         if cells.is_none_or(|n| n.saturating_mul(w.len()) > BASE_CELLS) {
-            decode_shared(&w).map_err(|e| {
+            decode_checked(&w, true).map_err(|e| {
                 Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
             })?;
         }
@@ -1038,9 +1064,11 @@ impl SharedWriter {
 fn cells(t: &ChType) -> Option<usize> {
     // A default past the budget of a value is not made only to be measured.
     let default = |t| {
-        Gather::of(t, 1, &mut { BASE_CELLS })
-            .ok()
-            .map(|g| g.width())
+        let mut budget = Cells {
+            left: BASE_CELLS,
+            strict: None,
+        };
+        Gather::of(t, 1, &mut budget).ok().map(|g| g.width())
     };
     match &*t.resolved() {
         ChType::Nothing | ChType::Dynamic { .. } | ChType::Json(_) => None,

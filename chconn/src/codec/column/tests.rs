@@ -4895,3 +4895,39 @@ fn json_new_paths_in_later_rows() {
     new(&mut j, 2);
     assert_eq!(json_rows(&j), want);
 }
+
+/// Nor does a value copied from a column read bring such a type along, in
+/// the binary values it holds.
+#[test]
+fn json_refuses_copied_values_of_types_the_server_has_not() {
+    // Array(Nullable(Array(Int8))) [], then Array(Int8) [].
+    for (value, taken) in [("1e231e0700", false), ("1e0700", true)] {
+        let array = format!("1e2b0001{value}");
+        let holders = [
+            array.clone(),
+            format!("1e2b0001{array}"),
+            // Array(JSON(max_dynamic_paths=0)) [{x: value}]
+            format!("1e3000002000000001010178{value}"),
+        ];
+        for hex in holders {
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let (ty, col) = decode_shared(&bytes).unwrap();
+            let mut j = json_of("JSON(max_dynamic_paths=0)");
+            let r = j.push_row(|r| {
+                r.dynamic("p", &ty.to_string(), |c| {
+                    *c = col;
+                    Ok(())
+                })
+            });
+            if taken {
+                r.unwrap();
+                assert_eq!(j.shared(0).next(), Some((&b"p"[..], &bytes[..])));
+            } else {
+                assert!(matches!(&r, Err(Error::Usage(_))), "{hex}: {r:?}");
+            }
+        }
+    }
+}
