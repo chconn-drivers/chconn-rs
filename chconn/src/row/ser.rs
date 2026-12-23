@@ -1646,7 +1646,8 @@ fn write_dynamic(c: &mut Dynamic, scratch: &mut Vec<u8>, v: Value) -> Result<(),
 /// A `JSON` row from an object (or a map with string keys): nested objects
 /// are flattened to dotted paths. A typed path takes its value as its
 /// column does; any other path's value is written as the type [`infer`]
-/// gives it. A NULL leaves the path out, as does a `SKIP` path; a type with
+/// gives it. An object at a typed path with a value of another typed path is
+/// an error: it goes whole to the first. A NULL leaves the path out, as does a `SKIP` path; a type with
 /// a `SKIP REGEXP` is not written ([`Error::Unsupported`]), as its paths
 /// cannot be matched here.
 fn write_json(c: &mut Json, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
@@ -1686,6 +1687,43 @@ fn object(v: Value) -> Result<Vec<(String, Value)>, Value> {
     }
 }
 
+/// Whether object `v` has a value at `path` or below it, or one that is no
+/// object above it.
+fn has_path(v: &Value, path: &[u8]) -> bool {
+    let at = |k: &[u8], x: &Value| {
+        let above = path.strip_prefix(k).and_then(|p| p.strip_prefix(b"."));
+        let below = k.strip_prefix(path);
+        *x != Value::Null
+            && (above.is_some_and(|p| has_path(x, p))
+                || below.is_some_and(|k| k.is_empty() || k.starts_with(b".")))
+    };
+    match v {
+        Value::Object(o) => o.iter().any(|(k, x)| at(k.as_bytes(), x)),
+        // A Map in a typed path has String keys: the server has no other.
+        Value::Map(m) => m.iter().any(|(k, x)| match k {
+            Value::String(k) => at(k.as_bytes(), x),
+            Value::Bytes(k) => at(k, x),
+            _ => false,
+        }),
+        _ => true,
+    }
+}
+
+/// The typed paths below `path`. They are sorted, so these are together, but
+/// not always right after `path`: a `p-x` is between `p` and `p.x`.
+fn below<'a>(
+    typed: &'a [(String, ChType)],
+    path: &str,
+) -> impl Iterator<Item = &'a (String, ChType)> {
+    let from = typed.partition_point(|(p, _)| {
+        let (p, n) = (p.as_bytes(), path.len());
+        (&p[..n.min(p.len())], p.get(n)) < (path.as_bytes(), Some(&b'.'))
+    });
+    typed[from..]
+        .iter()
+        .take_while(move |(p, _)| p.strip_prefix(path).is_some_and(|p| p.starts_with('.')))
+}
+
 /// Sets the paths of `entries` (under `prefix`) in a JSON row.
 fn flatten(
     row: &mut JsonRow<'_>,
@@ -1707,6 +1745,17 @@ fn flatten(
             .binary_search_by(|(p, _)| p.as_str().cmp(&path))
         {
             let ty = params.typed_paths[i].1.to_string();
+            if matches!(v, Value::Object(_) | Value::Map(_)) {
+                let mut below = below(&params.typed_paths, &path);
+                if let Some((p, _)) =
+                    below.find(|(p, _)| has_path(&v, &p.as_bytes()[path.len() + 1..]))
+                {
+                    return Err(SerError::Value(format!(
+                        "JSON path {path} of type {ty}: the object has a value of path {p}, \
+                         typed too"
+                    )));
+                }
+            }
             let mut err = None;
             let r = row.typed(&path, writer(&v, scratch, &mut err));
             kept(r, err)
@@ -1722,10 +1771,7 @@ fn flatten(
         if skipped {
             continue;
         }
-        let continues = params.typed_paths.iter().any(|(p, _)| {
-            p.strip_prefix(path.as_str())
-                .is_some_and(|r| r.starts_with('.'))
-        });
+        let continues = below(&params.typed_paths, &path).next().is_some();
         let v = match object(v) {
             Ok(o) => {
                 flatten(row, o, Some(&path), scratch)?;
@@ -2615,6 +2661,83 @@ mod tests {
             matches!(&e, Error::Schema { column, .. } if column == "j"),
             "{e:?}"
         );
+    }
+
+    /// A nested object goes whole to the typed path of its name, so one with a
+    /// value of another typed path is refused.
+    #[test]
+    fn json_objects_at_a_typed_path() {
+        let int = |n| Value::I64(n);
+        let row = |o: Vec<(&str, Value)>| J {
+            j: obj(vec![("p", obj(o))]),
+        };
+        for ty in ["JSON", "Map(String, Int64)"] {
+            let mut b = Block::new(&[("j", &format!("JSON(p {ty})"))]);
+            b.append(&row(vec![("a", int(7))])).unwrap();
+            let got: serde_json::Value = read(&b, 0).unwrap();
+            assert_eq!(got, serde_json::json!({"p": {"a": 7}}));
+
+            // `p-a` and `p a` are before `p.a` in the order, `p0` after it.
+            let ty =
+                format!("JSON(p {ty}, `p a` Int64, `p-a` Int64, p.a Int64, p.b.c Int64, p0 Int64)");
+            let mut b = Block::new(&[("j", &ty)]);
+            b.append(&row(vec![("x", int(7)), ("b.x", int(8)), ("ab", int(9))]))
+                .unwrap();
+            for (o, path) in [
+                (vec![("a", int(7))], "p.a"),
+                (vec![("b", obj(vec![("c", int(7))]))], "p.b.c"),
+                (vec![("b.c", int(7))], "p.b.c"),
+                (vec![("b", int(7))], "p.b.c"),
+                (vec![("a.x", int(7))], "p.a"),
+                (vec![("b.c.x", int(7))], "p.b.c"),
+                (vec![("b", obj(vec![("c.x", int(7))]))], "p.b.c"),
+            ] {
+                let e = b.append(&row(o)).unwrap_err().to_string();
+                assert!(e.contains(&format!("path {path}, typed too")), "{e}");
+                assert_eq!(b.cols[0].len(), 1);
+            }
+        }
+    }
+
+    /// So is a map whose key is the path as bytes.
+    #[test]
+    fn json_map_byte_keys_at_a_typed_path() {
+        for key in ["String", "LowCardinality(String)"] {
+            for (path, good, bad) in [
+                ("a", &b"ab"[..], &b"a"[..]),
+                ("a", b"a\xff", b"a.x"),
+                ("a.b", b"\xff", b"a"),
+            ] {
+                let ty = format!("JSON(p Map({key}, Int64), p.{path} Int64)");
+                let mut b = Block::new(&[("j", &ty)]);
+                let row = |k: &[u8]| J {
+                    j: obj(vec![(
+                        "p",
+                        Value::Map(vec![(Value::Bytes(k.to_vec()), Value::I64(7))]),
+                    )]),
+                };
+                b.append(&row(good)).unwrap();
+                let e = b.append(&row(bad)).expect_err(&ty).to_string();
+                assert!(e.contains("typed too"), "{e}");
+                assert_eq!(b.cols[0].len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn json_read_errors_name_the_path() {
+        type M<T> = std::collections::BTreeMap<String, T>;
+        for ty in ["JSON", "JSON(p JSON)", "JSON(p Map(String, Int64))"] {
+            let mut b = Block::new(&[("j", ty)]);
+            let p = obj(vec![("a", Value::I64(7))]);
+            b.append(&J {
+                j: obj(vec![("p", p)]),
+            })
+            .unwrap();
+            let e = read::<M<M<String>>>(&b, 0).unwrap_err().to_string();
+            assert!(e.contains("JSON path p"), "{ty}: {e}");
+            assert_eq!(e.contains("JSON path p.a: "), !ty.contains("Map"), "{e}");
+        }
     }
 
     /// Paths past `max_dynamic_paths` go to the shared data and read back,

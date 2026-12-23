@@ -5692,7 +5692,7 @@ fn variant_push_finds_a_member_as_sent() {
     let inner = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
     let path = "Array(JSON(skip UInt8))";
     let ty = parse_sent(&format!(
-        "Variant(Array(JSON(SKIP UInt8)), {path}, {inner})"
+        "Variant(Array(JSON(SKIP UInt8)), {path}, {inner}, JSON(skip Array(UInt8)))"
     ))
     .unwrap();
     let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
@@ -5705,6 +5705,8 @@ fn variant_push_finds_a_member_as_sent() {
         (inner, 2),
         ("Array(Variant(Tuple(a UInt8), Tuple(`from` UInt8)))", 2),
         ("Array(Variant(Tuple(`from` UInt8), Tuple(a UInt8)))", 2),
+        // By hand this is no type: the keyword takes a path.
+        ("JSON(skip Array(UInt8))", 3),
     ] {
         v.push(ty, |c| {
             c.push_default();
