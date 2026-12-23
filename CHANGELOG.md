@@ -2,11 +2,38 @@
 
 ## 0.2.0
 
-- A struct can be inserted into a `Tuple`; before, only a Rust tuple could. Its fields go to the
-  elements by name, in any order, and other names than the `Tuple`'s are an error. To a `Tuple`
-  without names they go by position.
+### Changed
+
 - **Breaking:** a struct reads a `Tuple` with the names of its fields by name, in any order, where it
   went by position: `Tuple(b T, a T)` read into `struct { a, b }` no longer swaps the values. A
   `Tuple` without names, or with other names, is still read by position, but it is an error when a
   name of both is at another position (`Tuple(b T, x T)` into `struct { a, b }`). Rust tuples are
   always read by position.
+- Values that a server would store and then fail to read are refused when they are pushed: types that
+  no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
+  (#4, #5).
+- A `Dynamic` block read from one server version is refused by the insert when the server of another
+  version would order its types differently (#5).
+- A block whose sparse and replicated columns together expand to more than 1 GiB is an error (#2).
+
+### Added
+
+- Protocol revision 54492 (ClickHouse 26.8): the new `String` layout, sparse and replicated columns,
+  and chunked packets (#2).
+- `Str::offsets_and_bytes`, `Str::take_offsets_and_bytes`, `Str::is_utf8`, `Num::into_values` and
+  `Nullable::into_parts`, which give the buffers of a column without a copy (#2).
+- A struct can be inserted into a `Tuple`; before, only a Rust tuple could. Its fields go to the
+  elements by name, in any order, and other names than the `Tuple`'s are an error. To a `Tuple`
+  without names they go by position.
+- `LowCardinality::push_value` appends a value of any type; `push_bytes` takes only strings (#4).
+
+### Fixed
+
+- An insert of several `JSON` blocks with more dynamic paths than `max_dynamic_paths` could stop a
+  server before 26.8. The further paths now go to the shared data (#4, #5).
+- A refused row with a `JSON` column could leave values behind that went into the next row (#4).
+- The members of a `Variant`, and the types of a `Dynamic`, that a server orders differently than this
+  crate did were taken for one another, as in `Variant(Tuple(a UInt8), Tuple(table UInt8))` (#5).
+- A push callback that replaces a column with one of another type is an error of the insert; its
+  values were sent as the declared type's (#5).
+- `Int256`, `UInt256` and `Decimal` of more than 38 digits on big-endian machines (#5).
