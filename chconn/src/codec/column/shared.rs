@@ -14,7 +14,8 @@ use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
     ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, GeoKind, IntervalKind, JsonParams,
-    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
+    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse_sent,
+    subsecond_precision,
 };
 use crate::error::{DecodeError, Error};
 
@@ -265,7 +266,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
         }
         0x2c => {
             let name = utf8(r, "custom type name")?;
-            parse(&name).map_err(wire_error)?
+            parse_sent(&name).map_err(wire_error)?
         }
         0x2d => ChType::Bool,
         0x30 => read_json_type(r, depth)?,
@@ -429,10 +430,7 @@ enum Gather {
         dict_len: u32,
         keys: Vec<u32>,
     },
-    /// `to[d]` is binary member `d`'s index in `members`, which are sorted
-    /// by name as the column sorts them.
     Variant {
-        to: Vec<u8>,
         members: Vec<Gather>,
         disc: Vec<u8>,
     },
@@ -518,26 +516,13 @@ impl Gather {
                     keys: Vec::new(),
                 }
             }
-            ChType::Variant(members) => {
-                let mut sorted: Vec<(String, usize)> = members
+            ChType::Variant(members) => Gather::Variant {
+                members: members
                     .iter()
-                    .enumerate()
-                    .map(|(i, m)| (m.to_string(), i))
-                    .collect();
-                sorted.sort();
-                let mut to = vec![0u8; members.len()];
-                for (at, (_, i)) in sorted.iter().enumerate() {
-                    to[*i] = at as u8;
-                }
-                Gather::Variant {
-                    to,
-                    members: sorted
-                        .iter()
-                        .map(|(_, i)| Gather::of(&members[*i], next, budget))
-                        .collect::<Result<_, _>>()?,
-                    disc: Vec::new(),
-                }
-            }
+                    .map(|m| Gather::of(m, next, budget))
+                    .collect::<Result<_, _>>()?,
+                disc: Vec::new(),
+            },
             ChType::Dynamic { max_types } => Gather::Dynamic(Box::new(DynGather {
                 max_types: max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES),
                 depth,
@@ -656,19 +641,19 @@ impl Gather {
                     *dict_len += 1;
                 }
             }
-            Gather::Variant { to, members, disc } => {
+            Gather::Variant { members, disc } => {
                 let d = r.u8()?;
                 if d == 255 {
                     disc.push(d);
                 } else {
-                    let Some(&at) = to.get(usize::from(d)) else {
+                    let n = members.len();
+                    let Some(m) = members.get_mut(usize::from(d)) else {
                         return Err(DecodeError::Corrupt(format!(
-                            "Variant discriminator {d} out of range for {} members",
-                            to.len()
+                            "Variant discriminator {d} out of range for {n} members"
                         )));
                     };
-                    members[usize::from(at)].add(r, budget)?;
-                    disc.push(at);
+                    m.add(r, budget)?;
+                    disc.push(d);
                 }
             }
             Gather::Dynamic(g) => g.add(r, budget)?,
@@ -1325,13 +1310,10 @@ pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
         ChType::Ipv4 => tag(w, 0x28),
         ChType::Ipv6 => tag(w, 0x29),
         ChType::Variant(members) => {
-            // In the server's order, by name, as the column's discriminators.
-            let mut sorted: Vec<(String, &ChType)> =
-                members.iter().map(|m| (m.to_string(), m)).collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            // In the order of the column's discriminators.
             tag(w, 0x2a);
-            put_uvarint(w, sorted.len() as u64);
-            for (_, m) in sorted {
+            put_uvarint(w, members.len() as u64);
+            for m in members {
                 write_type(m, w)?;
             }
         }

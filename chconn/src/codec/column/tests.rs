@@ -5061,3 +5061,69 @@ fn fixed_width_bytes_are_the_servers() {
         check_column(ty, &block, &le[..width]);
     }
 }
+
+/// A type read keeps its members' order and a Dynamic its types' spelling,
+/// which depend on the server's version: 24.8 does not quote `from`.
+#[test]
+fn members_read_keep_the_server_order() {
+    use crate::codec::types::{parse, parse_sent};
+    let sent = "Variant(Tuple(`table` UInt8), Tuple(a UInt8), Tuple(from UInt8))";
+    let newest = "Variant(Tuple(`from` UInt8), Tuple(`table` UInt8), Tuple(a UInt8))";
+    assert_eq!(parse(sent).unwrap().to_string(), newest);
+    assert_eq!(parse(newest).unwrap().to_string(), newest);
+    let ty = parse_sent(sent).unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    // A member by either spelling.
+    for (name, d) in [
+        ("Tuple(a UInt8)", 1),
+        ("Tuple(from UInt8)", 2),
+        ("Tuple(`from` UInt8)", 2),
+        ("Tuple(table UInt8)", 0),
+    ] {
+        v.push(name, one).unwrap();
+        assert_eq!(v.discriminator(v.len() - 1), Some(d), "{name}");
+    }
+    assert!(v.accepts(&ty));
+
+    // Nested has a name of its own there, and sorts after Int8.
+    let header = parse_sent("Variant(Int8, Nested(a UInt8))").unwrap();
+    assert_eq!(
+        header.to_string(),
+        "Variant(Int8, Array(Tuple(a UInt8)))",
+        "in the order sent"
+    );
+
+    let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0, 2, 2];
+    w.extend(wire_str(b"Array(Variant(Int8, Nested(a UInt8)))"));
+    w.extend(wire_str(b"Tuple(from UInt8)"));
+    // Prefixes of the members; one row of each, [Int8 7] and (8).
+    w.extend([0; 16]);
+    let prefix = w.len();
+    w.extend([0, 2]);
+    w.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+    w.push(8);
+    let mut d = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    d.read_prefix(&mut r).unwrap();
+    assert_eq!(r.remaining(), w.len() - prefix);
+    d.read(&mut r, 2).unwrap();
+    assert_eq!(r.remaining(), 0);
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    assert_eq!(bytes(&d), w);
+    assert!(dyn_cell(&d, 0).ends_with("[Int8 7]"), "{}", dyn_cell(&d, 0));
+    // The type read, not one more.
+    d.push("Tuple(`from` UInt8)", one).unwrap();
+    d.push("Tuple(from UInt8)", one).unwrap();
+    assert!(bytes(&d).starts_with(&w[..prefix]));
+}

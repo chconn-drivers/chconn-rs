@@ -67,8 +67,10 @@ pub enum ChType {
     /// and sorts Variant members by that name; [`GeoKind::structure`] is what
     /// it is on the wire.
     Geo(GeoKind),
-    /// `Variant(T1, ...)`, the members sorted by canonical type name in UTF-8
-    /// byte order, as the server keeps them.
+    /// `Variant(T1, ...)`, the members in the server's order: by type name in
+    /// UTF-8 byte order, as the server writes the names, which depends on its
+    /// version. [`parse`] sorts them as the newest servers do; the type of a
+    /// column a server sent keeps the order it came in.
     Variant(Vec<ChType>),
     /// `Dynamic` or `Dynamic(max_types=N)`; `None` is the server default (32),
     /// also for `max_types=32` as written.
@@ -246,6 +248,16 @@ pub(crate) fn fixed_string_width(n: u64) -> Result<usize> {
 /// malformed input is an [`Error::Corrupt`]; types that are not modelled
 /// become [`ChType::Other`].
 pub fn parse(s: &str) -> Result<ChType> {
+    parse_as(s, false)
+}
+
+/// [`parse`] for a type a server wrote: the members of a Variant stay in the
+/// order given, which is that of its discriminators.
+pub(crate) fn parse_sent(s: &str) -> Result<ChType> {
+    parse_as(s, true)
+}
+
+fn parse_as(s: &str, sent: bool) -> Result<ChType> {
     if s.len() > MAX_LEN {
         return Err(Error::Limit {
             what: "type string length",
@@ -253,7 +265,11 @@ pub fn parse(s: &str) -> Result<ChType> {
             max: MAX_LEN as u64,
         });
     }
-    let mut p = Parser { src: s, pos: 0 };
+    let mut p = Parser {
+        src: s,
+        pos: 0,
+        sent,
+    };
     let t = p.ty(1)?;
     p.ws();
     if p.pos < s.len() {
@@ -265,6 +281,8 @@ pub fn parse(s: &str) -> Result<ChType> {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    /// See [`parse_sent`].
+    sent: bool,
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -632,9 +650,13 @@ impl<'a> Parser<'a> {
                 "Variant has more than {MAX_VARIANT_MEMBERS} members"
             )));
         }
-        members.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some(w) = members.windows(2).find(|w| w[0].0 == w[1].0) {
-            return Err(self.fail(&format!("Variant has {} twice", w[0].0)));
+        let mut names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+            return Err(self.fail(&format!("Variant has {} twice", w[0])));
+        }
+        if !self.sent {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
         }
         Ok(ChType::Variant(
             members.into_iter().map(|(_, t)| t).collect(),
@@ -867,11 +889,21 @@ impl fmt::Display for Quoted<'_> {
     }
 }
 
-/// How a JSON path is written: bare when it is an identifier, otherwise
+/// Whether the newest servers write a name without quotes: an identifier, but
+/// for some words. Older ones quote fewer of them.
+fn is_plain(name: &str) -> bool {
+    const QUOTED: [&str; 7] = [
+        "all", "distinct", "from", "null", "select", "table", "values",
+    ];
+    name.bytes().next().is_some_and(is_ident_start)
+        && name.bytes().all(is_ident_part)
+        && !QUOTED.iter().any(|w| name.eq_ignore_ascii_case(w))
+}
+
+/// How a JSON path is written: bare when it is plain, otherwise
 /// back-quoted. A typed path that reads as the SKIP keyword is quoted too.
 fn path_quote(path: &str, typed: bool) -> Option<char> {
-    let plain = path.bytes().next().is_some_and(is_ident_start) && path.bytes().all(is_ident_part);
-    if plain && !(typed && path.eq_ignore_ascii_case("SKIP")) {
+    if is_plain(path) && !(typed && path.eq_ignore_ascii_case("SKIP")) {
         None
     } else {
         Some('`')
@@ -969,9 +1001,7 @@ impl fmt::Display for ChType {
                 f.write_str("Tuple(")?;
                 list(f, v, |f, (n, t)| {
                     if let Some(n) = n {
-                        let plain = n.bytes().next().is_some_and(is_ident_start)
-                            && n.bytes().all(is_ident_part);
-                        if plain {
+                        if is_plain(n) {
                             f.write_str(n)?;
                         } else {
                             quote(n, '`', f)?;
@@ -1561,5 +1591,21 @@ mod tests {
             parse("Nested(a String)").unwrap().to_string(),
             "Array(Tuple(a String))"
         );
+    }
+
+    /// The spelling of 26.8; 24.8 leaves out some of the quotes.
+    #[test]
+    fn reserved_names_are_quoted() {
+        for t in [
+            "Tuple(`all` UInt8, `ALL` UInt8, `distinct` UInt8, `from` UInt8, `null` UInt8, \
+             `select` UInt8, `table` UInt8, `Values` UInt8, array UInt8, where UInt8, tables UInt8)",
+            "JSON(`from` UInt8, `skip` UInt8, `values` UInt8, SKIP b, SKIP `select`, SKIP `table`)",
+        ] {
+            assert_eq!(parse(t).unwrap().to_string(), t);
+            assert_eq!(
+                parse(&t.replace("`table`", "table")).unwrap().to_string(),
+                t
+            );
+        }
     }
 }

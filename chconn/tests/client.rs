@@ -2158,3 +2158,155 @@ async fn settle_after_dropped_insert() {
         .await
         .unwrap();
 }
+
+/// A Variant's members stay in the server's order, which follows the names as
+/// that server writes them: some plain Tuple names in quotes (which ones
+/// depends on the version), and `Nested` as itself.
+#[tokio::test]
+async fn variant_members_keep_the_server_order() {
+    use chconn::codec::column::{DynValue, decode_shared};
+    use chconn::codec::types::{ChType, parse};
+    /// Row `i` of `col`, a Variant or an Array of one: its member's type and
+    /// value, a UInt8 alone or in a Tuple or Nested.
+    fn member(ty: &ChType, col: &AnyColumn, i: usize) -> (ChType, u8) {
+        match (ty, col) {
+            (ChType::Array(ty), AnyColumn::Array(a)) => member(ty, a.inner(), a.range(i).start),
+            (ChType::Variant(types), AnyColumn::Variant(v)) => {
+                let d = v.discriminator(i).unwrap();
+                let mut col = v.variant(d);
+                let mut i = v.offset(i);
+                loop {
+                    match col {
+                        AnyColumn::Array(a) => (i, col) = (a.range(i).start, a.inner()),
+                        AnyColumn::Tuple(t) => col = &t.columns()[0],
+                        AnyColumn::U8(n) => return (types[usize::from(d)].clone(), n.values()[i]),
+                        c => panic!("member {c:?}"),
+                    }
+                }
+            }
+            (t, c) => panic!("{t}: {c:?}"),
+        }
+    }
+    fn push(c: &mut AnyColumn, x: u8) {
+        match c {
+            AnyColumn::Array(a) => _ = a.push_with(|c| push(c, x)),
+            AnyColumn::Tuple(t) => push(&mut t.columns_mut()[0], x),
+            AnyColumn::U8(n) => n.push(x),
+            c => panic!("member {c:?}"),
+        }
+    }
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    conn.exec("SET allow_suspicious_variant_types = 1")
+        .await
+        .unwrap();
+    // Not every version has these.
+    for name in ["variant", "dynamic"] {
+        let _ = conn
+            .exec(&format!("SET allow_experimental_{name}_type = 1"))
+            .await;
+    }
+    let cases: [&[&str]; 3] = [
+        &["Tuple(a UInt8)", "Tuple(`table` UInt8)"],
+        &[
+            "Tuple(z UInt8)",
+            "Tuple(`from` UInt8)",
+            "Tuple(`Values` UInt8)",
+            "Tuple(Z UInt8)",
+            "Tuple(`all` UInt8)",
+        ],
+        &["Nested(a UInt8)", "UInt8", "Tuple(`distinct` UInt8)"],
+    ];
+    for members in cases {
+        let variant = format!("Variant({})", members.join(", "));
+        conn.exec("DROP TABLE IF EXISTS chconn_test_member_order")
+            .await
+            .unwrap();
+        conn.exec(&format!(
+            "CREATE TABLE chconn_test_member_order (id UInt8, v {variant}) ENGINE = Memory"
+        ))
+        .await
+        .unwrap();
+        for (i, m) in members.iter().enumerate() {
+            // 24.8 puts a constant in the wrong member.
+            let value = match m {
+                m if m.starts_with("Nested") => format!("[tuple(materialize({i}))]"),
+                m if m.starts_with("Tuple") => format!("tuple(materialize({i}))"),
+                _ => i.to_string(),
+            };
+            conn.exec(&format!(
+                "INSERT INTO chconn_test_member_order \
+                 SELECT {i}, CAST(CAST({value}, '{m}'), '{variant}')"
+            ))
+            .await
+            .unwrap();
+        }
+        // Back in through the client, by the members' names.
+        let mut ins = conn
+            .query("INSERT INTO chconn_test_member_order")
+            .insert()
+            .await
+            .unwrap();
+        let mut cols: Vec<AnyColumn> = ins
+            .schema()
+            .iter()
+            .map(|h| AnyColumn::for_type(&h.ty).unwrap())
+            .collect();
+        let [AnyColumn::U8(id), AnyColumn::Variant(v)] = &mut cols[..] else {
+            panic!("{cols:?}")
+        };
+        for (i, m) in (0u8..).zip(members) {
+            id.push(100 + i);
+            v.push(&parse(m).unwrap().to_string(), |c| {
+                push(c, i);
+                Ok(())
+            })
+            .unwrap();
+        }
+        ins.write(&cols).await.unwrap();
+        ins.finish().await.unwrap();
+
+        let sql = "SELECT v, [v], toString(variantType(v)), CAST([v], 'Dynamic'), \
+                   CAST([v], 'Dynamic(max_types=0)') \
+                   FROM chconn_test_member_order ORDER BY id SETTINGS max_threads = 1";
+        let mut sel = conn.query(sql).select_any().await.unwrap();
+        let mut row = 0;
+        while sel.next().await.unwrap() {
+            let schema = sel.schema().unwrap().to_vec();
+            let cols = sel.columns();
+            for i in 0..cols[0].len() {
+                let want = (
+                    parse(members[row % members.len()]).unwrap(),
+                    (row % members.len()) as u8,
+                );
+                let AnyColumn::Str(server) = &cols[2] else {
+                    panic!("{:?}", cols[2])
+                };
+                let server = parse(server.get_str(i).unwrap()).unwrap();
+                assert_eq!(server, want.0, "{variant}, row {row}");
+                assert_eq!(member(&schema[0].ty, &cols[0], i), want, "{variant}");
+                assert_eq!(member(&schema[1].ty, &cols[1], i), want, "{variant}");
+                for c in &cols[3..] {
+                    let AnyColumn::Dynamic(d) = c else {
+                        panic!("{c:?}")
+                    };
+                    let got = match d.get(i) {
+                        DynValue::Typed { ty, col, row } => member(ty, col, row),
+                        DynValue::Shared(b) => {
+                            let (ty, col) = decode_shared(b).unwrap();
+                            member(&ty, &col, 0)
+                        }
+                        v => panic!("{v:?}"),
+                    };
+                    assert_eq!(got, want, "{variant} in a Dynamic");
+                }
+                row += 1;
+            }
+        }
+        assert_eq!(row, 2 * members.len());
+    }
+    conn.exec("DROP TABLE chconn_test_member_order")
+        .await
+        .unwrap();
+}

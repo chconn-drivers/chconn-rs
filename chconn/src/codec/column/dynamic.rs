@@ -13,7 +13,9 @@ use super::variant::push_one;
 use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse};
+use crate::codec::types::{
+    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse, parse_sent,
+};
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -128,7 +130,13 @@ impl Dynamic {
         }
         let ty = value_type(type_name)?;
         let name = ty.to_string();
-        if let Some(d) = self.member(&name) {
+        // A server may write the type with fewer quotes, or more.
+        let bare = |n: &str| n.replace('`', "");
+        let types = self.variant.types().iter();
+        let same = types
+            .zip(self.variant.names())
+            .position(|(t, n)| t.as_ref() == Some(&ty) && bare(n) == bare(&name));
+        if let Some(d) = same {
             return self.variant.push_at(d, f);
         }
         let full = self.added.len() > MAX_DYNAMIC_TYPES as usize;
@@ -266,7 +274,7 @@ impl Column for Dynamic {
             vec![(SHARED.into(), None, AnyColumn::Str(Default::default()))];
         for _ in 0..n {
             let name = type_name(r)?;
-            let ty = parse(name).map_err(wire_error)?;
+            let ty = parse_sent(name).map_err(wire_error)?;
             let col = AnyColumn::for_type(&ty).map_err(wire_error)?;
             members.push((name.into(), Some(ty), col));
         }

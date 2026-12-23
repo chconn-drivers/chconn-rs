@@ -3,7 +3,7 @@
 use super::column::kinds::{Budget, Kinds, KindsState, MAX_ROWS, read_kinds, read_rows};
 use super::column::{AnyColumn, Column, ColumnSet, StrLayout};
 use super::reader::Reader;
-use super::types::{ChType, parse};
+use super::types::{ChType, parse_sent};
 use super::write::{put_i32, put_string, put_u8, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -383,7 +383,7 @@ fn decode_column(
         match &parsed {
             Some(t) => Ok(t.clone()),
             None => {
-                let t = parse(type_name).map_err(wire_error)?;
+                let t = parse_sent(type_name).map_err(wire_error)?;
                 parsed = Some(t.clone());
                 Ok(t)
             }
