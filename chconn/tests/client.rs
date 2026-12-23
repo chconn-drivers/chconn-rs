@@ -1937,7 +1937,7 @@ async fn json_roundtrip() {
         ("JSON(a.b UInt32)", 0),
         ("JSON(max_dynamic_paths=1, a.b UInt32)", 1),
     ] {
-        let mut sel = exp(
+        let sel = exp(
             conn.query(&format!(
                 "SELECT j2, CAST(dynamicType(j2.arr) AS String) \
                  FROM (SELECT id, j::{ty} AS j2 FROM chconn_test_json) ORDER BY id"
@@ -1945,8 +1945,12 @@ async fn json_roundtrip() {
             known,
         )
         .select_any()
-        .await
-        .unwrap();
+        .await;
+        let mut sel = match sel {
+            // 24.8 casts only a String to JSON.
+            Err(Error::Server(e)) if min_shared > 0 && e.code == 53 => continue,
+            r => r.unwrap(),
+        };
         assert!(sel.next().await.unwrap());
         let AnyColumn::Json(j) = &sel.columns()[0] else {
             panic!("j: {:?}", sel.columns()[0])
@@ -1992,6 +1996,8 @@ async fn shared_decimal_tag_follows_its_precision() {
     let Some(mut conn) = connect().await else {
         return;
     };
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_dynamic_type = 1").await;
     for (p, tag) in [
         (2, 0x19),
         (9, 0x19),
@@ -2013,9 +2019,12 @@ async fn shared_decimal_tag_follows_its_precision() {
         let DynValue::Shared(b) = d.get(0) else {
             panic!("{sql}: not a shared value")
         };
-        assert_eq!((b[0], b[1], b[2]), (tag, p, 2), "{sql}");
+        assert_eq!((b[0], b[2]), (tag, 2), "{sql}");
+        // 24.8 gives the most digits of the size.
+        let most = [9, 18, 38, 76][usize::from(tag - 0x19)];
+        assert!(b[1] == p || b[1] == most, "{sql}: {}", b[1]);
         let (t, col) = decode_shared(b).unwrap();
-        assert_eq!(t, ChType::Decimal(p, 2), "{sql}");
+        assert_eq!(t, ChType::Decimal(b[1], 2), "{sql}");
         let v = match &col {
             AnyColumn::I32(n) => i128::from(n.values()[0]),
             AnyColumn::I64(n) => i128::from(n.values()[0]),
