@@ -29,6 +29,7 @@ pub use shared::decode_shared;
 #[cfg(test)]
 pub(crate) use string::SCANNED;
 pub use string::{FixedStr, Str};
+pub(crate) use tuple::{Order, by_name};
 pub use tuple::{Tuple, TupleColumns};
 pub use uuid::Uuid;
 pub use variant::Variant;

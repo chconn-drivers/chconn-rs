@@ -142,6 +142,19 @@ cover every column the INSERT takes; when the table has more, list the struct's 
 of up to 65,536 rows or 16 MiB; `with_limits` changes that. For a row type that borrows nothing,
 `RowCursor::into_stream` gives a `Stream` of rows.
 
+A field that is itself a struct reads and writes a `Tuple`, at any depth (in an `Array`, `Nested`,
+`Map`, `Nullable`, and so on). When the elements have the names of the struct's fields (after serde
+renames), they match by name, in any order. A `Tuple` without names matches by position, as Rust
+tuples always do. With other names, a `Tuple` is read by position, unless a name of both is then at
+another position, which is an error; an insert of such a struct is always an error.
+
+In an enum that is `untagged` or has a `tag`, and in a field with `#[serde(flatten)]`, serde itself
+takes a `Tuple` with names as a map: a struct there reads it only by name, and a Rust tuple does not
+read it. Elements that the struct has no field for are then ignored, and an `Option` field without an
+element is `None`. So an `untagged` enum can take a variant with fewer fields than the `Tuple` has
+elements: put the variant with more fields first, or give the structs
+`#[serde(deny_unknown_fields)]`.
+
 ## Queries
 
 Every way of running a query starts from `conn.query(sql)`, which also takes:

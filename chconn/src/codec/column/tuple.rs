@@ -1,6 +1,9 @@
 //! `Tuple(A, B, …)`: on the wire each element's prefix in order, then each
 //! element's data, one whole column after another.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_values};
 use super::{AnyColumn, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
@@ -78,6 +81,9 @@ impl TupleColumns for Vec<AnyColumn> {
 /// Append to the elements through [`columns_mut`](Self::columns_mut); a row is
 /// complete only once every element has it. Every element must end up the same
 /// length: an insert of a tuple whose elements differ is [`Error::Usage`](crate::Error::Usage).
+///
+/// The elements are the server's by position, whatever their names: only a
+/// struct in a [`Row`](crate::Row) goes by name.
 #[derive(Debug, Clone, Default)]
 pub struct Tuple<S: TupleColumns> {
     columns: S,
@@ -85,6 +91,61 @@ pub struct Tuple<S: TupleColumns> {
     /// where a read of it that ran out of input stopped. Empty when no
     /// element is sparse.
     sparse: Vec<(bool, SparseState)>,
+    /// The elements' names and types; empty when they have no names.
+    names: Vec<String>,
+    types: Vec<ChType>,
+    /// The first struct to read this column, by its fields, and how.
+    read_as: OnceLock<(Fields, Order<Box<[usize]>>)>,
+    /// The fields of the struct last written, each with its element.
+    written: Vec<(&'static str, usize)>,
+}
+
+/// A struct's field names, as serde gives them.
+type Fields = &'static [&'static str];
+
+/// Which element each field of a struct reads.
+#[derive(Debug, Clone)]
+pub(crate) enum Order<T> {
+    /// Field `i` reads element `i`.
+    Position,
+    /// Field `i` reads element `.0[i]`.
+    Names(T),
+    /// Field `.0` has the name of an element at another position, but the
+    /// names are not all the same: neither rule is safe.
+    Moved(usize),
+}
+
+impl Order<Vec<usize>> {
+    /// For a struct of as many `fields` as there are `names`; a Tuple
+    /// without names has none.
+    pub(crate) fn of(names: &[String], fields: Fields) -> Self {
+        match by_name(names, fields) {
+            Some(order) if order.is_sorted() => Order::Position,
+            Some(order) => Order::Names(order),
+            None => {
+                let moved = |(i, f): (usize, &&str)| names.iter().position(|n| n == f) != Some(i);
+                let known = |(_, f): &(usize, &&str)| names.iter().any(|n| n == *f);
+                match fields.iter().enumerate().filter(known).find(|&x| moved(x)) {
+                    Some((i, _)) => Order::Moved(i),
+                    None => Order::Position,
+                }
+            }
+        }
+    }
+}
+
+/// The element of `names` for each of `fields`, when the names of both are
+/// the same.
+pub(crate) fn by_name(names: &[impl AsRef<str>], fields: &[impl AsRef<str>]) -> Option<Vec<usize>> {
+    if names.len() != fields.len() {
+        return None;
+    }
+    let mut free = vec![true; names.len()];
+    let find = |f: &str| names.iter().position(|n| n.as_ref() == f);
+    fields
+        .iter()
+        .map(|f| find(f.as_ref()).filter(|&i| std::mem::replace(&mut free[i], false)))
+        .collect()
 }
 
 impl<S: TupleColumns> Tuple<S> {
@@ -92,6 +153,10 @@ impl<S: TupleColumns> Tuple<S> {
         Self {
             columns,
             sparse: Vec::new(),
+            names: Vec::new(),
+            types: Vec::new(),
+            read_as: OnceLock::new(),
+            written: Vec::new(),
         }
     }
 
@@ -120,6 +185,91 @@ impl<S: TupleColumns> Tuple<S> {
             }
         }
         Ok(())
+    }
+}
+
+impl Tuple<Vec<AnyColumn>> {
+    /// The column of a Tuple of `elems`.
+    pub(super) fn for_elements(elems: &[(Option<String>, ChType)]) -> Result<Self, Error> {
+        let columns = elems.iter().map(|(_, t)| AnyColumn::for_type(t));
+        let mut c = Self::new(columns.collect::<Result<_, _>>()?);
+        if elems.iter().all(|(n, _)| n.is_some()) {
+            c.names = elems.iter().filter_map(|(n, _)| n.clone()).collect();
+            c.types = elems.iter().map(|(_, t)| t.clone()).collect();
+        }
+        Ok(c)
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The type of a Tuple with names.
+    #[cold]
+    pub(crate) fn named_type(&self) -> ChType {
+        let names = self.names.iter().cloned().map(Some);
+        ChType::Tuple(names.zip(self.types.iter().cloned()).collect())
+    }
+
+    /// The element each of a struct's `fields` (as many as elements) reads.
+    #[inline]
+    pub(crate) fn order(&self, fields: Fields) -> Order<Cow<'_, [usize]>> {
+        if self.names.is_empty() {
+            return Order::Position;
+        }
+        let (found, order) = self.read_as.get_or_init(|| {
+            let order = match Order::of(&self.names, fields) {
+                Order::Position => Order::Position,
+                Order::Names(o) => Order::Names(o.into_boxed_slice()),
+                Order::Moved(i) => Order::Moved(i),
+            };
+            (fields, order)
+        });
+        if std::ptr::eq(*found, fields) || *found == fields {
+            return match order {
+                Order::Position => Order::Position,
+                Order::Names(o) => Order::Names(Cow::Borrowed(o)),
+                Order::Moved(i) => Order::Moved(*i),
+            };
+        }
+        // A second struct that reads the same column: only the first one is
+        // kept, so this is worked out for each row.
+        match Order::of(&self.names, fields) {
+            Order::Position => Order::Position,
+            Order::Names(o) => Order::Names(Cow::Owned(o)),
+            Order::Moved(i) => Order::Moved(i),
+        }
+    }
+
+    /// The element that field `pos`, named `name`, of a struct goes to:
+    /// `None` when there is none, or it has a value for row `row` already.
+    #[inline]
+    pub(crate) fn field(
+        &mut self,
+        pos: usize,
+        name: &'static str,
+        row: usize,
+    ) -> Option<&mut AnyColumn> {
+        let i = match self.written.get(pos) {
+            Some(&(n, i)) if std::ptr::eq(n, name) => i,
+            _ => self.find_field(pos, name, row)?,
+        };
+        Some(&mut self.columns[i])
+    }
+
+    /// [`field`](Self::field) for another struct than the last one.
+    #[cold]
+    fn find_field(&mut self, pos: usize, name: &'static str, row: usize) -> Option<usize> {
+        self.written.truncate(pos);
+        let i = match self.names.is_empty() {
+            true => pos,
+            false => self.names.iter().position(|n| n == name)?,
+        };
+        if self.columns.get(i)?.len() != row {
+            return None;
+        }
+        self.written.push((name, i));
+        Some(i)
     }
 }
 

@@ -92,12 +92,7 @@ impl AnyColumn {
             T::Array(i) => Self::Array(Box::new(Array::new(Self::for_type(i)?))),
             T::Map(k, v) => Self::Map(Box::new(Map::new(Self::for_type(k)?, Self::for_type(v)?))),
             T::Tuple(elems) if elems.is_empty() => return Err(Error::Unsupported(t.to_string())),
-            T::Tuple(elems) => Self::Tuple(Box::new(Tuple::new(
-                elems
-                    .iter()
-                    .map(|(_, e)| Self::for_type(e))
-                    .collect::<Result<_, _>>()?,
-            ))),
+            T::Tuple(elems) => Self::Tuple(Box::new(Tuple::for_elements(elems)?)),
             T::Geo(k) => Self::for_type(&k.structure())?,
             T::Variant(members) => Self::Variant(Box::new(Variant::new(members)?)),
             T::Dynamic { max_types } => Self::Dynamic(Box::new(Dynamic::new(*max_types))),

@@ -1750,6 +1750,142 @@ async fn tuple_rows_roundtrip() {
     assert_eq!(schema_column(&e), "t", "{e:?}");
 }
 
+/// Structs whose fields are in another order than the Tuple's elements, as
+/// the server sees them.
+#[tokio::test]
+async fn structs_match_tuple_names() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct Ab {
+        a: i32,
+        #[serde(rename = "bee")]
+        b: String,
+    }
+    #[derive(Row, Serialize, Deserialize, Debug, PartialEq)]
+    struct T {
+        id: u64,
+        t: Ab,
+        l: Vec<Ab>,
+        m: std::collections::BTreeMap<String, Ab>,
+        o: Outer,
+        u: Ab,
+    }
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Outer {
+        x: Ab,
+        y: u8,
+    }
+    let ab = |a: i32| Ab {
+        a,
+        b: format!("b{a}"),
+    };
+    let rows: Vec<T> = (0..3)
+        .map(|i| T {
+            id: i,
+            t: ab(1),
+            l: vec![ab(2), ab(3)],
+            m: [("k".to_string(), ab(4))].into(),
+            o: Outer { x: ab(5), y: 6 },
+            u: ab(7),
+        })
+        .collect();
+    let named = "Tuple(bee String, a Int32)";
+    let table = "row_tuple_names";
+    let columns = format!(
+        "id UInt64, t {named}, l Array({named}), m Map(String, {named}), \
+         o Tuple(y UInt8, x {named}), u Tuple(Int32, String)"
+    );
+    create(&mut conn, table, &columns).await;
+    insert_all(&mut conn, table, &rows).await;
+    assert_eq!(fetch_all::<T>(&mut conn, table).await, rows);
+
+    #[derive(Row, Deserialize)]
+    struct S {
+        s: String,
+    }
+    let mut cur = conn
+        .query(
+            "SELECT toString((t.a, t.bee, l.a, l.bee, m['k'].a, o.x.a, o.x.bee, o.y, u.1)) AS s \
+             FROM row_tuple_names LIMIT 1",
+        )
+        .fetch::<S>()
+        .await
+        .unwrap();
+    let s = cur.next().await.unwrap().unwrap().s;
+    assert_eq!(s, "(1,'b1',[2,3],['b2','b3'],4,5,'b5',6,7)");
+    drop(cur);
+
+    // A refused row leaves nothing of itself among the others.
+    #[derive(Row, Serialize)]
+    struct L {
+        id: u64,
+        l: Vec<Skipped>,
+    }
+    #[derive(Serialize)]
+    struct Skipped {
+        a: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bee: Option<String>,
+    }
+    let l = |id, last: Option<&str>| L {
+        id,
+        l: [Some("x"), last]
+            .map(|bee| Skipped {
+                a: 1,
+                bee: bee.map(Into::into),
+            })
+            .into(),
+    };
+    let mut ins = conn
+        .query(&format!("INSERT INTO {table} (id, l)"))
+        .insert_rows::<L>()
+        .await
+        .unwrap();
+    ins.write(&l(100, Some("y"))).await.unwrap();
+    let e = ins.write(&l(101, None)).await.unwrap_err();
+    assert!(e.to_string().contains("missing: bee"), "{e}");
+    ins.write(&l(102, Some("z"))).await.unwrap();
+    assert_eq!(ins.end().await.unwrap(), 2);
+    let mut cur = conn
+        .query(&format!(
+            "SELECT toString(groupArray((id, l.bee))) AS s \
+             FROM (SELECT * FROM {table} WHERE id >= 100 ORDER BY id)"
+        ))
+        .fetch::<S>()
+        .await
+        .unwrap();
+    let s = cur.next().await.unwrap().unwrap().s;
+    assert_eq!(s, "[(100,['x','y']),(102,['x','z'])]");
+    drop(cur);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+
+    // The Tuples of a Dynamic, and of a JSON's typed path.
+    #[derive(Row, Deserialize)]
+    struct D {
+        d: Ab,
+        j: std::collections::BTreeMap<String, Ab>,
+    }
+    let v = format!("CAST(('x', 1), '{named}')");
+    let mut cur = conn
+        .query(&format!(
+            "SELECT {v}::Dynamic AS d, \
+             CAST('{{\"p\": {{\"a\": 1, \"bee\": \"x\"}}}}', 'JSON(p {named})') AS j"
+        ))
+        .setting("allow_experimental_json_type", 1)
+        .setting("allow_experimental_dynamic_type", 1)
+        .fetch::<D>()
+        .await
+        .unwrap();
+    let row = cur.next().await.unwrap().unwrap();
+    let want = Ab {
+        a: 1,
+        b: "x".into(),
+    };
+    assert_eq!((&row.d, &row.j["p"]), (&want, &want));
+}
+
 #[tokio::test]
 async fn map_rows_roundtrip() {
     use std::collections::{BTreeMap, HashMap};
