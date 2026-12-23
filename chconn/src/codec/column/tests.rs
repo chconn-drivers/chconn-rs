@@ -5799,3 +5799,18 @@ fn dynamic_push_finds_a_type_with_a_field_named_nested() {
             .is_err()
     );
 }
+
+/// A push into a Variant takes a name that only reads as one given by hand.
+#[test]
+fn variant_push_takes_a_name_no_server_writes() {
+    let ty = crate::codec::types::parse("Variant(JSON(`skip` UInt8, SKIP UInt8))").unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    v.push("JSON(skip UInt8, `skip` UInt8)", |c| {
+        c.push_default();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(v.discriminator(0), Some(0));
+}

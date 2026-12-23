@@ -85,9 +85,9 @@ impl Variant {
             let find = |f: &dyn Fn(&ChType) -> bool| {
                 self.types.iter().position(|t| t.as_ref().is_some_and(f))
             };
-            let sent = parse_sent(type_name).ok()?;
+            let sent = parse_sent(type_name).ok();
             let ty = parse(type_name).ok()?;
-            find(&|t| *t == sent)
+            sent.and_then(|sent| find(&|t| *t == sent))
                 .or_else(|| find(&|t| *t == ty))
                 // The server may have a nested Variant's members in another order.
                 .or_else(|| find(&|t| parse(&t.to_string()).is_ok_and(|t| t == ty)))
