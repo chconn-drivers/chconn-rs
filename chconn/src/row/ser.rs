@@ -1903,20 +1903,25 @@ pub(crate) fn append_row<T: ?Sized + Serialize>(
     scratch: &mut Vec<u8>,
     rows: usize,
 ) -> Result<(), Error> {
+    /// Truncates the columns when dropped, also when the row panics.
+    struct Rollback<'a>(&'a mut [AnyColumn], usize);
+    impl Drop for Rollback<'_> {
+        fn drop(&mut self) {
+            self.0.iter_mut().for_each(|c| c.truncate(self.1));
+        }
+    }
     let mut pos = 0;
-    let r = row.serialize(RowSer {
-        cols,
+    let cols = Rollback(cols, rows);
+    row.serialize(RowSer {
+        cols: &mut *cols.0,
         map,
         schema,
         scratch,
         pos: &mut pos,
-    });
-    r.map_err(|e| {
-        for c in cols.iter_mut() {
-            c.truncate(rows);
-        }
-        e.into_error(pos, map, schema)
     })
+    .map_err(|e| e.into_error(pos, map, schema))?;
+    std::mem::forget(cols);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2297,6 +2302,37 @@ mod tests {
         b.append(&V { n: None }).unwrap();
         assert!(b.append(&V { n: Some(1) }).is_err());
         assert_eq!(b.cols[0].len(), 1);
+    }
+
+    /// A row whose `Serialize` panics leaves nothing, as one that fails.
+    #[test]
+    fn a_row_that_panics_is_rolled_back() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        struct Panics;
+        impl Serialize for Panics {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("refused")
+            }
+        }
+        #[derive(Serialize)]
+        struct R<T> {
+            s: &'static str,
+            a: (u32, T),
+        }
+        let cols = [("s", "String"), ("a", "Array(UInt32)")];
+        let (mut got, mut want) = (Block::new(&cols), Block::new(&cols));
+        for b in [&mut got, &mut want] {
+            b.append(&R { s: "x", a: (1, 2) }).unwrap();
+        }
+        let bad = R {
+            s: "bad",
+            a: (66, Panics),
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| got.append(&bad))).is_err());
+        for b in [&mut got, &mut want] {
+            b.append(&R { s: "y", a: (3, 4) }).unwrap();
+        }
+        assert_eq!(got.encoded(), want.encoded());
     }
 
     #[test]

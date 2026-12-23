@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::kinds::{Budget, Pick, refund_runs, take_ranges};
+use super::kinds::{Budget, Pick, Rollback, refund_runs, take_ranges};
 use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -38,7 +38,12 @@ impl<C: Column> Array<C> {
     /// many it pushed.
     pub fn push_with(&mut self, f: impl FnOnce(&mut C)) -> usize {
         let before = self.inner.len();
-        f(&mut self.inner);
+        let elements = Rollback {
+            col: &mut self.inner,
+            rows: before,
+        };
+        f(elements.col);
+        std::mem::forget(elements);
         self.ends.push(self.inner.len() as u64);
         self.inner.len() - before
     }

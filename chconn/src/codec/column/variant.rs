@@ -3,7 +3,7 @@
 //! otherwise the index of the member holding the row), then each member's
 //! rows as a column of its own.
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -100,26 +100,33 @@ impl Variant {
         d: usize,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let type_name = &self.names[d];
-        let col = &mut self.variants[d];
-        let before = col.len();
-        let offset = u32::try_from(before)
-            .map_err(|_| Error::Usage("a Variant member holds at most 2^32 rows".into()))?;
-        if let Err(e) = f(col) {
-            col.truncate(before);
-            return Err(e);
-        }
-        let after = col.len();
-        if after != before + 1 {
-            col.truncate(before);
-            return Err(Error::Usage(format!(
-                "a Variant row of {type_name} must push 1 value; \
-                 the member went from {before} to {after}"
-            )));
-        }
+        let offset = push_one(&self.names[d], &mut self.variants[d], f)?;
         self.discriminators.push(d as u8);
         self.offsets.push(offset);
         Ok(())
+    }
+
+    /// [`push`](Self::push) to a new member, added at its place by name; the
+    /// rows of the members after it keep their values. Returns its index.
+    pub(crate) fn push_new(
+        &mut self,
+        name: String,
+        ty: ChType,
+        mut col: AnyColumn,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let offset = push_one(&name, &mut col, f)?;
+        let d = self.names.partition_point(|n| *n < name);
+        let at = d as u8;
+        for x in &mut self.discriminators {
+            *x += u8::from(*x != NULL && *x >= at);
+        }
+        self.names.insert(d, name);
+        self.types.insert(d, Some(ty));
+        self.variants.insert(d, col);
+        self.discriminators.push(at);
+        self.offsets.push(offset);
+        Ok(d)
     }
 
     /// Appends a NULL row.
@@ -165,20 +172,6 @@ impl Variant {
         &self.types
     }
 
-    /// Adds an empty member at its place by name and returns its index; the
-    /// rows of the members after it keep their values.
-    pub(crate) fn insert_member(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
-        let d = self.names.partition_point(|n| *n < name);
-        let at = d as u8;
-        for x in &mut self.discriminators {
-            *x += u8::from(*x != NULL && *x >= at);
-        }
-        self.names.insert(d, name);
-        self.types.insert(d, Some(ty));
-        self.variants.insert(d, col);
-        d
-    }
-
     /// Drops the members for which `keep` is false; they must hold no rows.
     pub(crate) fn retain_members(&mut self, keep: &[bool]) {
         debug_assert_eq!(keep.len(), self.variants.len());
@@ -206,6 +199,30 @@ impl Variant {
         }
         counts
     }
+}
+
+/// Pushes the one value of `f` to `col`, the member of type `type_name`, and
+/// returns its row there. The member is rolled back when `f` fails, panics
+/// or pushes some other number of values.
+fn push_one(
+    type_name: &str,
+    col: &mut AnyColumn,
+    f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+) -> Result<u32, Error> {
+    let before = col.len();
+    let offset = u32::try_from(before)
+        .map_err(|_| Error::Usage("a Variant member holds at most 2^32 rows".into()))?;
+    let member = Rollback { col, rows: before };
+    f(member.col)?;
+    let after = member.col.len();
+    if after != before + 1 {
+        return Err(Error::Usage(format!(
+            "a Variant row of {type_name} must push 1 value; \
+             the member went from {before} to {after}"
+        )));
+    }
+    std::mem::forget(member);
+    Ok(offset)
 }
 
 #[allow(private_interfaces)]

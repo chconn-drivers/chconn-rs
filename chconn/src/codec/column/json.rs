@@ -9,7 +9,7 @@
 //! the typed paths' prefixes, the dynamic paths' prefixes and the shared
 //! data's. The data follows in the same order.
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
 use super::shared::{SharedWriter, write_type, write_value};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
@@ -173,28 +173,19 @@ impl Json {
             typed_seen: vec![false; self.typed.len()],
             shared: Vec::new(),
             json: self,
+            old,
+            whole: false,
         };
-        let res = f(&mut row);
-        let JsonRow {
-            typed_seen,
-            mut shared,
-            ..
-        } = row;
-        let res = res.and_then(|()| {
-            // The server keeps a row's shared data sorted by path.
-            shared.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            match shared.windows(2).find(|w| w[0].0 == w[1].0) {
-                Some(w) => Err(Error::Usage(format!("JSON path {} is given twice", w[0].0))),
-                None => Ok(()),
-            }
-        });
-        if let Err(e) = res {
-            self.truncate(rows);
-            if let Some(old) = old {
-                self.dynamic = old;
-            }
-            return Err(e);
+        f(&mut row)?;
+        // The server keeps a row's shared data sorted by path.
+        row.shared.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if let Some(w) = row.shared.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(Error::Usage(format!("JSON path {} is given twice", w[0].0)));
         }
+        row.whole = true;
+        let typed_seen = std::mem::take(&mut row.typed_seen);
+        let shared = std::mem::take(&mut row.shared);
+        drop(row);
         for (c, seen) in self.typed.iter_mut().zip(typed_seen) {
             if !seen {
                 c.push_default();
@@ -290,6 +281,22 @@ pub struct JsonRow<'a> {
     /// The row's paths past the dynamic ones, each with its binary type
     /// and value.
     shared: Vec<(String, Vec<u8>)>,
+    /// The dynamic paths of the block before, when this row starts one.
+    old: Option<Vec<DynPath>>,
+    /// Whether the column keeps the row.
+    whole: bool,
+}
+
+/// Rolls back a row that failed, or whose push panicked.
+impl Drop for JsonRow<'_> {
+    fn drop(&mut self) {
+        if !self.whole {
+            self.json.truncate(self.rows);
+            if let Some(old) = self.old.take() {
+                self.json.dynamic = old;
+            }
+        }
+    }
 }
 
 impl JsonRow<'_> {
@@ -318,18 +325,21 @@ impl JsonRow<'_> {
         if self.typed_seen[k] {
             return Err(Error::Usage(format!("JSON path {path} is given twice")));
         }
-        let (rows, col) = (self.rows, &mut self.json.typed[k]);
-        let res = f(col).and_then(|()| match col.len() {
-            n if n == rows + 1 => Ok(()),
-            n => Err(Error::Usage(format!(
+        let rows = self.rows;
+        let value = Rollback {
+            col: &mut self.json.typed[k],
+            rows,
+        };
+        f(value.col)?;
+        let n = value.col.len();
+        if n != rows + 1 {
+            return Err(Error::Usage(format!(
                 "a JSON row must push 1 value to path {path}; it went from {rows} to {n}"
-            ))),
-        });
-        if res.is_err() {
-            col.truncate(rows);
+            )));
         }
-        self.typed_seen[k] = res.is_ok();
-        res
+        std::mem::forget(value);
+        self.typed_seen[k] = true;
+        Ok(())
     }
 
     /// Sets dynamic path `path` to a value of type `type_name`, as

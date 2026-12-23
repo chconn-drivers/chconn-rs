@@ -4447,6 +4447,105 @@ fn lowcard_push_value_and_push_bytes_in_turn() {
     }
 }
 
+/// A push whose closure panics leaves nothing behind, as one that fails:
+/// neither a half-filled value nor a new type or path.
+#[test]
+fn a_push_that_panics_is_rolled_back() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    fn array(c: &mut AnyColumn, v: i64) -> Result<(), Error> {
+        let AnyColumn::Array(a) = c else { panic!() };
+        int64(v)(a.inner_mut())?;
+        assert!(v != 66, "refused");
+        a.end_row();
+        Ok(())
+    }
+    fn push(c: &mut AnyColumn, v: i64) {
+        match c {
+            AnyColumn::Variant(c) => c.push("Array(Int64)", |c| array(c, v)),
+            AnyColumn::Dynamic(c) => c.push("Array(Int64)", |c| array(c, v)),
+            AnyColumn::LowCardinality(c) => c.push_value(|c| array(c, v)),
+            AnyColumn::Json(c) if c.params().typed_paths.is_empty() => {
+                c.push_row(|r| r.dynamic("p", "Array(Int64)", |c| array(c, v)))
+            }
+            // A caller may catch the panic and go on with the row.
+            AnyColumn::Json(c) => c.push_row(|r| {
+                let p = catch_unwind(AssertUnwindSafe(|| r.typed("a", |c| array(c, v))));
+                r.typed("b", |c| array(c, v + i64::from(p.is_err())))
+            }),
+            c => panic!("{c:?}"),
+        }
+        .unwrap();
+    }
+    let types = [
+        "Variant(Array(Int64), Int64)",
+        "Dynamic",
+        "LowCardinality(Array(Int64))",
+        "JSON",
+        "JSON(max_dynamic_paths=0)",
+    ];
+    for ty in types {
+        for first in [vec![], vec![1]] {
+            let of = |rows: &[i64]| {
+                let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+                rows.iter().for_each(|&v| push(&mut c, v));
+                c
+            };
+            let bytes = |c: &AnyColumn| {
+                let mut w = Vec::new();
+                c.write_prefix(&mut w);
+                c.write(&mut w);
+                w
+            };
+            let mut c = of(&first);
+            let before = bytes(&c);
+            assert!(catch_unwind(AssertUnwindSafe(|| push(&mut c, 66))).is_err());
+            assert!(c.consistent(), "{ty}");
+            assert_eq!(bytes(&c), before, "{ty}");
+            push(&mut c, 2);
+            let want = of(&[&first[..], &[2]].concat());
+            assert_eq!(bytes(&c), bytes(&want), "{ty}");
+        }
+    }
+
+    // The containers whose closures cannot fail, too.
+    let mut c = Array::new(Nullable::new(Num::<i64>::new()));
+    c.push_with(|c| c.push_with(|c| c.push(1)));
+    let bad = |c: &mut Num<i64>| {
+        c.push(66);
+        panic!("refused")
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        c.push_with(|c| {
+            c.push_null();
+            assert!(catch_unwind(AssertUnwindSafe(|| c.push_with(bad))).is_err());
+            assert_eq!((c.len(), c.inner().len()), (2, 2));
+            panic!("refused")
+        })
+    }));
+    assert!(r.is_err());
+    c.push_with(|c| c.push_with(|c| c.push(2)));
+    assert_eq!(
+        (c.range(1), c.inner().inner().values()),
+        (1..2, &[1, 2][..])
+    );
+
+    let ty = "JSON(a Array(Int64), b Array(Int64))";
+    let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+    [1, 66, 2].iter().for_each(|&v| push(&mut c, v));
+    let mut want = json_of(ty);
+    for (a, b) in [(Some(1), 1), (None, 67), (Some(2), 2)] {
+        want.push_row(|r| {
+            if let Some(a) = a {
+                r.typed("a", |c| array(c, a))?;
+            }
+            r.typed("b", |c| array(c, b))
+        })
+        .unwrap();
+    }
+    let AnyColumn::Json(c) = c else { panic!() };
+    assert_eq!(json_bytes(&c), json_bytes(&want));
+}
+
 /// A shared value whose parts do not agree would lose some of them.
 #[test]
 fn json_refuses_inconsistent_shared_values() {

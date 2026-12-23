@@ -143,15 +143,8 @@ impl Dynamic {
         }
         let mut col = AnyColumn::for_type(&ty)?;
         col.set_layout(self.layout);
-        let d = self.variant.insert_member(name, ty.clone(), col);
+        let d = self.variant.push_new(name, ty.clone(), col, f)?;
         self.types.insert(d, Some(ty));
-        if let Err(e) = self.variant.push_at(d, f) {
-            let mut keep = vec![true; self.types.len()];
-            keep[d] = false;
-            self.variant.retain_members(&keep);
-            self.types.remove(d);
-            return Err(e);
-        }
         self.added.insert(d, self.len() - 1);
         Ok(())
     }

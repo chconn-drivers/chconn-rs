@@ -1,6 +1,6 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
 use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -62,12 +62,18 @@ impl<C: Column> Nullable<C> {
     /// Appends a non-NULL row; `f` must push exactly one value to the inner
     /// column (anything else is a caller bug and panics).
     pub fn push_with(&mut self, f: impl FnOnce(&mut C)) {
-        f(&mut self.inner);
+        let rows = self.nulls.len();
+        let value = Rollback {
+            col: &mut self.inner,
+            rows,
+        };
+        f(value.col);
         assert_eq!(
-            self.inner.len(),
-            self.nulls.len() + 1,
+            value.col.len(),
+            rows + 1,
             "push_with must push exactly one value"
         );
+        std::mem::forget(value);
         self.nulls.push(0);
     }
 

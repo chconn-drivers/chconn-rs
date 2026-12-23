@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use foldhash::fast::RandomState;
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, Str, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -195,7 +195,11 @@ impl LowCardinality<AnyColumn> {
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let before = self.dict.len();
-        let r = match &mut self.dict {
+        let dict = Rollback {
+            col: &mut self.dict,
+            rows: before,
+        };
+        match &mut *dict.col {
             AnyColumn::Nullable(n) => {
                 // Key 0 of a Nullable dictionary is NULL.
                 if n.is_empty() {
@@ -222,11 +226,8 @@ impl LowCardinality<AnyColumn> {
                     ))
                 }
             }),
-        };
-        if let Err(e) = r {
-            self.dict.truncate(before);
-            return Err(e);
-        }
+        }?;
+        std::mem::forget(dict);
         let k = self.add_last();
         self.keys.push(k);
         Ok(())
