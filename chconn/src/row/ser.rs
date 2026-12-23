@@ -1675,37 +1675,46 @@ fn kept(r: Result<(), Error>, err: Option<SerError>) -> Result<(), SerError> {
 /// A `Variant` row: NULL, or a value of the member whose type is the
 /// value's own ([`fits`] exactly: a `u64` a `UInt64`, 16 bytes a `UUID`;
 /// an error when several members are, as an empty array is of every
-/// `Array` member, unless one of them alone takes its structs by name), else of the member of the type [`infer`] gives it, else
+/// `Array` member), else of the member of the type [`infer`] gives it, else
 /// of the first plain integer member that holds it. No other member takes
 /// it: a `Date`, `Decimal` or `String` member does not take an integer.
+/// Of several members, those with a `Tuple` of a struct's field names come
+/// first, and more than one of these is always an error.
 fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
     if v == Value::Null {
         c.push_null();
         return Ok(());
     }
-    let value = &v;
-    let fitting = |by: Fit| {
-        c.types()
-            .iter()
-            .enumerate()
-            .filter(move |(_, t)| t.as_ref().is_some_and(|t| fits(value, t, by)))
-            .map(|(d, _)| d)
+    // The members that take `v`, and whether they take a struct by name.
+    let fitting = |widen: bool| {
+        let types = c.types().iter().enumerate();
+        let mut found: Vec<(usize, &ChType)> = types
+            .filter_map(|(d, t)| Some((d, t.as_ref()?)))
+            .filter(|(_, t)| fits(&v, t, widen))
+            .collect();
+        let mut most = 0;
+        if found.len() > 1 {
+            most = found
+                .iter()
+                .map(|(_, t)| by_names(&v, t))
+                .max()
+                .unwrap_or(0);
+            found.retain(|(_, t)| by_names(&v, t) == most);
+        }
+        let found: Vec<usize> = found.into_iter().map(|(d, _)| d).collect();
+        (found, most > 0)
     };
     // A value may be one of several member types as it is (16 bytes a UUID
     // or a FixedString(16), and so in an Array or Tuple): which one is not
     // for this to guess.
-    let mut exact: Vec<usize> = fitting(Fit::Exact).collect();
-    if exact.len() > 1
-        && let [d] = fitting(Fit::Named).collect::<Vec<_>>()[..]
-    {
-        exact = vec![d];
-    }
+    let several = |members: &[usize]| {
+        let names: Vec<&str> = members.iter().map(|&d| c.names()[d].as_str()).collect();
+        let names = names.join(", ");
+        SerError::Value(format!("a value that members {names} all take"))
+    };
+    let (exact, _) = fitting(false);
     if exact.len() > 1 {
-        let names: Vec<&str> = exact.iter().map(|&d| c.names()[d].as_str()).collect();
-        return Err(SerError::Value(format!(
-            "a value that members {} all take",
-            names.join(", ")
-        )));
+        return Err(several(&exact));
     }
     let (d, v) = if let Some(&d) = exact.first() {
         (d, v)
@@ -1714,37 +1723,46 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
         .and_then(|(ty, x)| Some((c.position(&ty)?, x)))
     {
         (d, x)
-    } else if let Some(d) = fitting(Fit::Widen).next() {
-        (d, v)
     } else {
-        return Err(SerError::Mismatch);
+        match fitting(true) {
+            (members, true) if members.len() > 1 => return Err(several(&members)),
+            (members, _) => (*members.first().ok_or(SerError::Mismatch)?, v),
+        }
     };
     let mut err = None;
     let r = c.push_at(d, writer(&v, scratch, &mut err));
     kept(r, err)
 }
 
-/// How [`fits`] matches a value to a type.
-#[derive(Clone, Copy, PartialEq)]
-enum Fit {
-    Exact,
-    /// As `Exact`, with a struct only a `Tuple` that has its field names.
-    Named,
-    /// An integer also of any plain integer type that holds it.
-    Widen,
+/// How many of the outermost structs in `v`, which [`fits`] `t`, go to a
+/// `Tuple` by name.
+fn by_names(v: &Value, t: &ChType) -> usize {
+    use ChType as T;
+    use Value as V;
+    match (v, t) {
+        (v, T::Nullable(t)) => by_names(v, t),
+        (V::Object(_), T::Tuple(ts)) => ts.iter().all(|(n, _)| n.is_some()).into(),
+        (V::Array(items), T::Array(t)) => items.iter().map(|x| by_names(x, t)).sum(),
+        (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
+            let items = items.iter().zip(ts);
+            items.map(|(x, (_, t))| by_names(x, t)).sum()
+        }
+        (V::Map(m), T::Map(_, t)) => m.iter().map(|(_, x)| by_names(x, t)).sum(),
+        _ => 0,
+    }
 }
 
 /// Whether `v` is a value of type `t` as it is: of the type its serde call
 /// names (a `String` or `LowCardinality(String)` for a string; a `UUID`,
 /// `Int256`, `UInt256` or `FixedString(n)` for bytes of their width), or,
-/// as `by` says.
-fn fits(v: &Value, t: &ChType, by: Fit) -> bool {
+/// when `widen`, an integer that a plain integer type `t` holds.
+fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
     use ChType as T;
     use Value as V;
     match (v, t) {
-        (_, T::LowCardinality(t)) => fits(v, t, by),
+        (_, T::LowCardinality(t)) => fits(v, t, widen),
         (V::Null, T::Nullable(_)) => true,
-        (v, T::Nullable(t)) => fits(v, t, by),
+        (v, T::Nullable(t)) => fits(v, t, widen),
         (V::Bool(_), T::Bool)
         | (V::F32(_), T::Float32)
         | (V::F64(_), T::Float64)
@@ -1754,16 +1772,16 @@ fn fits(v: &Value, t: &ChType, by: Fit) -> bool {
         (V::Bytes(b), T::Uuid) => b.len() == 16,
         (V::Bytes(b), T::Int256 | T::UInt256) => b.len() == 32,
         (V::Bytes(b), T::FixedString(n)) => b.len() == *n,
-        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, by)),
+        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, widen)),
         (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
-            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, by))
+            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, widen))
         }
         // By name, or by position to a Tuple without names.
         (V::Object(o), T::Tuple(ts)) => {
             let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
             let names = ts.iter().map(|(n, _)| n.as_deref());
             let names: Vec<&str> = names.collect::<Option<_>>().unwrap_or_default();
-            let order = if names.is_empty() && by != Fit::Named && o.len() == ts.len() {
+            let order = if names.is_empty() && o.len() == ts.len() {
                 (0..o.len()).collect()
             } else if let Some(order) = by_name(&names, &keys) {
                 order
@@ -1771,19 +1789,21 @@ fn fits(v: &Value, t: &ChType, by: Fit) -> bool {
                 return false;
             };
             let mut fields = o.iter().zip(order);
-            fields.all(|((_, x), i)| fits(x, &ts[i].1, by))
+            fields.all(|((_, x), i)| fits(x, &ts[i].1, widen))
         }
-        (V::Map(m), T::Map(kt, vt)) => m.iter().all(|(k, x)| fits(k, kt, by) && fits(x, vt, by)),
-        (V::Object(o), T::Map(kt, vt)) if by != Fit::Named => {
-            fits(&V::String(String::new()), kt, by) && o.iter().all(|(_, x)| fits(x, vt, by))
+        (V::Map(m), T::Map(kt, vt)) => m
+            .iter()
+            .all(|(k, x)| fits(k, kt, widen) && fits(x, vt, widen)),
+        (V::Object(o), T::Map(kt, vt)) => {
+            fits(&V::String(String::new()), kt, widen) && o.iter().all(|(_, x)| fits(x, vt, widen))
         }
-        (v, t) => fits_int(v, t, by),
+        (v, t) => fits_int(v, t, widen),
     }
 }
 
 /// Whether integer `v` is of plain integer type `t` (exactly its width and
-/// sign unless `by` is `Widen`, then any that holds it).
-fn fits_int(v: &Value, t: &ChType, by: Fit) -> bool {
+/// sign unless `widen`, then any that holds it).
+fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
     use ChType as T;
     use Value as V;
     let exact = matches!(
@@ -1799,7 +1819,7 @@ fn fits_int(v: &Value, t: &ChType, by: Fit) -> bool {
             | (V::U64(_), T::UInt64)
             | (V::U128(_), T::UInt128)
     );
-    if exact || by != Fit::Widen {
+    if exact || !widen {
         return exact;
     }
     // The value, or past `i128` a `u128`.
@@ -3501,6 +3521,41 @@ mod tests {
             let b = write(&format!("Variant(Map(String, Int64), {other})"), AB).unwrap();
             assert_eq!(member(&b), "Map(String, Int64)", "{other}");
         }
+        // Also when every member only widens it, and whatever is in the struct.
+        #[derive(Serialize)]
+        struct Narrow {
+            a: i32,
+            b: i32,
+        }
+        let narrow = || Narrow { a: 1, b: 2 };
+        let ty = format!("Variant(Map(String, Int64), {T})");
+        let b = write(&ty, narrow()).unwrap();
+        assert_eq!((member(&b).as_str(), get::<Ab>(&b)), (T, AB));
+        let ty = format!("Variant({T}, Tuple(a Int64, b Int64))");
+        let e = write(&ty, narrow()).err().unwrap().to_string();
+        assert!(e.contains("all take"), "{e}");
+        #[derive(Serialize)]
+        struct Outer {
+            a: Ab,
+        }
+        const O: &str = "Tuple(a Map(String, Int64))";
+        let other = "Map(String, Map(String, Int64))";
+        let b = write(&format!("Variant({other}, {O})"), Outer { a: AB }).unwrap();
+        assert_eq!(member(&b), O);
+        let ty = format!("Variant(Array({other}), Array({O}))");
+        let b = write(&ty, vec![Outer { a: AB }]).unwrap();
+        assert_eq!(member(&b), format!("Array({O})"));
+        let ty = format!("Variant(Map(String, {other}), Map(String, {O}))");
+        let v = std::collections::BTreeMap::from([("k", Outer { a: AB })]);
+        assert_eq!(member(&write(&ty, v).unwrap()), format!("Map(String, {O})"));
+        // Of two structs side by side, the more the better.
+        let some = format!("Tuple(Map(String, Int64), {T})");
+        let both = format!("Tuple({T}, {T})");
+        let b = write(&format!("Variant({some}, {both})"), (AB, AB)).unwrap();
+        assert_eq!(member(&b), both);
+        // An integer still goes to the first member that holds it.
+        let b = write("Variant(Int16, Int32)", 1i8).unwrap();
+        assert_eq!(member(&b), "Int16");
         // Names for some of the elements only are none.
         for ty in ["Tuple(b Int64, Int64)", "Tuple(Int64, a Int64)"] {
             assert_eq!(get::<Ab>(&write(ty, AB).unwrap()), AB, "{ty}");
