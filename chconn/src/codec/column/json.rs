@@ -238,7 +238,10 @@ impl Json {
                 let value = match p.col.get(i) {
                     DynValue::Null => continue,
                     DynValue::Shared(b) => b.into(),
-                    DynValue::Typed { ty, col, row } => encode_shared(ty, col, row)
+                    DynValue::Typed { ty, col, row } => p
+                        .col
+                        .check_shareable(i)
+                        .and_then(|()| encode_shared(ty, col, row))
                         .map_err(|e| {
                             e.at(format_args!(
                                 "JSON path {}, past max_dynamic_paths={max}",
@@ -296,7 +299,9 @@ impl Json {
             put_string(w, p.bytes());
             match p.col.get(i) {
                 DynValue::Typed { ty, col, row } => {
-                    write_value_type(ty, w)
+                    p.col
+                        .check_shareable(i)
+                        .and_then(|()| write_value_type(ty, w))
                         .map_err(|e| e.at(format_args!("JSON path {}", p.name)))?;
                     write_value(ty, col, row, w)?;
                 }

@@ -5814,3 +5814,43 @@ fn variant_push_takes_a_name_no_server_writes() {
     .unwrap();
     assert_eq!(v.discriminator(0), Some(0));
 }
+
+/// A Nested that was read is an Array of Tuples here: moved to shared data it
+/// would be of that type, so it is refused.
+#[test]
+fn nested_values_do_not_change_type_in_shared_data() {
+    use super::shared::encode_shared;
+    use crate::codec::types::parse;
+
+    let (nested, array) = ("Nested(a UInt8)", "Array(Tuple(a UInt8))");
+    let dynamic = |name| AnyColumn::Dynamic(Box::new(dynamic_sent(&[name])));
+    let ty = parse("Dynamic").unwrap();
+    encode_shared(&ty, &dynamic(array), 0).unwrap();
+    let e = encode_shared(&ty, &dynamic(nested), 0).unwrap_err();
+    assert!(e.to_string().contains(nested), "{e}");
+
+    let mut j = json_of("JSON");
+    j.push_row(|r| {
+        ["a", "b"].into_iter().try_for_each(|p| {
+            r.dynamic(p, array, |c| {
+                c.push_default();
+                Ok(())
+            })
+        })
+    })
+    .unwrap();
+    let mut wire = json_bytes(&j);
+    let at = |w: &[u8]| {
+        w.windows(array.len())
+            .rposition(|w| w == array.as_bytes())
+            .unwrap()
+    };
+    let at = at(&wire);
+    wire.splice(at - 1..at + array.len(), wire_str(nested.as_bytes()));
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    let mut r = Reader::new(&wire);
+    j.read_prefix(&mut r).unwrap();
+    j.read(&mut r, 1).unwrap();
+    let e = j.check_write(Some((26, 8))).unwrap_err();
+    assert!(e.to_string().contains(nested), "{e}");
+}

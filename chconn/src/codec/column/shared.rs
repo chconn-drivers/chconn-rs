@@ -1510,6 +1510,7 @@ pub(crate) fn write_value(
         (ChType::Dynamic { .. }, AnyColumn::Dynamic(c)) => match c.get(i) {
             super::DynValue::Null => w.push(0x00),
             super::DynValue::Typed { ty, col, row } => {
+                c.check_shareable(i)?;
                 write_value_type(ty, w)?;
                 write_value(ty, col, row, w)?;
             }

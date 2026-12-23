@@ -74,6 +74,11 @@ fn shared_only() -> Variant {
     )])
 }
 
+/// The Arrays in a type name: a Nested in it is one more in the type's own.
+fn arrays(name: &str) -> usize {
+    name.matches("Array(").count()
+}
+
 impl Dynamic {
     pub(crate) fn new(max_types: Option<u32>) -> Self {
         let max_types = max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES);
@@ -97,6 +102,23 @@ impl Dynamic {
             (Some(ty), col) => DynValue::Typed { ty, col, row },
             (None, AnyColumn::Str(s)) => DynValue::Shared(s.get(row)),
             (None, c) => unreachable!("the shared variant is a String column, not {c:?}"),
+        }
+    }
+
+    /// Fails when row `i` is of a type the server sent as a Nested, which is
+    /// read as an Array of Tuples: a shared value would have that type.
+    pub(crate) fn check_shareable(&self, i: usize) -> Result<(), Error> {
+        let Some(d) = self.variant.discriminator(i).map(usize::from) else {
+            return Ok(());
+        };
+        let name = &self.variant.names()[d];
+        match &self.variant.types()[d] {
+            Some(ty) if name.contains("Nested(") && arrays(&ty.to_string()) != arrays(name) => {
+                Err(Error::Usage(format!(
+                    "a value of {name} cannot be written as a shared value"
+                )))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -149,8 +171,6 @@ impl Dynamic {
             .or_else(|| {
                 // One read may have a Variant's members in another order.
                 let sorted = |t: &ChType| parse(&t.to_string()).is_ok_and(|t| t == ty);
-                // A Nested in the name is one more Array in the type.
-                let arrays = |n: &str| n.matches("Array(").count();
                 let find = |(t, n): (&Option<ChType>, &String)| {
                     let same = |t: &ChType| sorted(t) && arrays(&t.to_string()) == arrays(n);
                     t.as_ref().is_some_and(same)
