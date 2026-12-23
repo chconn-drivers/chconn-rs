@@ -20,6 +20,22 @@ pub(crate) const VALUE_NAME: &str = "\0chconn::Value";
 pub(crate) const I256_NAME: &str = "\0chconn::I256";
 /// As [`I256_NAME`], for [`Value::U256`].
 pub(crate) const U256_NAME: &str = "\0chconn::U256";
+/// The newtype struct a [`Value::Object`] is written as (around a map), so
+/// that a `Tuple` column takes it as a struct.
+pub(crate) const OBJECT_NAME: &str = "\0chconn::Object";
+
+/// The entries of an object, written as a map.
+struct Entries<'a>(&'a [(String, Value)]);
+
+impl Serialize for Entries<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, x) in self.0 {
+            m.serialize_entry(k, x)?;
+        }
+        m.end()
+    }
+}
 
 /// Bytes, written as bytes.
 struct Raw<'a>(&'a [u8]);
@@ -45,7 +61,8 @@ impl Serialize for Raw<'_> {
 /// Writing makes the serde calls the variant stands for, so a value goes
 /// back to a column of the type it was read from: any value but
 /// [`Null`](Value::Null) as `Some` of itself (so a `Nullable` column takes
-/// it too), [`Map`](Value::Map) and [`Object`](Value::Object) as maps,
+/// it too), [`Map`](Value::Map) and [`Object`](Value::Object) as maps (a
+/// `Tuple` column takes an `Object` as a struct of its fields),
 /// [`Tuple`](Value::Tuple) as a tuple, [`I256`](Value::I256) and
 /// [`U256`](Value::U256) as their 32 bytes, which an `Int256` or `UInt256`
 /// column takes.
@@ -131,13 +148,7 @@ impl Serialize for NotNull<'_> {
                 }
                 m.end()
             }
-            Value::Object(v) => {
-                let mut m = s.serialize_map(Some(v.len()))?;
-                for (k, x) in v {
-                    m.serialize_entry(k, x)?;
-                }
-                m.end()
-            }
+            Value::Object(v) => s.serialize_newtype_struct(OBJECT_NAME, &Entries(v)),
         }
     }
 }

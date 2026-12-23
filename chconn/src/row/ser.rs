@@ -16,12 +16,12 @@ use serde::ser::{
 use crate::Value;
 use crate::codec::block::ColumnHeader;
 use crate::codec::column::{
-    AnyColumn, Array, Column, Dynamic, Json, JsonRow, Map, Tuple, Uuid, Variant,
+    AnyColumn, Array, Column, Dynamic, Json, JsonRow, Map, Tuple, Uuid, Variant, by_name,
 };
 use crate::codec::types::ChType;
 use crate::error::Error;
 use crate::types::{Bf16, I256, U256};
-use crate::value::{I256_NAME, U256_NAME};
+use crate::value::{I256_NAME, OBJECT_NAME, U256_NAME};
 
 /// Why a value was not appended.
 #[derive(Debug)]
@@ -371,7 +371,7 @@ impl<'a> Serializer for Cell<'a> {
     type SerializeTupleStruct = Seq<'a>;
     type SerializeTupleVariant = Impossible<(), SerError>;
     type SerializeMap = MapSer<'a>;
-    type SerializeStruct = Captured<'a>;
+    type SerializeStruct = StructSer<'a>;
     type SerializeStructVariant = Impossible<(), SerError>;
 
     fn is_human_readable(&self) -> bool {
@@ -527,6 +527,14 @@ impl<'a> Serializer for Cell<'a> {
         v: &T,
     ) -> Result<(), SerError> {
         capture!(self, ValueSer.serialize_newtype_struct(name, v)?);
+        if name == OBJECT_NAME
+            && let AnyColumn::Tuple(c) = self.col
+        {
+            return match ValueSer.serialize_newtype_struct(name, v)? {
+                Value::Object(o) => write_object(c, self.scratch, &o),
+                _ => Err(SerError::Mismatch),
+            };
+        }
         v.serialize(self)
     }
 
@@ -572,15 +580,28 @@ impl<'a> Serializer for Cell<'a> {
                 values: 0,
             })),
             col if captures(col) => Ok(MapSer::Value(Captured::new(col, self.scratch, false))),
+            AnyColumn::Tuple(_) => Err(SerError::Value(
+                "a Tuple does not take a map or a struct with `#[serde(flatten)]`".into(),
+            )),
             _ => Err(SerError::Mismatch),
         }
     }
 
-    /// A struct is an object, which only a `Variant`, `Dynamic` or `JSON`
+    /// A struct is a `Tuple` row, its fields going to the elements of their
+    /// names (which must be the same), or by position to those of a `Tuple`
+    /// without names; or an object, which a `Variant`, `Dynamic` or `JSON`
     /// column takes.
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Captured<'a>, SerError> {
+    #[inline]
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<StructSer<'a>, SerError> {
         match self.col {
-            col if captures(col) => Ok(Captured::new(col, self.scratch, true)),
+            AnyColumn::Tuple(col) => Ok(StructSer::Tuple {
+                row: col.len(),
+                col,
+                scratch: self.scratch,
+                pos: 0,
+                unknown: Vec::new(),
+            }),
+            col if captures(col) => Ok(StructSer::Value(Captured::new(col, self.scratch, true))),
             _ => Err(SerError::Mismatch),
         }
     }
@@ -1176,6 +1197,130 @@ impl SerializeStruct for Captured<'_> {
     }
 }
 
+/// A struct written to a cell: the elements of `Tuple` row `row` (`pos`
+/// written so far, and the fields for which there is none), or an object
+/// [`Value`].
+enum StructSer<'a> {
+    Tuple {
+        col: &'a mut Tuple<Vec<AnyColumn>>,
+        scratch: &'a mut Vec<u8>,
+        row: usize,
+        pos: usize,
+        unknown: Vec<&'static str>,
+    },
+    Value(Captured<'a>),
+}
+
+impl SerializeStruct for StructSer<'_> {
+    type Ok = ();
+    type Error = SerError;
+
+    #[inline]
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), SerError> {
+        match self {
+            StructSer::Tuple {
+                col,
+                scratch,
+                row,
+                pos,
+                unknown,
+            } => {
+                let Some(col) = col.field(*pos, key, *row) else {
+                    unknown.push(key);
+                    return Ok(());
+                };
+                v.serialize(Cell { col, scratch })?;
+                *pos += 1;
+                Ok(())
+            }
+            StructSer::Value(c) => c.serialize_field(key, v),
+        }
+    }
+
+    #[inline]
+    fn end(self) -> Result<(), SerError> {
+        match self {
+            StructSer::Tuple {
+                col,
+                row,
+                pos,
+                unknown,
+                ..
+            } => {
+                let cols = col.columns();
+                if pos == cols.len() && unknown.is_empty() {
+                    return Ok(());
+                }
+                if col.names().is_empty() {
+                    return Err(field_count(cols.len(), pos + unknown.len()));
+                }
+                let rows = col.names().iter().zip(cols);
+                let missing = rows
+                    .filter(|(_, c)| c.len() == row)
+                    .map(|(n, _)| n.as_str());
+                Err(other_names(&missing.collect::<Vec<_>>(), &unknown))
+            }
+            StructSer::Value(c) => SerializeStruct::end(c),
+        }
+    }
+}
+
+#[cold]
+fn field_count(want: usize, got: usize) -> SerError {
+    SerError::Value(format!("a struct of {got} fields, not {want}"))
+}
+
+/// The error of a struct that lacks `missing` of the names of a `Tuple`'s
+/// elements, or has `unknown` ones (or one twice).
+#[cold]
+fn other_names(missing: &[impl AsRef<str>], unknown: &[impl AsRef<str>]) -> SerError {
+    fn list(what: &str, names: &[impl AsRef<str>]) -> Option<String> {
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")))
+    }
+    let parts = [list("missing", missing), list("unknown", unknown)];
+    SerError::Value(format!(
+        "a struct whose fields are not the elements of the Tuple ({}); \
+         a Rust tuple goes in by position",
+        parts.into_iter().flatten().collect::<Vec<_>>().join("; ")
+    ))
+}
+
+/// A `Tuple` row from an object, as from the struct it was.
+fn write_object(
+    c: &mut Tuple<Vec<AnyColumn>>,
+    scratch: &mut Vec<u8>,
+    o: &[(String, Value)],
+) -> Result<(), SerError> {
+    let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
+    let names: Vec<&str> = c.names().iter().map(String::as_str).collect();
+    let order = if names.is_empty() {
+        let want = c.columns().len();
+        if o.len() != want {
+            return Err(field_count(want, o.len()));
+        }
+        (0..want).collect()
+    } else if let Some(order) = by_name(&names, &keys) {
+        order
+    } else {
+        let not_in = |a: &[&'_ str], b: &[&str]| -> Vec<String> {
+            let other = a.iter().filter(|x| !b.contains(x));
+            other.map(|x| x.to_string()).collect()
+        };
+        return Err(other_names(&not_in(&names, &keys), &not_in(&keys, &names)));
+    };
+    let cols = c.columns_mut();
+    for ((_, v), i) in o.iter().zip(order) {
+        let col = &mut cols[i];
+        v.serialize(Cell { col, scratch })?;
+    }
+    Ok(())
+}
+
 /// Collects a value's serde calls as a [`Value`].
 struct ValueSer;
 
@@ -1270,14 +1415,17 @@ impl Serializer for ValueSer {
         Ok(Value::Null)
     }
 
-    /// [`Value::I256`] and [`Value::U256`] as themselves (see
-    /// [`I256_NAME`]); any other newtype struct as the value inside.
+    /// [`Value::I256`], [`Value::U256`] and [`Value::Object`] as themselves
+    /// (see [`I256_NAME`]); any other newtype struct as the value inside.
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         name: &'static str,
         v: &T,
     ) -> Result<Value, SerError> {
         let inner = v.serialize(self)?;
+        if name == OBJECT_NAME {
+            return Ok(object(inner).map_or_else(|v| v, Value::Object));
+        }
         let wide = match &inner {
             Value::Bytes(b) if name == I256_NAME || name == U256_NAME => {
                 <[u8; 32]>::try_from(b.as_slice()).ok()
@@ -1570,11 +1718,25 @@ fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
         (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
             items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, widen))
         }
+        // By name, or by position to a Tuple without names.
+        (V::Object(o), T::Tuple(ts)) => {
+            let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
+            let names: Vec<&str> = ts.iter().map_while(|(n, _)| n.as_deref()).collect();
+            let order = if names.is_empty() && o.len() == ts.len() {
+                (0..o.len()).collect()
+            } else if let Some(order) = by_name(&names, &keys) {
+                order
+            } else {
+                return false;
+            };
+            let mut fields = o.iter().zip(order);
+            fields.all(|((_, x), i)| fits(x, &ts[i].1, widen))
+        }
         (V::Map(m), T::Map(kt, vt)) => m
             .iter()
             .all(|(k, x)| fits(k, kt, widen) && fits(x, vt, widen)),
         (V::Object(o), T::Map(kt, vt)) => {
-            matches!(**kt, T::String) && o.iter().all(|(_, x)| fits(x, vt, widen))
+            fits(&V::String(String::new()), kt, widen) && o.iter().all(|(_, x)| fits(x, vt, widen))
         }
         (v, t) => fits_int(v, t, widen),
     }
@@ -1928,6 +2090,7 @@ pub(crate) fn append_row<T: ?Sized + Serialize>(
 mod tests {
     use super::*;
     use crate::codec::types::parse;
+    use serde::Deserialize;
 
     struct Block {
         schema: Vec<ColumnHeader>,
@@ -2698,5 +2861,477 @@ mod tests {
             v = o.pop().unwrap().1;
         }
         assert_eq!(v, Value::I64(1));
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct Ab {
+        a: i64,
+        b: i64,
+    }
+    const AB: Ab = Ab { a: 1, b: 2 };
+
+    #[derive(Serialize)]
+    struct F<T> {
+        f: T,
+    }
+
+    /// One row of type `ty`, written from `v`.
+    fn write<T: Serialize>(ty: &str, v: T) -> Result<Block, Error> {
+        let mut b = Block::new(&[("f", ty)]);
+        b.append(&F { f: v })?;
+        assert!(b.cols[0].consistent() && b.cols[0].len() == 1);
+        Ok(b)
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(b: &Block) -> T {
+        read(b, 0).unwrap()
+    }
+
+    /// Structs go to and come from a named Tuple's elements by name, in any
+    /// order; Rust tuples, and an unnamed Tuple's elements, by position.
+    #[test]
+    fn structs_match_tuple_elements_by_name() {
+        for (ty, tuple, ab) in [
+            ("Tuple(a Int64, b Int64)", (1, 2), AB),
+            ("Tuple(b Int64, a Int64)", (2, 1), AB),
+            ("Tuple(Int64, Int64)", (1, 2), AB),
+        ] {
+            let b = write(ty, tuple).unwrap();
+            assert_eq!(get::<Ab>(&b), ab, "{ty}");
+            assert_eq!(get::<(i64, i64)>(&b), tuple, "{ty}");
+            assert_eq!(get::<Vec<i64>>(&b), [tuple.0, tuple.1], "{ty}");
+            let b = write(ty, &ab).unwrap();
+            assert_eq!(get::<(i64, i64)>(&b), tuple, "{ty}");
+        }
+    }
+
+    #[test]
+    fn renamed_fields_match_tuple_elements_by_their_new_name() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct R {
+            #[serde(rename = "b")]
+            a: i64,
+            #[serde(rename = "a")]
+            b: i64,
+            first_name: String,
+        }
+        let r = || R {
+            a: 1,
+            b: 2,
+            first_name: "n".into(),
+        };
+        let b = write("Tuple(firstName String, a Int64, b Int64)", r()).unwrap();
+        assert_eq!(get::<(String, i64, i64)>(&b), ("n".into(), 2, 1));
+        assert_eq!(get::<R>(&b), r());
+    }
+
+    #[test]
+    fn structs_match_nested_tuples_by_name() {
+        use std::collections::BTreeMap;
+        type M<T> = BTreeMap<String, T>;
+        const T: &str = "Tuple(b Int64, a Int64)";
+        let m = M::from([("k".to_string(), AB)]);
+        let both = vec![AB, Ab { a: 3, b: 4 }];
+
+        let b = write(&format!("Array({T})"), &both).unwrap();
+        assert_eq!(get::<Vec<(i64, i64)>>(&b), [(2, 1), (4, 3)]);
+        assert_eq!(get::<Vec<Ab>>(&b), both);
+
+        let b = write("Nested(b Int64, a Int64)", &both).unwrap();
+        assert_eq!(get::<Vec<(i64, i64)>>(&b), [(2, 1), (4, 3)]);
+        assert_eq!(get::<Vec<Ab>>(&b), both);
+
+        let b = write(&format!("Map(String, {T})"), &m).unwrap();
+        assert_eq!(get::<M<(i64, i64)>>(&b)["k"], (2, 1));
+        assert_eq!(get::<M<Ab>>(&b), m);
+
+        let b = write(&format!("Nullable({T})"), Some(AB)).unwrap();
+        assert_eq!(get::<Option<(i64, i64)>>(&b), Some((2, 1)));
+        assert_eq!(get::<Option<Ab>>(&b), Some(AB));
+        let b = write(&format!("Nullable({T})"), None::<Ab>).unwrap();
+        assert_eq!(get::<Option<Ab>>(&b), None);
+
+        let b = write(&format!("Variant(String, {T})"), AB).unwrap();
+        assert_eq!(get::<(i64, i64)>(&b), (2, 1));
+        assert_eq!(get::<Ab>(&b), AB);
+
+        // A struct in a struct, each in another order than its Tuple.
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Outer {
+            x: Ab,
+            n: Option<String>,
+        }
+        let o = Outer {
+            x: AB,
+            n: Some("n".into()),
+        };
+        let ty = format!("Tuple(n LowCardinality(Nullable(String)), x {T})");
+        let b = write(&ty, &o).unwrap();
+        assert_eq!(
+            get::<(Option<String>, (i64, i64))>(&b),
+            (o.n.clone(), (2, 1))
+        );
+        assert_eq!(get::<Outer>(&b), o);
+
+        for ty in [format!("JSON(p {T})"), format!("JSON(p Array({T}))")] {
+            let array = ty.contains("Array");
+            let b = if array {
+                write(&ty, M::from([("p".to_string(), vec![AB])]))
+            } else {
+                write(&ty, M::from([("p".to_string(), AB)]))
+            }
+            .unwrap();
+            if array {
+                assert_eq!(get::<M<Vec<(i64, i64)>>>(&b)["p"], [(2, 1)]);
+                assert_eq!(get::<M<Vec<Ab>>>(&b)["p"], [AB]);
+            } else {
+                assert_eq!(get::<M<(i64, i64)>>(&b)["p"], (2, 1));
+                assert_eq!(get::<M<Ab>>(&b)["p"], AB);
+            }
+        }
+    }
+
+    /// A Dynamic's own types, and those of its shared data.
+    #[test]
+    fn structs_match_dynamic_tuples_by_name() {
+        use std::collections::BTreeMap;
+        type M<T> = BTreeMap<String, T>;
+        let two = |c: &mut AnyColumn| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            for (c, n) in t.columns_mut().iter_mut().zip([2, 1]) {
+                let AnyColumn::I64(c) = c else { panic!() };
+                c.push(n);
+            }
+            Ok(())
+        };
+        for max in ["max_types=8", "max_types=0"] {
+            let mut b = Block::new(&[("f", &format!("Dynamic({max})"))]);
+            let AnyColumn::Dynamic(c) = &mut b.cols[0] else {
+                panic!()
+            };
+            c.push("Tuple(b Int64, a Int64)", two).unwrap();
+            c.push("Array(Tuple(b Int64, a Int64))", |c| {
+                let AnyColumn::Array(c) = c else { panic!() };
+                two(c.inner_mut())?;
+                c.end_row();
+                Ok(())
+            })
+            .unwrap();
+            c.push("Map(String, Tuple(b Int64, a Int64))", |c| {
+                let AnyColumn::Map(c) = c else { panic!() };
+                let AnyColumn::Str(k) = c.keys_mut() else {
+                    panic!()
+                };
+                k.push_str("k");
+                two(c.values_mut())?;
+                c.push_row(1);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read::<Ab>(&b, 0).unwrap(), AB, "{max}");
+            assert_eq!(read::<(i64, i64)>(&b, 0).unwrap(), (2, 1), "{max}");
+            assert_eq!(
+                read::<Value>(&b, 0).unwrap(),
+                Value::Array(vec![Value::I64(2), Value::I64(1)])
+            );
+            assert_eq!(read::<Vec<Ab>>(&b, 1).unwrap(), [AB], "{max}");
+            assert_eq!(read::<M<Ab>>(&b, 2).unwrap()["k"], AB, "{max}");
+            assert_eq!(read::<Vec<(String, Ab)>>(&b, 2).unwrap()[0].1, AB, "{max}");
+        }
+    }
+
+    /// Two structs with fields in another order, written to and read from
+    /// one column in turn.
+    #[test]
+    fn tuple_order_is_each_structs_own() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Ba {
+            b: i64,
+            a: i64,
+        }
+        let mut b = Block::new(&[("f", "Tuple(b Int64, a Int64)")]);
+        for _ in 0..2 {
+            b.append(&F { f: AB }).unwrap();
+            b.append(&F {
+                f: Ba { b: 2, a: 1 },
+            })
+            .unwrap();
+        }
+        for row in 0..4 {
+            assert_eq!(read::<(i64, i64)>(&b, row).unwrap(), (2, 1));
+            assert_eq!(read::<Ab>(&b, row).unwrap(), AB);
+            assert_eq!(read::<Ba>(&b, row).unwrap(), Ba { b: 2, a: 1 });
+        }
+    }
+
+    /// A Tuple with other names than the struct's is read by position, but
+    /// not when that would give a field the value of another one.
+    #[test]
+    fn a_tuple_with_other_names_is_read_by_position() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Abc {
+            a: i64,
+            b: i64,
+            c: i64,
+        }
+        for max in ["max_types=8", "max_types=0"] {
+            for (names, ok) in [
+                (["x", "y"], true),
+                (["a", "x"], true),
+                (["x", "b"], true),
+                (["b", "x"], false),
+                (["x", "a"], false),
+            ] {
+                let ty = format!("Tuple({} Int64, {} Int64)", names[0], names[1]);
+                let mut dynamic = Block::new(&[("f", &format!("Dynamic({max})"))]);
+                let AnyColumn::Dynamic(c) = &mut dynamic.cols[0] else {
+                    panic!()
+                };
+                c.push(&ty, |c| {
+                    let AnyColumn::Tuple(t) = c else { panic!() };
+                    for (c, n) in t.columns_mut().iter_mut().zip([1, 2]) {
+                        let AnyColumn::I64(c) = c else { panic!() };
+                        c.push(n);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                for b in [write(&ty, (1, 2)).unwrap(), dynamic] {
+                    // Twice: the order is kept.
+                    for _ in 0..2 {
+                        let got = read::<Ab>(&b, 0);
+                        if ok {
+                            assert_eq!(got.unwrap(), AB, "{ty}");
+                            continue;
+                        }
+                        let e = got.unwrap_err().to_string();
+                        let field = if names[0] == "b" { "b" } else { "a" };
+                        assert!(e.contains(&format!("field `{field}`")), "{e}");
+                        assert!(e.contains("struct Ab"), "{e}");
+                        if matches!(b.cols[0], AnyColumn::Tuple(_)) {
+                            assert!(e.contains(&ty), "{e}");
+                        }
+                    }
+                    assert_eq!(get::<(i64, i64)>(&b), (1, 2));
+                    assert!(read::<Abc>(&b, 0).is_err());
+                }
+            }
+        }
+    }
+
+    /// A struct goes only to a Tuple with its names, or with none; a refused
+    /// one leaves every column as it was.
+    #[test]
+    fn a_struct_with_other_names_than_a_tuples_is_refused() {
+        #[derive(Serialize)]
+        struct R<T> {
+            id: u8,
+            s: String,
+            f: T,
+        }
+        let by_position = "a Rust tuple goes in by position";
+        for (ty, want) in [
+            ("Tuple(b Int64, x Int64)", "missing: x; unknown: a"),
+            ("Tuple(x Int64, y Int64)", "missing: x, y; unknown: a, b"),
+            ("Tuple(b Int64)", "unknown: a"),
+            ("Tuple(c Int64, b Int64, a Int64)", "missing: c"),
+            ("Tuple(Int64)", "2 fields, not 1"),
+            ("Tuple(Int64, Int64, Int64)", "2 fields, not 3"),
+        ] {
+            let columns = [
+                ty.to_string(),
+                format!("Array({ty})"),
+                format!("Map(String, {ty})"),
+                format!("Nullable({ty})"),
+                format!("JSON(p {ty})"),
+            ];
+            for (i, column) in columns.iter().enumerate() {
+                let key = |v: Value| obj(vec![("p", v)]);
+                let ab = || obj(vec![("a", Value::I64(1)), ("b", Value::I64(2))]);
+                let mut b = Block::new(&[("id", "UInt8"), ("s", "String"), ("f", column)]);
+                let before = b.encoded();
+                let (id, s) = (1, "s".to_string());
+                let map = || std::collections::BTreeMap::from([("p".to_string(), AB)]);
+                let e = match i {
+                    0 => b.append(&R { id, s, f: AB }),
+                    1 => b.append(&R {
+                        id,
+                        s,
+                        f: vec![AB, AB],
+                    }),
+                    3 => b.append(&R { id, s, f: Some(AB) }),
+                    _ => b.append(&R { id, s, f: map() }),
+                }
+                .unwrap_err()
+                .to_string();
+                assert!(e.contains(want), "{column}: {e}");
+                assert!(e.contains(column.as_str()), "{column}: {e}");
+                assert_eq!(e.contains(by_position), !want.contains("not"), "{e}");
+                assert_eq!(b.encoded(), before, "{column}");
+                assert!(b.cols.iter().all(|c| c.is_empty() && c.consistent()));
+                // A `Value` goes the same way.
+                let v = match i {
+                    0 | 3 => ab(),
+                    1 => Value::Array(vec![ab()]),
+                    _ => key(ab()),
+                };
+                let id = 1;
+                let e = b
+                    .append(&R {
+                        id,
+                        s: "s".into(),
+                        f: v,
+                    })
+                    .unwrap_err();
+                assert!(e.to_string().contains(want), "{column}: {e}");
+                assert_eq!(b.encoded(), before, "{column}");
+            }
+        }
+        assert!(write("Variant(Tuple(b Int64, x Int64))", AB).is_err());
+        assert!(write("Variant(Tuple(x Int64, y Int64))", AB).is_err());
+    }
+
+    /// What serde's attributes do to a struct in a Tuple.
+    #[test]
+    fn serde_attributes_of_a_struct_in_a_tuple() {
+        const T: &str = "Tuple(b Int64, a Int64)";
+        fn err<T>(r: Result<T, Error>) -> String {
+            r.err().unwrap().to_string()
+        }
+        // A skipped field is no element, and reads as its default.
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Skip {
+            a: i64,
+            #[serde(skip)]
+            no: i64,
+            b: i64,
+        }
+        let b = write(T, Skip { a: 1, no: 9, b: 2 }).unwrap();
+        assert_eq!(get::<(i64, i64)>(&b), (2, 1));
+        assert_eq!(get::<Skip>(&b), Skip { a: 1, no: 0, b: 2 });
+
+        // One skipped for its value is missing.
+        #[derive(Serialize)]
+        struct SkipIf {
+            a: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            b: Option<i64>,
+        }
+        let b = write(T, SkipIf { a: 1, b: Some(2) }).unwrap();
+        assert_eq!(get::<(i64, i64)>(&b), (2, 1));
+        let e = err(write(T, SkipIf { a: 1, b: None }));
+        assert!(e.contains("missing: b"), "{e}");
+
+        // A default does not stand for an element that is not there.
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Default {
+            a: i64,
+            b: i64,
+            #[serde(default)]
+            c: i64,
+        }
+        let e = err(read::<Default>(&b, 0));
+        assert!(
+            e.contains("3 elements (a, b, c), got invalid length 2"),
+            "{e}"
+        );
+
+        // Names of their own for each direction.
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Split {
+            #[serde(rename(serialize = "a", deserialize = "b"))]
+            x: i64,
+            #[serde(rename(serialize = "b", deserialize = "a"))]
+            y: i64,
+        }
+        let b = write(T, Split { x: 1, y: 2 }).unwrap();
+        assert_eq!(get::<(i64, i64)>(&b), (2, 1));
+        assert_eq!(get::<Split>(&b), Split { x: 2, y: 1 });
+
+        #[derive(Serialize, Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Flat {
+            a: i64,
+            #[serde(flatten)]
+            rest: Rest,
+        }
+        #[derive(Serialize, Deserialize, Debug)]
+        struct Rest {
+            b: i64,
+        }
+        let e = err(write(
+            T,
+            Flat {
+                a: 1,
+                rest: Rest { b: 2 },
+            },
+        ));
+        assert!(
+            e.contains("a Tuple does not take a map or a struct with"),
+            "{e}"
+        );
+        let e = err(read::<Flat>(&b, 0));
+        assert!(e.contains("does not read"), "{e}");
+
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Alias {
+            a: i64,
+            #[serde(alias = "bee")]
+            b: i64,
+        }
+        // An alias is one name more to serde, which gives no way to tell it.
+        let e = err(read::<Alias>(&b, 0));
+        assert!(
+            e.contains("3 elements (a, b, bee), got invalid length 2"),
+            "{e}"
+        );
+    }
+
+    /// Zeros and empty values are values: only a NULL, and an empty object,
+    /// which has no path, are left out.
+    #[test]
+    fn json_rows_keep_zeros_and_empty_values() {
+        #[derive(Serialize)]
+        struct Z {
+            i: i64,
+            f: f64,
+            b: bool,
+            s: String,
+            l: Vec<i64>,
+            m: std::collections::BTreeMap<String, i64>,
+            n: Option<i64>,
+            z: Option<i64>,
+        }
+        let z = Z {
+            i: 0,
+            f: 0.0,
+            b: false,
+            s: String::new(),
+            l: vec![],
+            m: Default::default(),
+            n: None,
+            z: Some(0),
+        };
+        assert_eq!(
+            get::<serde_json::Value>(&write("JSON", z).unwrap()),
+            serde_json::json!({"i": 0, "f": 0.0, "b": false, "s": "", "l": [], "z": 0})
+        );
+    }
+
+    /// A `Value` object is a plain map to other formats, also flattened.
+    #[test]
+    fn value_objects_are_maps_elsewhere() {
+        #[derive(Serialize)]
+        struct R {
+            #[serde(flatten)]
+            v: Value,
+        }
+        let v = obj(vec![("a", obj(vec![("b", Value::I64(1))]))]);
+        let want = serde_json::json!({"a": {"b": 1}});
+        assert_eq!(serde_json::to_value(&v).unwrap(), want);
+        assert_eq!(serde_json::to_value(R { v }).unwrap(), want);
     }
 }

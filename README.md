@@ -142,6 +142,12 @@ cover every column the INSERT takes; when the table has more, list the struct's 
 of up to 65,536 rows or 16 MiB; `with_limits` changes that. For a row type that borrows nothing,
 `RowCursor::into_stream` gives a `Stream` of rows.
 
+A field that is itself a struct reads and writes a `Tuple`, at any depth (in an `Array`, `Nested`,
+`Map`, `Nullable`, and so on). When the elements have the names of the struct's fields (after serde
+renames), they match by name, in any order. A `Tuple` without names matches by position, as Rust
+tuples always do. With other names, a `Tuple` is read by position, unless a name of both is then at
+another position, which is an error; an insert of such a struct is always an error.
+
 ## Queries
 
 Every way of running a query starts from `conn.query(sql)`, which also takes:
