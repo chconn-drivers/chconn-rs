@@ -1409,6 +1409,8 @@ async fn variant_type_order_matches_server() {
     conn.exec("SET allow_suspicious_variant_types = 1")
         .await
         .unwrap();
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_variant_type = 1").await;
     conn.exec("DROP TABLE IF EXISTS chconn_test_variant_order")
         .await
         .unwrap();
@@ -1419,11 +1421,16 @@ async fn variant_type_order_matches_server() {
         "Variant(Enum8('a' = 1, 'b' = -2), Enum8('b' = 1, 'a' = -2))",
         "Nullable(JSON)",
     ] {
-        conn.exec(&format!(
-            "CREATE TABLE chconn_test_variant_order (c {t}) ENGINE = Memory"
-        ))
-        .await
-        .unwrap();
+        let made = conn
+            .exec(&format!(
+                "CREATE TABLE chconn_test_variant_order (c {t}) ENGINE = Memory"
+            ))
+            .await;
+        match made {
+            // 24.8 has no Nullable(JSON).
+            Err(Error::Server(e)) if t == "Nullable(JSON)" && e.code == 43 => continue,
+            r => r.unwrap(),
+        }
         let mut sel = conn
             .query(
                 "SELECT type FROM system.columns \
