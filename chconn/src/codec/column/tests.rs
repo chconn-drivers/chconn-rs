@@ -5856,3 +5856,328 @@ fn nested_values_do_not_change_type_in_shared_data() {
     let e = j.check_write(Some((26, 8))).unwrap_err();
     assert!(e.to_string().contains(nested), "{e}");
 }
+
+/// The default of an Enum is its lowest value, as the server's; it may have
+/// no 0.
+#[test]
+fn enum_default_is_its_lowest_value() {
+    let e = "Enum8('b' = 2, 'a' = 1)";
+    let any = format!("SimpleAggregateFunction(any, {e})");
+    let tuple = format!("Tuple({e}, UInt8)");
+    for (ty, want) in [
+        (e, vec![1]),
+        (&any, vec![1]),
+        ("Enum8('z' = 0, 'n' = -2)", vec![0xFE]),
+        ("Enum16('a' = 300, 'b' = 258)", vec![2, 1]),
+        (&tuple, vec![1, 0]),
+    ] {
+        let bytes = |c: &AnyColumn| {
+            let mut w = Vec::new();
+            c.write(&mut w);
+            w
+        };
+        let t = crate::codec::types::parse(ty).unwrap();
+        let mut c = AnyColumn::for_type(&t).unwrap();
+        c.push_default();
+        assert_eq!(bytes(&c), want, "{ty}");
+        // A typed JSON path that a row lacks, in a shared value too (which has
+        // no SimpleAggregateFunction).
+        let mut j = json_of(&format!("JSON(p {ty})"));
+        j.push_row(|_| Ok(())).unwrap();
+        let JsonValue::Typed { col, .. } = j.get("p", 0) else {
+            panic!()
+        };
+        assert_eq!(bytes(col), want, "{ty}");
+        if ty == any {
+            continue;
+        }
+        let t = crate::codec::types::parse(&format!("JSON(p {ty})")).unwrap();
+        let mut w = Vec::new();
+        crate::codec::column::shared::write_value_type(&t, &mut w).unwrap();
+        w.push(0); // No paths.
+        let (_, c) = decode_shared(&w).unwrap();
+        let AnyColumn::Json(j) = c else { panic!() };
+        let JsonValue::Typed { col, .. } = j.get("p", 0) else {
+            panic!()
+        };
+        assert_eq!(bytes(col), want, "{ty}");
+    }
+}
+
+/// -0.0 is not 0.0, nor one NaN another: each keeps its bits in a dictionary.
+#[test]
+fn lowcard_floats_keep_their_bits() {
+    let bits = [
+        0,
+        1 << 63,
+        0x7FF8 << 48,
+        0xFFF8 << 48,
+        (0x7FF8 << 48) | 1,
+        0,
+    ];
+    for ty in [
+        "LowCardinality(Float64)",
+        "LowCardinality(Nullable(Float64))",
+        "SimpleAggregateFunction(any, LowCardinality(Float64))",
+    ] {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let new = || match AnyColumn::for_type(&t).unwrap() {
+            AnyColumn::LowCardinality(c) => c,
+            c => panic!("{c:?}"),
+        };
+        let mut c = new();
+        for b in bits {
+            c.push_value(|c| {
+                let AnyColumn::F64(c) = c else { panic!() };
+                c.push(f64::from_bits(b));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        let mut got = new();
+        let mut r = Reader::new(&w);
+        got.read_prefix(&mut r).unwrap();
+        got.read(&mut r, bits.len()).unwrap();
+        let values = match got.dict() {
+            AnyColumn::Nullable(n) => n.inner(),
+            d => d,
+        };
+        let AnyColumn::F64(values) = values else {
+            panic!()
+        };
+        for (i, b) in bits.into_iter().enumerate() {
+            assert_eq!(values.values()[got.key(i)].to_bits(), b, "{ty}, row {i}");
+        }
+    }
+}
+
+#[test]
+fn nullable_enum_null_holds_zero() {
+    let ty = crate::codec::types::parse("Nullable(Enum8('n' = -1, 'p' = 2))").unwrap();
+    let AnyColumn::Nullable(mut col) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    col.push_null();
+    let mut bytes = Vec::new();
+    col.write(&mut bytes);
+    assert_eq!(bytes, [1, 0]);
+}
+
+#[test]
+fn shared_nullable_enum_null_holds_zero() {
+    let ty = crate::codec::types::parse("Nullable(Enum16('n' = -300, 'p' = 258))").unwrap();
+    let mut value = Vec::new();
+    super::shared::write_value_type(&ty, &mut value).unwrap();
+    value.push(1);
+    let (got_type, col) = decode_shared(&value).unwrap();
+    assert_eq!(ty, got_type);
+    let mut bytes = Vec::new();
+    col.write(&mut bytes);
+    assert_eq!(bytes, [1, 0, 0]);
+}
+
+#[test]
+fn json_replaced_enum_column_keeps_its_default() {
+    let mut json = json_of("JSON(p Enum8('a' = 1, 'b' = 2))");
+    json.push_row(|row| {
+        row.typed("p", |col| {
+            let mut plain = Num::<i8>::new();
+            plain.push(2);
+            *col = AnyColumn::I8(plain);
+            Ok(())
+        })
+    })
+    .unwrap();
+    json.push_row(|_| Ok(())).unwrap();
+    json.check_write(None).unwrap();
+    let JsonValue::Typed {
+        col: AnyColumn::I8(col),
+        ..
+    } = json.get("p", 1)
+    else {
+        panic!()
+    };
+    assert_eq!(col.values(), &[2, 1]);
+}
+
+#[test]
+fn json_replaced_tuple_keeps_its_enum_default() {
+    let mut json = json_of("JSON(p Tuple(a Enum8('a' = 1, 'b' = 2)))");
+    json.push_row(|row| {
+        row.typed("p", |col| {
+            let AnyColumn::Tuple(t) = col else { panic!() };
+            let mut plain = Num::<i8>::new();
+            plain.push(2);
+            t.columns_mut()[0] = AnyColumn::I8(plain);
+            Ok(())
+        })
+    })
+    .unwrap();
+    json.push_row(|_| Ok(())).unwrap();
+    let JsonValue::Typed {
+        col: AnyColumn::Tuple(t),
+        ..
+    } = json.get("p", 1)
+    else {
+        panic!()
+    };
+    let AnyColumn::I8(col) = &t.columns()[0] else {
+        panic!()
+    };
+    assert_eq!(col.values(), &[2, 1]);
+}
+
+#[test]
+fn num_default_is_num_new() {
+    #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    #[repr(transparent)]
+    struct Byte(u8);
+
+    impl Default for Byte {
+        fn default() -> Self {
+            Self(7)
+        }
+    }
+
+    impl FixedWidth for Byte {
+        fn accepts(ty: &ChType) -> bool {
+            matches!(ty, ChType::UInt8)
+        }
+    }
+
+    let mut col = Num::<Byte>::default();
+    col.push_default();
+    let mut new = Num::<Byte>::new();
+    new.push_default();
+    assert_eq!(col.values(), new.values());
+}
+
+#[test]
+fn enum_default_survives_clear_and_decode() {
+    let ty_name = "Enum16('p' = 258, 'n' = -300)";
+    let ty = crate::codec::types::parse(ty_name).unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    col.push_default();
+    col.push_zero();
+    let mut col = col.clone();
+    col.take_rows(&Pick::Rows(&[1]), &mut Budget::default())
+        .unwrap();
+    col.clear();
+    col.push_default();
+    let AnyColumn::I16(col) = col else { panic!() };
+    assert_eq!(col.values(), &[-300]);
+
+    let make_dynamic = || {
+        let AnyColumn::Dynamic(col) =
+            AnyColumn::for_type(&ChType::Dynamic { max_types: None }).unwrap()
+        else {
+            panic!()
+        };
+        col
+    };
+    let mut dynamic = make_dynamic();
+    dynamic
+        .push(ty_name, |col| {
+            col.push_default();
+            Ok(())
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    dynamic.write_prefix(&mut bytes);
+    dynamic.write(&mut bytes);
+    let mut decoded = make_dynamic();
+    let mut reader = Reader::new(&bytes);
+    decoded.read_prefix(&mut reader).unwrap();
+    decoded.read(&mut reader, 1).unwrap();
+    let DynValue::Typed { col, .. } = decoded.get(0) else {
+        panic!()
+    };
+    let mut col = col.clone();
+    col.push_default();
+    let AnyColumn::I16(col) = col else { panic!() };
+    assert_eq!(col.values(), &[-300, -300]);
+
+    let mut shared = Vec::new();
+    super::shared::write_value_type(&ty, &mut shared).unwrap();
+    shared.extend_from_slice(&258i16.to_le_bytes());
+    let (_, mut col) = decode_shared(&shared).unwrap();
+    col.push_default();
+    let AnyColumn::I16(col) = col else { panic!() };
+    assert_eq!(col.values(), &[258, -300]);
+}
+
+#[test]
+fn json_column_of_another_enum_takes_the_paths_default() {
+    let column = |ty: &str| {
+        let ty = crate::codec::types::parse(ty).unwrap();
+        AnyColumn::for_type(&ty).unwrap()
+    };
+    for (path, other, want) in [
+        ("Enum8('a' = 1, 'b' = 5)", "Enum8('x' = 3, 'b' = 5)", 1i16),
+        ("Int8", "Enum8('x' = 3, 'b' = 5)", 0),
+        (
+            "Enum16('a' = -300, 'b' = 5)",
+            "Enum16('x' = 3, 'b' = 5)",
+            -300,
+        ),
+        ("Int16", "Enum16('x' = 3, 'b' = 5)", 0),
+        (
+            "SimpleAggregateFunction(any, Enum8('a' = 1, 'b' = 5))",
+            "Enum8('x' = 3, 'b' = 5)",
+            1,
+        ),
+    ] {
+        for tuple in [false, true] {
+            let wrap = |ty: &str| match tuple {
+                true => format!("Tuple({ty})"),
+                false => ty.to_string(),
+            };
+            let mut json = json_of(&format!("JSON(p {})", wrap(path)));
+            let mut put = column(&wrap(other));
+            put.push_default();
+            json.push_row(|row| {
+                row.typed("p", |col| {
+                    *col = put;
+                    Ok(())
+                })
+            })
+            .unwrap();
+            json.push_row(|_| Ok(())).unwrap();
+            let JsonValue::Typed { col, .. } = json.get("p", 1) else {
+                panic!()
+            };
+            let col = match col {
+                AnyColumn::Tuple(t) => &t.columns()[0],
+                col => col,
+            };
+            let got: Vec<i16> = match col {
+                AnyColumn::I8(c) => c.values().iter().map(|&x| x.into()).collect(),
+                AnyColumn::I16(c) => c.values().to_vec(),
+                _ => panic!(),
+            };
+            assert_eq!(got, [3, want], "{path} {tuple}");
+        }
+    }
+}
+
+#[test]
+fn binary_enum_type_has_its_values_in_order() {
+    let ty = [0x17, 2, 1, b'b', 5, 1, b'a', 0xff];
+    let got = super::shared::read_type(&mut Reader::new(&ty), 0).unwrap();
+    assert_eq!(got.to_string(), "Enum8('a' = -1, 'b' = 5)");
+    let ty = [0x18, 2, 1, b'b', 5, 0, 1, b'a', 0xff, 0xff];
+    let got = super::shared::read_type(&mut Reader::new(&ty), 0).unwrap();
+    assert_eq!(got.to_string(), "Enum16('a' = -1, 'b' = 5)");
+}
+
+#[test]
+fn default_of_an_enum_with_values_in_any_order() {
+    let values = |v: &[i16]| v.iter().map(|&x| (format!("v{x}"), x)).collect();
+    let mut col = AnyColumn::for_type(&ChType::Enum16(values(&[5, -300, 1]))).unwrap();
+    col.push_default();
+    let AnyColumn::I16(col) = &col else { panic!() };
+    assert_eq!(col.values(), &[-300]);
+}

@@ -52,10 +52,12 @@ impl AnyColumn {
     pub fn for_type(t: &ChType) -> Result<AnyColumn, Error> {
         use ChType as T;
         Ok(match t {
-            T::Int8 | T::Enum8(_) => Self::I8(Num::new()),
+            T::Int8 => Self::I8(Num::new()),
+            T::Enum8(v) => Self::I8(Num::with_default(lowest(v))),
             T::UInt8 => Self::U8(Num::new()),
             T::Bool => Self::Bool(Num::new()),
-            T::Int16 | T::Enum16(_) => Self::I16(Num::new()),
+            T::Int16 => Self::I16(Num::new()),
+            T::Enum16(v) => Self::I16(Num::with_default(lowest(v))),
             T::UInt16 | T::Date => Self::U16(Num::new()),
             T::Int32 | T::Date32 | T::Decimal(..=9, _) | T::Time => Self::I32(Num::new()),
             T::UInt32 | T::DateTime(_) | T::Ipv4 => Self::U32(Num::new()),
@@ -103,6 +105,52 @@ impl AnyColumn {
             other => return Err(Error::Unsupported(other.to_string())),
         })
     }
+}
+
+/// The default of a type, for [`AnyColumn::set_default`].
+#[derive(Debug, Clone)]
+pub(super) enum TypeDefault {
+    I8(Option<i8>),
+    I16(Option<i16>),
+    Tuple(Vec<TypeDefault>),
+    /// Every column of the type has it.
+    Same,
+}
+
+impl TypeDefault {
+    pub(super) fn of(t: &ChType) -> Self {
+        match t {
+            ChType::SimpleAggregateFunction(_, t) => Self::of(t),
+            ChType::Enum8(v) => Self::I8(lowest(v)),
+            ChType::Enum16(v) => Self::I16(lowest(v)),
+            ChType::Int8 => Self::I8(None),
+            ChType::Int16 => Self::I16(None),
+            ChType::Tuple(v) => Self::Tuple(v.iter().map(|(_, t)| Self::of(t)).collect()),
+            _ => Self::Same,
+        }
+    }
+}
+
+impl AnyColumn {
+    /// Gives a column that was put in the place of another the default of
+    /// their type.
+    pub(super) fn set_default(&mut self, default: &TypeDefault) {
+        match (self, default) {
+            (Self::I8(c), TypeDefault::I8(x)) => c.set_default(*x),
+            (Self::I16(c), TypeDefault::I16(x)) => c.set_default(*x),
+            (Self::Tuple(c), TypeDefault::Tuple(v)) => {
+                let cols = c.columns_mut().iter_mut();
+                cols.zip(v).for_each(|(c, x)| c.set_default(x));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An Enum's default, as the server's: its lowest value. A type that was not
+/// parsed can have its values in any order.
+fn lowest<T: Copy + Ord>(values: &[(String, T)]) -> Option<T> {
+    values.iter().map(|(_, x)| *x).min()
 }
 
 macro_rules! each {
@@ -196,6 +244,10 @@ impl Column for AnyColumn {
 
     fn push_default(&mut self) {
         each!(self, c => c.push_default())
+    }
+
+    fn push_zero(&mut self) {
+        each!(self, c => c.push_zero())
     }
 
     fn len(&self) -> usize {

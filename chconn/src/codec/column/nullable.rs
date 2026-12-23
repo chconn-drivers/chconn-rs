@@ -6,7 +6,7 @@ use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
 
-/// A `Nullable(T)` column. NULL rows hold the inner type's default value.
+/// A `Nullable(T)` column. NULL rows hold a zero or empty inner value.
 #[derive(Debug, Clone, Default)]
 pub struct Nullable<C: Column> {
     nulls: Vec<u8>,
@@ -36,7 +36,7 @@ impl<C: Column> Nullable<C> {
         &self.nulls
     }
 
-    /// The values, with the inner default in NULL rows.
+    /// The values, with a zero or empty one in NULL rows.
     pub fn inner(&self) -> &C {
         &self.inner
     }
@@ -55,7 +55,7 @@ impl<C: Column> Nullable<C> {
     }
 
     pub fn push_null(&mut self) {
-        self.inner.push_default();
+        self.inner.push_zero();
         self.nulls.push(1);
     }
 

@@ -186,6 +186,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
                 let name = utf8(r, "Enum8 name")?;
                 v.push((name, r.u8()? as i8));
             }
+            v.sort_by_key(|&(_, value)| value);
             ChType::Enum8(v)
         }
         0x18 => {
@@ -195,6 +196,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
                 let b = r.bytes(2)?;
                 v.push((name, i16::from_le_bytes([b[0], b[1]])));
             }
+            v.sort_by_key(|&(_, value)| value);
             ChType::Enum16(v)
         }
         0x19..=0x1c => {
@@ -508,7 +510,7 @@ impl Gather {
                 let mut dict = Gather::of(base, next, budget)?;
                 if nullable {
                     spend(budget, dict.width())?;
-                    dict.add_default();
+                    dict.add_default(false);
                 }
                 Gather::LowCardinality {
                     nullable,
@@ -592,7 +594,7 @@ impl Gather {
                 nulls.push(u8::from(null));
                 if null {
                     spend(budget, *width)?;
-                    inner.add_default();
+                    inner.add_default(true);
                 } else {
                     inner.add(r, budget)?;
                 }
@@ -682,23 +684,28 @@ impl Gather {
         cells.max(1)
     }
 
-    /// Adds the type's default, as a NULL row of a Nullable holds.
-    fn add_default(&mut self) {
+    /// Adds the type's default, or with `zero` what a NULL row of a Nullable
+    /// holds: 0 for an Enum too.
+    fn add_default(&mut self, zero: bool) {
         match self {
             Gather::Scalar { col, data, .. } => {
-                col.push_default();
+                if zero {
+                    col.push_zero();
+                } else {
+                    col.push_default();
+                }
                 col.write(data);
                 col.clear();
             }
             Gather::Nothing { rows } => *rows += 1,
             Gather::Nullable { nulls, inner, .. } => {
                 nulls.push(1);
-                inner.add_default();
+                inner.add_default(true);
             }
             Gather::Array { ends, .. } | Gather::Map { ends, .. } => {
                 ends.push(ends.last().copied().unwrap_or(0));
             }
-            Gather::Tuple(v) => v.iter_mut().for_each(Gather::add_default),
+            Gather::Tuple(v) => v.iter_mut().for_each(|g| g.add_default(zero)),
             Gather::LowCardinality {
                 nullable,
                 dict,
@@ -708,7 +715,7 @@ impl Gather {
                 if *nullable {
                     keys.push(0);
                 } else {
-                    dict.add_default();
+                    dict.add_default(zero);
                     keys.push(*dict_len);
                     *dict_len += 1;
                 }
@@ -965,7 +972,7 @@ impl JsonGather {
     fn end_row(&mut self, seen: &[bool]) {
         for (k, (_, g, _)) in self.typed.iter_mut().enumerate() {
             if !seen.get(k).copied().unwrap_or(false) {
-                g.add_default();
+                g.add_default(false);
             }
         }
         self.ends.push(self.shared.len() as u64);
