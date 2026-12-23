@@ -4565,51 +4565,74 @@ fn json_refuses_inconsistent_shared_values() {
     );
 }
 
+/// Types every server version refuses, each with its binary encoding.
+const REFUSED_TYPES: [(&str, &str); 38] = [
+    ("DateTime('a b')", "1203612062"),
+    ("DateTime64(3, '../UTC')", "1403062e2e2f555443"),
+    ("Tuple(a Int64, String)", "200201610a0015"),
+    ("Tuple(a Int8, b String, a Int8)", "2003016107016215016107"),
+    ("Tuple(`` Int8)", "20010007"),
+    ("Nested(a Int8, a Int8)", "2f02016107016107"),
+    ("Enum8('a' = 1, 'a' = 2)", "1702016101016102"),
+    ("Enum16('a' = 1, 'b' = 1)", "18020161010001620100"),
+    ("Enum8()", "1700"),
+    ("Array(Nullable(Array(Int8)))", "1e231e07"),
+    ("Array(Nullable(Map(String, Int8)))", "1e23271507"),
+    ("Array(Nullable(Nullable(Int8)))", "1e232307"),
+    ("Array(Nullable(LowCardinality(String)))", "1e232615"),
+    ("Array(Nullable(Ring))", "1e232c0452696e67"),
+    ("LowCardinality(Array(Int8))", "261e07"),
+    ("LowCardinality(LowCardinality(String))", "262615"),
+    ("LowCardinality(Decimal(9, 2))", "26190902"),
+    ("LowCardinality(DateTime64(3))", "261303"),
+    ("LowCardinality(Enum8('a' = 1))", "261701016101"),
+    ("Array(LowCardinality(Nullable(Time64(3))))", "1e26233403"),
+    ("Map(Nullable(String), Int8)", "27231507"),
+    ("Map(LowCardinality(Nullable(String)), Int8)", "2726231507"),
+    ("Array(Variant(Int8, Enum8()))", "1e2a02170007"),
+    (
+        "JSON(a Array(Nullable(Array(Int8))))",
+        "30008008200101611e231e070000",
+    ),
+    ("JSON(a.b Int8, SKIP a)", "30008008200103612e620701016100"),
+    ("JSON(`` Int8)", "30008008200100070000"),
+    ("JSON(SKIP ``)", "300080082000010000"),
+    ("JSON(a BFloat16)", "3000800820010161310000"),
+    ("JSON(a IntervalDay)", "300080082001016122060000"),
+    ("JSON(a Nothing)", "3000800820010161000000"),
+    (
+        "JSON(a Array(Nullable(BFloat16)))",
+        "30008008200101611e23310000",
+    ),
+    (
+        "JSON(a Tuple(b Int8, c IntervalDay))",
+        "30008008200101612002016207016322060000",
+    ),
+    (
+        "JSON(a LowCardinality(BFloat16))",
+        "300080082001016126310000",
+    ),
+    (
+        "JSON(a Variant(Array(Nothing), String))",
+        "30008008200101612a021e00150000",
+    ),
+    ("JSON(a Map(String, Nothing))", "30008008200101612715000000"),
+    ("JSON(a Map(Int8, Int8))", "30008008200101612707070000"),
+    (
+        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
+        "30008008200101611e27261602070000",
+    ),
+    (
+        "Array(JSON(a JSON(b BFloat16)))",
+        "1e300080082001016130008008200101623100000000",
+    ),
+];
+
 /// Types every server version refuses are refused before their value goes
 /// to the shared data, wherever they are in the type.
 #[test]
 fn json_refuses_shared_types_the_server_has_not() {
-    let bad = [
-        "DateTime('a b')",
-        "DateTime64(3, '../UTC')",
-        "Tuple(a Int64, String)",
-        "Tuple(a Int8, b String, a Int8)",
-        "Tuple(`` Int8)",
-        "Nested(a Int8, a Int8)",
-        "Enum8('a' = 1, 'a' = 2)",
-        "Enum16('a' = 1, 'b' = 1)",
-        "Enum8()",
-        "Array(Nullable(Array(Int8)))",
-        "Array(Nullable(Map(String, Int8)))",
-        "Array(Nullable(Nullable(Int8)))",
-        "Array(Nullable(LowCardinality(String)))",
-        "Array(Nullable(Ring))",
-        "LowCardinality(Array(Int8))",
-        "LowCardinality(LowCardinality(String))",
-        "LowCardinality(Decimal(9, 2))",
-        "LowCardinality(DateTime64(3))",
-        "LowCardinality(Enum8('a' = 1))",
-        "Array(LowCardinality(Nullable(Time64(3))))",
-        "Map(Nullable(String), Int8)",
-        "Map(LowCardinality(Nullable(String)), Int8)",
-        "Array(Variant(Int8, Enum8()))",
-        "JSON(a Array(Nullable(Array(Int8))))",
-        "JSON(a.b Int8, SKIP a)",
-        "JSON(`` Int8)",
-        "JSON(SKIP ``)",
-        "JSON(a BFloat16)",
-        "JSON(a IntervalDay)",
-        "JSON(a Nothing)",
-        "JSON(a Array(Nullable(BFloat16)))",
-        "JSON(a Tuple(b Int8, c IntervalDay))",
-        "JSON(a LowCardinality(BFloat16))",
-        "JSON(a Variant(Array(Nothing), String))",
-        "JSON(a Map(String, Nothing))",
-        "JSON(a Map(Int8, Int8))",
-        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
-        "Array(JSON(a JSON(b BFloat16)))",
-    ];
-    for ty in bad {
+    for (ty, _) in REFUSED_TYPES {
         let mut j = json_of("JSON(max_dynamic_paths=0)");
         let r = j.push_row(|r| {
             r.dynamic("p", ty, |c| {
@@ -4900,8 +4923,20 @@ fn json_new_paths_in_later_rows() {
 /// the binary values it holds.
 #[test]
 fn json_refuses_copied_values_of_types_the_server_has_not() {
-    // Array(Nullable(Array(Int8))) [], then Array(Int8) [].
-    for (value, taken) in [("1e231e0700", false), ("1e0700", true)] {
+    let unhex = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let types = REFUSED_TYPES.map(|(ty, hex)| (ty, hex, false));
+    for (ty, hex, taken) in types.into_iter().chain([("Int8", "07", true)]) {
+        // An empty Array of the type.
+        let value = format!("1e{hex}00");
+        // A name left out is read back as an empty one.
+        let name = |t: ChType| t.resolved().to_string().replace("`` ", "");
+        let read = super::shared::read_type(&mut Reader::new(&unhex(hex)), 1).unwrap();
+        assert_eq!(name(read), name(crate::codec::types::parse(ty).unwrap()));
         let array = format!("1e2b0001{value}");
         let holders = [
             array.clone(),
@@ -4910,14 +4945,11 @@ fn json_refuses_copied_values_of_types_the_server_has_not() {
             format!("1e3000002000000001010178{value}"),
         ];
         for hex in holders {
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect();
-            let (ty, col) = decode_shared(&bytes).unwrap();
+            let bytes = unhex(&hex);
+            let (holder, col) = decode_shared(&bytes).unwrap();
             let mut j = json_of("JSON(max_dynamic_paths=0)");
             let r = j.push_row(|r| {
-                r.dynamic("p", &ty.to_string(), |c| {
+                r.dynamic("p", &holder.to_string(), |c| {
                     *c = col;
                     Ok(())
                 })
@@ -4926,7 +4958,10 @@ fn json_refuses_copied_values_of_types_the_server_has_not() {
                 r.unwrap();
                 assert_eq!(j.shared(0).next(), Some((&b"p"[..], &bytes[..])));
             } else {
-                assert!(matches!(&r, Err(Error::Usage(_))), "{hex}: {r:?}");
+                let Err(Error::Usage(m)) = &r else {
+                    panic!("{ty}: {r:?}")
+                };
+                assert!(m.contains("the server has no type"), "{ty}: {m}");
             }
         }
     }
