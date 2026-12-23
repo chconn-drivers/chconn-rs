@@ -234,6 +234,14 @@ pub(super) fn push_one(
     Ok(offset)
 }
 
+/// A callback given the column of `what` put `c` in its place.
+pub(super) fn replaced(what: &str, c: &AnyColumn) -> Error {
+    Error::Usage(format!(
+        "the column of {what} was replaced by a {}, not of its type",
+        c.type_name()
+    ))
+}
+
 #[allow(private_interfaces)]
 impl Column for Variant {
     fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
@@ -398,7 +406,13 @@ impl Column for Variant {
     }
 
     fn check_write(&self) -> Result<(), Error> {
-        self.variants.iter().try_for_each(Column::check_write)
+        for ((t, name), c) in self.types.iter().zip(&self.names).zip(&self.variants) {
+            if t.as_ref().is_some_and(|t| !c.accepts(t)) {
+                return Err(replaced(name, c));
+            }
+            c.check_write()?;
+        }
+        Ok(())
     }
 
     fn encoded_len(&self) -> usize {

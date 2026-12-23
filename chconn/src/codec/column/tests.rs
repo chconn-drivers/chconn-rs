@@ -5365,6 +5365,46 @@ fn prefix_len(j: &Json) -> usize {
     w.len()
 }
 
+/// A callback may replace the column it is given: the block is refused when
+/// that is not one of the member's type.
+#[test]
+fn replaced_member_columns_are_checked() {
+    use crate::codec::types::{parse, parse_sent};
+    let sent = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let hand = "Array(Variant(Tuple(from UInt8), Tuple(a UInt8)))";
+    let mut other = AnyColumn::for_type(&parse_sent(sent).unwrap()).unwrap();
+    other.push_default();
+    let mut text = AnyColumn::Str(Default::default());
+    text.push_default();
+    let mut same = AnyColumn::for_type(&parse(hand).unwrap()).unwrap();
+    same.push_default();
+    for (col, ok) in [(other, false), (text, false), (same, true)] {
+        let put = |c: &mut AnyColumn| {
+            *c = col.clone();
+            Ok(())
+        };
+        let ty = parse(&format!("Variant({hand}, UInt8)")).unwrap();
+        let mut v = AnyColumn::for_type(&ty).unwrap();
+        let AnyColumn::Variant(c) = &mut v else {
+            panic!()
+        };
+        c.push(hand, put).unwrap();
+        assert_eq!(v.check_write().is_ok(), ok);
+        let mut j = json_of(&format!("JSON(t {hand})"));
+        j.push_row(|r| r.typed("t", put)).unwrap();
+        assert_eq!(j.check_write().is_ok(), ok);
+    }
+    let mut d = dynamic_of("Dynamic");
+    d.push("Array(UInt8)", |c| {
+        *c = AnyColumn::Str(Default::default());
+        c.push_default();
+        Ok(())
+    })
+    .unwrap();
+    let e = d.check_write().unwrap_err();
+    assert!(e.to_string().contains("Array(UInt8)"), "{e}");
+}
+
 /// Blocks with more dynamic paths than the type's limit, against the server
 /// named by `CHCONN_TEST_URL`: it holds every value, and its memory tracking
 /// stays sane (before 26.8 it fails or stops on such blocks).

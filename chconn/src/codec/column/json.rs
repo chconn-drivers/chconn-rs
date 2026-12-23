@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use super::kinds::{Budget, Pick, Rollback};
 use super::shared::{SharedWriters, encode_shared, write_value, write_value_type};
+use super::variant::replaced;
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
@@ -705,7 +706,10 @@ impl Column for Json {
     }
 
     fn check_write(&self) -> Result<(), Error> {
-        for c in &self.typed {
+        for ((path, t), c) in self.params.typed_paths.iter().zip(&self.typed) {
+            if !c.accepts(t) {
+                return Err(replaced(&format!("JSON path {path}"), c));
+            }
             c.check_write()?;
         }
         for p in &self.dynamic {
