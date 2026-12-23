@@ -1706,6 +1706,21 @@ fn has_path(v: &Value, path: &str) -> bool {
     }
 }
 
+/// The typed paths below `path`. They are sorted, so these are together, but
+/// not always right after `path`: a `p-x` is between `p` and `p.x`.
+fn below<'a>(
+    typed: &'a [(String, ChType)],
+    path: &str,
+) -> impl Iterator<Item = &'a (String, ChType)> {
+    let from = typed.partition_point(|(p, _)| {
+        let (p, n) = (p.as_bytes(), path.len());
+        (&p[..n.min(p.len())], p.get(n)) < (path.as_bytes(), Some(&b'.'))
+    });
+    typed[from..]
+        .iter()
+        .take_while(move |(p, _)| p.strip_prefix(path).is_some_and(|p| p.starts_with('.')))
+}
+
 /// Sets the paths of `entries` (under `prefix`) in a JSON row.
 fn flatten(
     row: &mut JsonRow<'_>,
@@ -1728,11 +1743,8 @@ fn flatten(
         {
             let ty = params.typed_paths[i].1.to_string();
             if matches!(v, Value::Object(_) | Value::Map(_)) {
-                let below = |p: &str| {
-                    let p = p.strip_prefix(&path).and_then(|p| p.strip_prefix('.'));
-                    p.is_some_and(|p| has_path(&v, p))
-                };
-                if let Some((p, _)) = params.typed_paths.iter().find(|(p, _)| below(p)) {
+                let mut below = below(&params.typed_paths, &path);
+                if let Some((p, _)) = below.find(|(p, _)| has_path(&v, &p[path.len() + 1..])) {
                     return Err(SerError::Value(format!(
                         "JSON path {path} of type {ty}: the object has a value of path {p}, \
                          typed too"
@@ -1754,10 +1766,7 @@ fn flatten(
         if skipped {
             continue;
         }
-        let continues = params.typed_paths.iter().any(|(p, _)| {
-            p.strip_prefix(path.as_str())
-                .is_some_and(|r| r.starts_with('.'))
-        });
+        let continues = below(&params.typed_paths, &path).next().is_some();
         let v = match object(v) {
             Ok(o) => {
                 flatten(row, o, Some(&path), scratch)?;
@@ -2663,7 +2672,9 @@ mod tests {
             let got: serde_json::Value = read(&b, 0).unwrap();
             assert_eq!(got, serde_json::json!({"p": {"a": 7}}));
 
-            let ty = format!("JSON(p {ty}, p.a Int64, p.b.c Int64)");
+            // `p-a` and `p a` are before `p.a` in the order, `p0` after it.
+            let ty =
+                format!("JSON(p {ty}, `p a` Int64, `p-a` Int64, p.a Int64, p.b.c Int64, p0 Int64)");
             let mut b = Block::new(&[("j", &ty)]);
             b.append(&row(vec![("x", int(7)), ("b.x", int(8)), ("ab", int(9))]))
                 .unwrap();
