@@ -4074,6 +4074,146 @@ fn lowcard_truncate_drops_the_entries_of_dropped_rows() {
     assert_eq!((inner.len(), inner.dict().len()), (0, 0));
 }
 
+/// Random pushes, refused rows, truncations, reads and takes leave the bytes
+/// of a column that only ever had the rows kept.
+#[test]
+fn lowcard_truncate_matches_a_column_without_the_dropped_rows() {
+    #[derive(Clone, Copy)]
+    enum Op {
+        Bytes(u8),
+        Value(u8),
+        Default,
+    }
+    type Rows = Vec<Option<Vec<u8>>>;
+    fn push(c: &mut LowCardinality<AnyColumn>, op: Op) {
+        match op {
+            Op::Bytes(v) => assert!(c.push_bytes(&[b'a' + v])),
+            Op::Value(v) => c.push_value(|c| push_str(c, v)).unwrap(),
+            Op::Default => c.push_default(),
+        }
+    }
+    fn push_str(c: &mut AnyColumn, v: u8) -> Result<(), Error> {
+        let AnyColumn::Str(c) = c else { panic!() };
+        c.push(&[b'a' + v]);
+        Ok(())
+    }
+    fn bytes(c: &LowCardinality<AnyColumn>) -> Vec<u8> {
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        w
+    }
+    fn rows(c: &LowCardinality<AnyColumn>) -> Rows {
+        let value = |k| match c.dict() {
+            AnyColumn::Str(s) => Some(s.get(k).to_vec()),
+            AnyColumn::Nullable(n) => match n.inner() {
+                AnyColumn::Str(s) => (n.nulls()[k] == 0).then(|| s.get(k).to_vec()),
+                c => panic!("{c:?}"),
+            },
+            c => panic!("{c:?}"),
+        };
+        (0..c.len()).map(|i| value(c.key(i))).collect()
+    }
+
+    let mut x = 88_172_645_463_325_252u64;
+    let mut random = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 9) as usize % n
+    };
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        let default = (!ty.contains("Nullable")).then(Vec::new);
+        for _ in 0..500 {
+            let Ok(AnyColumn::LowCardinality(c)) =
+                AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap())
+            else {
+                panic!()
+            };
+            let mut c = *c;
+            // The rows kept: those of `base`, then one per op.
+            let mut base = c.clone();
+            let mut ops: Vec<Op> = vec![];
+            let mut want: Rows = vec![];
+            for _ in 0..60 {
+                let mut op = || match random(5) {
+                    0 => Op::Default,
+                    1 => Op::Value(random(8) as u8),
+                    _ => Op::Bytes(random(8) as u8),
+                };
+                let next = [op(), op(), op()];
+                match random(10) {
+                    0..=3 => {
+                        push(&mut c, next[0]);
+                        ops.push(next[0]);
+                        want.push(match next[0] {
+                            Op::Bytes(v) | Op::Value(v) => Some(vec![b'a' + v]),
+                            Op::Default => default.clone(),
+                        });
+                    }
+                    4..=6 => {
+                        for op in &next[..=random(3)] {
+                            push(&mut c, *op);
+                        }
+                        let r = c.push_value(|c| push_str(c, 9).and(Err(refused())));
+                        assert!(r.is_err());
+                        c.truncate(want.len());
+                    }
+                    7 => {
+                        let n = random(want.len() + 1);
+                        c.truncate(n);
+                        want.truncate(n);
+                        if let Some(n) = n.checked_sub(base.len()) {
+                            ops.truncate(n);
+                        } else {
+                            (base, ops) = (c.clone(), vec![]);
+                        }
+                    }
+                    8 => {
+                        let w = bytes(&c);
+                        let mut r = Reader::new(&w);
+                        c.read_prefix(&mut r).unwrap();
+                        c.read(&mut r, want.len()).unwrap();
+                        (base, ops) = (c.clone(), vec![]);
+                    }
+                    _ if !want.is_empty() => {
+                        let at = [random(want.len()) as u32, random(want.len()) as u32];
+                        c.take_rows(&Pick::Rows(&at), &mut Budget::default())
+                            .unwrap();
+                        want = at.iter().map(|&i| want[i as usize].clone()).collect();
+                        (base, ops) = (c.clone(), vec![]);
+                    }
+                    _ => {}
+                }
+                assert_eq!(rows(&c), want, "{ty}");
+                let mut kept = base.clone();
+                ops.iter().for_each(|op| push(&mut kept, *op));
+                assert_eq!(bytes(&c), bytes(&kept), "{ty}");
+            }
+        }
+    }
+}
+
+/// A refused row costs what it pushed, however many rows and entries the
+/// column has.
+#[test]
+fn lowcard_refused_rows_cost_only_themselves() {
+    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
+    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
+        panic!()
+    };
+    let started = std::time::Instant::now();
+    for i in 0..50_000usize {
+        assert!(c.push_bytes(&i.to_le_bytes()));
+        assert!(c.push_bytes(b"new") && c.push_bytes(&i.to_le_bytes()));
+        c.push_default();
+        c.truncate(i + 1);
+    }
+    assert_eq!((c.len(), c.dict().len()), (50_000, 50_000));
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+}
+
 /// A shared value whose parts do not agree would lose some of them.
 #[test]
 fn json_refuses_inconsistent_shared_values() {

@@ -128,6 +128,12 @@ pub trait Column: Send + Sync {
         self.write(w);
     }
 
+    /// The bytes of entry `k` of a dictionary of strings, unless it is NULL.
+    #[doc(hidden)]
+    fn dict_bytes(&self, _k: usize) -> Option<&[u8]> {
+        None
+    }
+
     /// Whether this column is `Nullable` (its LowCardinality dictionary then keeps NULL at index 0).
     #[doc(hidden)]
     fn is_nullable(&self) -> bool {

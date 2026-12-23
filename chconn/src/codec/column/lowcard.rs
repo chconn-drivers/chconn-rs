@@ -29,6 +29,9 @@ pub struct LowCardinality<C: Column> {
     index_valid: bool,
     /// Dictionary key of the default value pushed by `push_default`, if any.
     default_key: Option<u32>,
+    /// The rows that added the last `added.len()` dictionary entries, which
+    /// `truncate` drops with them.
+    added: Vec<usize>,
 }
 
 impl<C: Column> LowCardinality<C> {
@@ -41,6 +44,7 @@ impl<C: Column> LowCardinality<C> {
             index: HashMap::default(),
             index_valid: false,
             default_key: None,
+            added: Vec::new(),
         }
     }
 
@@ -99,6 +103,7 @@ impl LowCardinality<Str> {
         let k = u32::try_from(self.dict.len()).expect("dictionary exceeds u32 keys");
         self.dict.push(v);
         self.index.insert(v.to_vec(), k);
+        self.added.push(self.keys.len());
         self.keys.push(k);
     }
 }
@@ -159,6 +164,7 @@ impl LowCardinality<AnyColumn> {
         }
         let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
         self.index.insert(v.to_vec(), k);
+        self.added.push(self.keys.len());
         self.keys.push(k);
         true
     }
@@ -210,6 +216,7 @@ impl LowCardinality<AnyColumn> {
         }
         self.index_valid = false;
         let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        self.added.push(self.keys.len());
         self.keys.push(k);
         Ok(())
     }
@@ -235,6 +242,7 @@ impl<C: Column> LowCardinality<C> {
     ) -> Result<(), DecodeError> {
         self.index_valid = false;
         self.default_key = None;
+        self.added.clear();
         if rows == 0 {
             self.keys.clear();
             self.dict.clear();
@@ -389,6 +397,7 @@ impl<C: Column> Column for LowCardinality<C> {
     fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len().saturating_mul(size_of::<u32>()))?;
         self.keys = pick.gather(&self.keys);
+        self.added.clear();
         Ok(())
     }
 
@@ -407,9 +416,14 @@ impl<C: Column> Column for LowCardinality<C> {
             Some(k) => k,
             None => {
                 self.dict.push_default();
-                self.index_valid = false;
                 let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+                if self.index_valid
+                    && let Some(v) = self.dict.dict_bytes(k as usize)
+                {
+                    self.index.entry(v.to_vec()).or_insert(k);
+                }
                 self.default_key = Some(k);
+                self.added.push(self.keys.len());
                 k
             }
         };
@@ -426,6 +440,7 @@ impl<C: Column> Column for LowCardinality<C> {
         self.index.clear();
         self.index_valid = false;
         self.default_key = None;
+        self.added.clear();
     }
 
     fn clear_for_more(&mut self) {
@@ -433,8 +448,7 @@ impl<C: Column> Column for LowCardinality<C> {
         self.clear();
     }
 
-    // With the dictionary entries the dropped rows added: those past every
-    // entry of the rows kept.
+    // With the dictionary entries the dropped rows added.
     fn truncate(&mut self, rows: usize) {
         if rows >= self.keys.len() {
             return;
@@ -443,12 +457,20 @@ impl<C: Column> Column for LowCardinality<C> {
             self.clear();
             return;
         }
-        let kept = self.keys[..rows].iter().max().copied();
-        let added = self.keys[rows..].iter().filter(|&&k| Some(k) > kept);
-        if let Some(&end) = added.min() {
-            self.dict.truncate(end as usize);
-            self.index.retain(|_, k| *k < end);
-            self.default_key = self.default_key.filter(|&k| k < end);
+        let mut end = self.dict.len();
+        while self.added.pop_if(|row| *row >= rows).is_some() {
+            end -= 1;
+            // A value pushed twice is indexed by its first entry.
+            if self.index_valid
+                && let Some(v) = self.dict.dict_bytes(end)
+                && self.index.get(v) == Some(&(end as u32))
+            {
+                self.index.remove(v);
+            }
+        }
+        if end < self.dict.len() {
+            self.dict.truncate(end);
+            self.default_key = self.default_key.filter(|&k| (k as usize) < end);
         }
         self.keys.truncate(rows);
     }

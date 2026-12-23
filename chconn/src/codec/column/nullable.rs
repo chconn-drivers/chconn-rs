@@ -167,6 +167,10 @@ impl<C: Column> Column for Nullable<C> {
         self.inner.write(w);
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        self.inner.dict_bytes(k).filter(|_| self.nulls[k] == 0)
+    }
+
     fn is_nullable(&self) -> bool {
         true
     }
