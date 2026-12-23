@@ -9,6 +9,7 @@
 
 use super::kinds::{Budget, Pick};
 use super::shared::SHARED;
+use super::variant::push_one;
 use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
@@ -49,7 +50,7 @@ pub struct Dynamic {
     /// The type's `max_types` (32 when it gives none).
     max_types: u32,
     /// The row whose push added each member; 0 for one of a block read, which
-    /// so stays when `truncate` leaves it no rows.
+    /// so stays when `truncate` leaves it no rows, until its place is needed.
     added: Vec<usize>,
     /// Its member with no type is the shared variant.
     variant: Variant,
@@ -130,17 +131,38 @@ impl Dynamic {
         if let Some(d) = self.member(&name) {
             return self.variant.push_at(d, f);
         }
-        let held = self.added.len() - 1;
-        if held >= MAX_DYNAMIC_TYPES as usize {
+        let full = self.added.len() > MAX_DYNAMIC_TYPES as usize;
+        if full && !self.used().contains(&false) {
             return Err(Error::Usage(format!(
                 "a Dynamic block holds at most {MAX_DYNAMIC_TYPES} types; {name} would be one more"
             )));
         }
         let mut col = AnyColumn::for_type(&ty)?;
         col.set_layout(self.layout);
-        let d = self.variant.push_new(name, ty, col, f)?;
+        push_one(&name, &mut col, f)?;
+        if full {
+            self.retain_members(&self.used());
+        }
+        let d = self.variant.push_new(name, ty, col);
         self.added.insert(d, self.len() - 1);
         Ok(())
+    }
+
+    /// Which members hold rows, the shared variant always among them.
+    fn used(&self) -> Vec<bool> {
+        let v = &self.variant;
+        (0..self.added.len())
+            .map(|d| v.types()[d].is_none() || !v.variant(d as u8).is_empty())
+            .collect()
+    }
+
+    /// Drops the members for which `keep` is false; they must hold no rows.
+    fn retain_members(&mut self, keep: &[bool]) {
+        if keep.contains(&false) {
+            self.variant.retain_members(keep);
+            let mut it = keep.iter();
+            self.added.retain(|_| *it.next().unwrap());
+        }
     }
 
     /// Appends a NULL row.
@@ -321,11 +343,7 @@ impl Column for Dynamic {
             .zip(&self.added)
             .map(|(t, &row)| t.is_none() || row < rows)
             .collect();
-        if keep.contains(&false) {
-            self.variant.retain_members(&keep);
-            let mut it = keep.iter();
-            self.added.retain(|_| *it.next().unwrap());
-        }
+        self.retain_members(&keep);
     }
 
     fn consistent(&self) -> bool {

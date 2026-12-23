@@ -4797,3 +4797,52 @@ fn lowcard_push_value_indexes_nothing() {
     assert!(c.push_bytes(b"a") && c.push_bytes(b"b"));
     assert_eq!((c.keys(), c.indexed()), (&[0, 1, 2, 3, 1, 2][..], 4));
 }
+
+/// The types of a block read whose rows are gone make room for a new one,
+/// once its value was taken.
+#[test]
+fn dynamic_types_without_rows_make_room() {
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let mut d = dynamic_of("Dynamic");
+    for i in 0..254 {
+        d.push(&format!("FixedString({})", i + 1), one).unwrap();
+    }
+    let full = bytes(&d);
+    let mut r = Reader::new(&full);
+    d.read_prefix(&mut r).unwrap();
+    d.read(&mut r, 254).unwrap();
+    assert!(d.push("UUID", one).is_err());
+    d.truncate(100);
+    let before = bytes(&d);
+    assert!(d.push("UUID", |_| Err(refused())).is_err());
+    assert_eq!(bytes(&d), before);
+    d.push("UUID", one).unwrap();
+    d.push("FixedString(200)", one).unwrap();
+    assert!(d.consistent());
+    let names: Vec<String> = (0..102)
+        .map(|i| match d.get(i) {
+            DynValue::Typed { ty, .. } => ty.to_string(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    let want: Vec<String> = (1..=100)
+        .map(|n| format!("FixedString({n})"))
+        .chain(["UUID".into(), "FixedString(200)".into()])
+        .collect();
+    assert_eq!(names, want);
+    let w = bytes(&d);
+    let mut back = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 102).unwrap();
+    assert_eq!(bytes(&back), w);
+}

@@ -106,16 +106,10 @@ impl Variant {
         Ok(())
     }
 
-    /// [`push`](Self::push) to a new member, added at its place by name; the
-    /// rows of the members after it keep their values. Returns its index.
-    pub(crate) fn push_new(
-        &mut self,
-        name: String,
-        ty: ChType,
-        mut col: AnyColumn,
-        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
-    ) -> Result<usize, Error> {
-        let offset = push_one(&name, &mut col, f)?;
+    /// Appends a row of a new member whose column `col` holds the row's value
+    /// alone. The member is added at its place by name; the rows of the
+    /// members after it keep their values. Returns its index.
+    pub(crate) fn push_new(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
         let d = self.names.partition_point(|n| *n < name);
         let at = d as u8;
         for x in &mut self.discriminators {
@@ -125,8 +119,8 @@ impl Variant {
         self.types.insert(d, Some(ty));
         self.variants.insert(d, col);
         self.discriminators.push(at);
-        self.offsets.push(offset);
-        Ok(d)
+        self.offsets.push(0);
+        d
     }
 
     /// Appends a NULL row.
@@ -206,7 +200,7 @@ impl Variant {
 /// Pushes the one value of `f` to `col`, the member of type `type_name`, and
 /// returns its row there. The member is rolled back when `f` fails, panics
 /// or pushes some other number of values.
-fn push_one(
+pub(super) fn push_one(
     type_name: &str,
     col: &mut AnyColumn,
     f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
