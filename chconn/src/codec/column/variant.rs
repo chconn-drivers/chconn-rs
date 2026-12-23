@@ -129,6 +129,19 @@ impl Variant {
         self.offsets.push(0);
     }
 
+    /// Puts `n` NULL rows before the others.
+    pub(crate) fn lead_nulls(&mut self, n: usize) {
+        let rows = n + self.len();
+        let mut discriminators = Vec::with_capacity(rows + 1);
+        discriminators.resize(n, NULL);
+        discriminators.append(&mut self.discriminators);
+        self.discriminators = discriminators;
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.resize(n, 0);
+        offsets.append(&mut self.offsets);
+        self.offsets = offsets;
+    }
+
     /// A Variant of `members` already sorted by name, each `(name, type,
     /// column)`; for Dynamic, whose shared variant is a member named
     /// `SharedVariant` with no type.

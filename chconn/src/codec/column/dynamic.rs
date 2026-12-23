@@ -174,6 +174,12 @@ impl Dynamic {
         self.variant.push_null();
     }
 
+    /// Puts `n` NULL rows before the others.
+    pub(super) fn lead_nulls(&mut self, n: usize) {
+        self.variant.lead_nulls(n);
+        self.added.iter_mut().for_each(|row| *row += n);
+    }
+
     /// The typed member named `name`.
     fn member(&self, name: &str) -> Option<usize> {
         self.variant

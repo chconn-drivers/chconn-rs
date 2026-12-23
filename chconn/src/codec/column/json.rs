@@ -85,7 +85,8 @@ struct DynPath {
     name: String,
     /// The path's bytes when they are not UTF-8; written back as they came.
     raw: Option<Vec<u8>>,
-    /// The row whose push added it; 0 for one of the block read.
+    /// The row whose push added it; 0 for one of the block read. Until that
+    /// row is whole, `col` holds its value alone.
     added: usize,
     col: Dynamic,
 }
@@ -192,7 +193,9 @@ impl Json {
             }
         }
         for p in &mut self.dynamic {
-            if p.col.len() == rows {
+            if p.added == rows && rows > 0 {
+                p.col.lead_nulls(rows);
+            } else if p.col.len() == rows {
                 p.col.push_null();
             }
         }
@@ -379,7 +382,10 @@ impl JsonRow<'_> {
             )));
         }
         let k = match self.json.dynamic_index(path) {
-            Ok(k) if self.json.dynamic[k].col.len() > self.rows => {
+            Ok(k)
+                if self.json.dynamic[k].col.len() > self.rows
+                    || (self.json.dynamic[k].added == self.rows && self.rows > 0) =>
+            {
                 return Err(Error::Usage(format!("JSON path {path} is given twice")));
             }
             Ok(k) => k,
@@ -393,7 +399,6 @@ impl JsonRow<'_> {
             Err(k) => {
                 let mut d = Dynamic::new(self.json.params.max_dynamic_types);
                 d.set_layout(self.json.layout);
-                (0..self.rows).for_each(|_| d.push_null());
                 d.push(type_name, f)?;
                 self.json.dynamic.insert(
                     k,
@@ -619,7 +624,8 @@ impl Column for Json {
         let rows = rows.min(self.len());
         self.typed.iter_mut().for_each(|c| c.truncate(rows));
         self.dynamic.retain_mut(|p| {
-            if p.col.len() <= rows {
+            // One the row being pushed added may have fewer rows.
+            if p.col.len() <= rows && (rows == 0 || p.added < rows) {
                 return true;
             }
             p.col.truncate(rows);

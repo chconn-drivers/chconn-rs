@@ -4846,3 +4846,52 @@ fn dynamic_types_without_rows_make_room() {
     back.read(&mut r, 102).unwrap();
     assert_eq!(bytes(&back), w);
 }
+
+/// Also a refused row with a path the column has not.
+#[test]
+fn json_refused_new_paths_cost_only_themselves() {
+    assert_fast("JSON", |c| {
+        let AnyColumn::Json(j) = c else { panic!() };
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            j.push_row(|r| r.dynamic("p", "Int64", int64(1))).unwrap();
+            let e = j.push_row(|r| {
+                r.dynamic("new", "Int64", int64(2))?;
+                Err(refused())
+            });
+            assert!(e.is_err());
+        }
+        assert_eq!(j.paths().collect::<Vec<_>>(), ["p"]);
+        started
+    });
+}
+
+/// A path pushed first in a later row, and again there, in rows with others.
+#[test]
+fn json_new_paths_in_later_rows() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| r.dynamic("b", "Int64", int64(1))).unwrap();
+    j.push_row(|_| Ok(())).unwrap();
+    let new = |j: &mut Json, v| {
+        j.push_row(|r| {
+            r.dynamic("a", "Int64", int64(v))?;
+            let e = r.dynamic("a", "Int64", int64(v));
+            assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+            r.dynamic("c", "String", string("x"))
+        })
+        .unwrap();
+        assert!(j.consistent());
+    };
+    new(&mut j, 2);
+    j.push_row(|r| r.dynamic("a", "String", string("y")))
+        .unwrap();
+    let want = ["{b: Int64 1}", "{}", "{a: Int64 2, c: String x}"];
+    assert_eq!(json_rows(&j)[..3], want);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), json_rows(&j));
+    j.truncate(3);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), want);
+    j.truncate(2);
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+    new(&mut j, 2);
+    assert_eq!(json_rows(&j), want);
+}
