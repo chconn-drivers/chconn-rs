@@ -5582,3 +5582,33 @@ async fn json_blocks_over_their_limit_insert() {
     }
     conn.exec(&format!("DROP TABLE {t}")).await.unwrap();
 }
+
+/// A push finds the member of a block read by any spelling, its Variant's
+/// members in the server's order.
+#[test]
+fn dynamic_push_finds_a_variant_type_read() {
+    let sent = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    w.extend(wire_str(sent.as_bytes()));
+    w.extend([0; 16]); // Prefixes of the Dynamic's Variant and the member's.
+    w.push(0);
+    w.extend([0; 8]); // An empty array.
+    let mut d = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    d.read_prefix(&mut r).unwrap();
+    d.read(&mut r, 1).unwrap();
+    assert_eq!(r.remaining(), 0);
+    for ty in [
+        sent,
+        "Array(Variant(Tuple(a UInt8), Tuple(`from` UInt8)))",
+        "Array(Variant(Tuple(`from` UInt8), Tuple(a UInt8)))",
+    ] {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        let i = d.len() - 1;
+        assert!(matches!(d.get(i), DynValue::Typed { row, .. } if row == i));
+    }
+}

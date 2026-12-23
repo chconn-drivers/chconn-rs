@@ -145,10 +145,17 @@ impl Dynamic {
         let name = ty.to_string();
         // A server may write the type with fewer quotes, or more.
         let bare = |n: &str| n.replace('`', "");
-        let types = self.variant.types().iter();
-        let same = types
-            .zip(self.variant.names())
-            .position(|(t, n)| t.as_ref() == Some(&ty) && bare(n) == bare(&name));
+        let types = || self.variant.types().iter().zip(self.variant.names());
+        let same = types()
+            .position(|(t, n)| t.as_ref() == Some(&ty) && bare(n) == bare(&name))
+            .or_else(|| {
+                // One read may have a Variant's members in another order.
+                let sorted = |t: &ChType| parse(&t.to_string()).is_ok_and(|t| t == ty);
+                let find = |(t, n): (&Option<ChType>, &String)| {
+                    t.as_ref().is_some_and(sorted) && !n.contains("Nested(")
+                };
+                ty.order_varies().then(|| types().position(find))?
+            });
         if let Some(d) = same {
             return self.variant.push_at(d, f);
         }
