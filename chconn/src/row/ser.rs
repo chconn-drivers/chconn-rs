@@ -4272,4 +4272,194 @@ mod tests {
         assert_eq!(serde_json::to_value(&v).unwrap(), want);
         assert_eq!(serde_json::to_value(R { v }).unwrap(), want);
     }
+
+    /// A newtype struct is written and read as the value in it, wherever it is.
+    #[test]
+    fn newtype_structs_are_the_value_in_them() {
+        use std::collections::BTreeMap;
+        use std::fmt::Debug;
+        #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
+        struct W<T>(T);
+        #[derive(Serialize)]
+        struct F<T> {
+            f: T,
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+        struct Ab {
+            a: i64,
+            b: String,
+        }
+        fn go<T, P>(ty: &str, wrapped: T, plain: P) -> Vec<String>
+        where
+            T: Serialize + for<'a> Deserialize<'a> + Debug + PartialEq,
+            P: Serialize + for<'a> Deserialize<'a> + Debug + PartialEq,
+        {
+            let mut b = Block::new(&[("f", ty)]);
+            let mut p = Block::new(&[("f", ty)]);
+            p.append(&F { f: &plain }).unwrap();
+            let mut bad = Vec::new();
+            match b.append(&F { f: &wrapped }) {
+                Ok(()) if b.encoded() == p.encoded() => {}
+                r => bad.push(format!("write {ty} {wrapped:?}: {r:?}")),
+            }
+            match read::<T>(&p, 0) {
+                Ok(v) if v == wrapped => {}
+                r => bad.push(format!(
+                    "read {ty} {wrapped:?}: {:?}",
+                    r.map_err(|e| e.to_string())
+                )),
+            }
+            bad
+        }
+        let s = || "s".to_string();
+        let map = || BTreeMap::from([(s(), 1i64)]);
+        let mut bad = Vec::new();
+        for (int, text, array, m) in [
+            ("Int64", "String", "Array(Int64)", "Map(String, Int64)"),
+            ("Dynamic", "Dynamic", "Dynamic", "JSON"),
+            (
+                "Dynamic(max_types=0)",
+                "Dynamic(max_types=0)",
+                "Dynamic(max_types=0)",
+                "JSON(max_dynamic_paths=0)",
+            ),
+            (
+                "Variant(Int64, String)",
+                "Variant(Int64, String)",
+                "Variant(Array(Int64), String)",
+                "Variant(Int64, Map(String, Int64))",
+            ),
+        ] {
+            bad.extend(go(int, W(1i64), 1i64));
+            bad.extend(go(int, W(W(1i64)), 1i64));
+            bad.extend(go(text, W(s()), s()));
+            bad.extend(go(array, W(vec![1i64, 2]), vec![1i64, 2]));
+            bad.extend(go(array, vec![W(1i64), W(2)], vec![1i64, 2]));
+            bad.extend(go(m, W(map()), map()));
+            bad.extend(go(m, BTreeMap::from([(W(s()), W(1i64))]), map()));
+            if int != "Int64" {
+                bad.extend(go(int, W(None::<i64>), None::<i64>));
+                bad.extend(go(int, W(Some(1i64)), Some(1i64)));
+            }
+        }
+        for ty in ["Nullable(Int64)", "Nullable(Int32)"] {
+            bad.extend(go(ty, W(None::<i32>), None::<i32>));
+            bad.extend(go(ty, W(Some(1i32)), Some(1i32)));
+            bad.extend(go(ty, Some(W(1i32)), Some(1i32)));
+            bad.extend(go(ty, None::<W<i32>>, None::<i32>));
+        }
+        let lc = "LowCardinality(Nullable(String))";
+        bad.extend(go(lc, W(Some(s())), Some(s())));
+        bad.extend(go(lc, Some(W(s())), Some(s())));
+        bad.extend(go(lc, W(None::<String>), None::<String>));
+        bad.extend(go("Bool", W(true), true));
+        bad.extend(go("Tuple(Int64, String)", W((1i64, s())), (1i64, s())));
+        bad.extend(go("Tuple(Int64, String)", (W(1i64), W(s())), (1i64, s())));
+        bad.extend(go(
+            "Array(Array(Int64))",
+            W(vec![W(vec![1i64])]),
+            vec![vec![1i64]],
+        ));
+        bad.extend(go(
+            "Array(Nullable(Int64))",
+            vec![W(Some(1i64)), W(None)],
+            vec![Some(1i64), None],
+        ));
+        bad.extend(go(
+            "Map(String, Array(Int64))",
+            BTreeMap::from([(W(s()), W(vec![1i64]))]),
+            BTreeMap::from([(s(), vec![1i64])]),
+        ));
+        bad.extend(go(
+            "Map(String, Int64)",
+            W(vec![W((s(), 1i64))]),
+            vec![(s(), 1i64)],
+        ));
+        bad.extend(go("String", W(vec![1u8, 2]), vec![1u8, 2]));
+        bad.extend(go("String", vec![W(1u8), W(2)], vec![1u8, 2]));
+        bad.extend(go("FixedString(2)", W([1u8, 2]), [1u8, 2]));
+        bad.extend(go("FixedString(2)", [W(1u8), W(2)], [1u8, 2]));
+        bad.extend(go("Int256", W(1i64), 1i64));
+        bad.extend(go("UUID", W((W(1u64), W(2u64))), (1u64, 2u64)));
+        let ab = || Ab { a: 1, b: s() };
+        fn nested<T>(v: T) -> BTreeMap<String, T> {
+            BTreeMap::from([("s".to_string(), v)])
+        }
+        bad.extend(go("JSON", W(ab()), ab()));
+        bad.extend(go("JSON", nested(W(ab())), nested(ab())));
+        bad.extend(go(
+            "JSON(max_dynamic_paths=0)",
+            nested(W(ab())),
+            nested(ab()),
+        ));
+        bad.extend(go("JSON(s JSON)", nested(W(ab())), nested(ab())));
+        const T: &str = "Tuple(b String, a Int64)";
+        bad.extend(go(T, W(ab()), ab()));
+        bad.extend(go(T, W(W(ab())), ab()));
+        bad.extend(go(&format!("Nullable({T})"), Some(W(ab())), Some(ab())));
+        bad.extend(go(&format!("Nullable({T})"), W(Some(ab())), Some(ab())));
+        bad.extend(go(&format!("Array({T})"), vec![W(ab())], vec![ab()]));
+        bad.extend(go(
+            &format!("Map(String, {T})"),
+            nested(W(ab())),
+            nested(ab()),
+        ));
+        bad.extend(go(&format!("Variant({T}, String)"), W(ab()), ab()));
+        bad.extend(go(&format!("JSON(s {T})"), nested(W(ab())), nested(ab())));
+        bad.extend(go(
+            &format!("Tuple(s String, x {T})"),
+            (s(), W(ab())),
+            (s(), ab()),
+        ));
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        #[serde(untagged)]
+        enum U<T> {
+            S(T),
+        }
+        bad.extend(go(T, U::S(W(ab())), U::S(ab())));
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_newtype_of_a_number_does_not_read_a_tuple_or_array() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct W(i64);
+        for ty in ["Tuple(b Int64, a Int64)", "Tuple(Int64, Int64)"] {
+            assert!(read::<W>(&write(ty, (2, 1)).unwrap(), 0).is_err(), "{ty}");
+        }
+        let b = write("Array(Int64)", vec![2, 1]).unwrap();
+        assert!(read::<W>(&b, 0).is_err());
+    }
+
+    /// Also from the shared data, where a `Value` still reads a Tuple with
+    /// names as an array.
+    #[test]
+    fn newtype_structs_and_values_read_shared_tuples() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct W<T>(T);
+        for max in ["max_types=8", "max_types=0"] {
+            let mut b = Block::new(&[("f", &format!("Dynamic({max})"))]);
+            let AnyColumn::Dynamic(c) = &mut b.cols[0] else {
+                panic!()
+            };
+            c.push("Array(Tuple(b Int64, a Int64))", |c| {
+                let AnyColumn::Array(c) = c else { panic!() };
+                let AnyColumn::Tuple(t) = c.inner_mut() else {
+                    panic!()
+                };
+                for (c, n) in t.columns_mut().iter_mut().zip([2, 1]) {
+                    let AnyColumn::I64(c) = c else { panic!() };
+                    c.push(n);
+                }
+                c.end_row();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(get::<W<Vec<W<Ab>>>>(&b), W(vec![W(AB)]), "{max}");
+            assert_eq!(get::<Vec<W<(i64, i64)>>>(&b), [W((2, 1))], "{max}");
+            let two = Value::Array(vec![Value::I64(2), Value::I64(1)]);
+            assert_eq!(get::<Vec<Value>>(&b), [two], "{max}");
+        }
+    }
 }

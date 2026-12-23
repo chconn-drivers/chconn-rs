@@ -22,6 +22,8 @@
   its names, unless one of them has exactly its types, or when none does and several members have
   exactly its types: a `Map` and a `Tuple` without names, or two `Map`s of which one has a `Tuple`
   for a struct inside it, as in `Variant(Map(String, Map(String, T)), Map(String, Tuple(a T, b T)))`.
+- **Breaking:** a newtype struct reads the value in it, so `struct W(i64)` on a `Tuple` or `Array` is
+  an error; it read the first element.
 - Values that a server would store and then fail to read are refused when they are pushed: types that
   no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
   (#4, #5).
@@ -51,4 +53,11 @@
   crate did were taken for one another, as in `Variant(Tuple(a UInt8), Tuple(table UInt8))` (#5).
 - A push callback that replaces a column with one of another type is an error of the insert; its
   values were sent as the declared type's (#5).
+- A newtype struct field can be read; before, only one with `#[serde(transparent)]` could.
+- A row whose object at a typed `JSON` path has a value of another typed path is refused; the value
+  was stored in the wrong path. Read errors name the `JSON` path (#6).
+- A `Variant` member with a type name that only a server writes, as `JSON(skip Array(UInt8))` from
+  24.8, can be pushed to by that name; it was an error (#6).
+- The default of an `Enum` is its lowest value, as on the server, for example in a `JSON` row without
+  a typed `Enum` path; it was 0, which the `Enum` may not have (#7).
 - `Int256`, `UInt256` and `Decimal` of more than 38 digits on big-endian machines (#5).
