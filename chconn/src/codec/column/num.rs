@@ -77,19 +77,27 @@ pub(super) fn put_le<T: FixedWidth>(x: &T, w: &mut Vec<u8>) {
 #[derive(Debug, Clone, Default)]
 pub struct Num<T: FixedWidth> {
     pub(super) v: Vec<T>,
-    /// The type's default: 0, but for an Enum.
-    default: T,
+    /// The default of an Enum, for others `None`: 0.
+    default: Option<T>,
 }
 
 impl<T: FixedWidth> Num<T> {
     pub fn new() -> Self {
-        Self::with_default(T::zeroed())
+        Self {
+            v: Vec::new(),
+            default: None,
+        }
+    }
+
+    /// Sets the default if there is none.
+    pub(super) fn init_default(&mut self, default: impl FnOnce() -> T) {
+        self.default.get_or_insert_with(default);
     }
 
     pub(super) fn with_default(default: T) -> Self {
         Self {
             v: Vec::new(),
-            default,
+            default: Some(default),
         }
     }
 
@@ -151,10 +159,10 @@ impl<T: FixedWidth> Column for Num<T> {
     }
 
     fn push_default(&mut self) {
-        self.v.push(self.default);
+        self.v.push(self.default.unwrap_or(T::zeroed()));
     }
 
-    fn push_sparse_default(&mut self) {
+    fn push_zero(&mut self) {
         self.v.push(T::zeroed());
     }
 

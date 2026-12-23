@@ -145,10 +145,10 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn push_default(&mut self);
 
-    /// Appends the value of the rows that a sparse column leaves out: as
-    /// [`push_default`](Column::push_default), but 0 for an Enum too.
+    /// Appends the value of the rows that a sparse column leaves out, and of
+    /// a NULL: as [`push_default`](Column::push_default), but 0 for an Enum.
     #[doc(hidden)]
-    fn push_sparse_default(&mut self) {
+    fn push_zero(&mut self) {
         self.push_default();
     }
 

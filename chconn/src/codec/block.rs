@@ -1050,6 +1050,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sparse_nullable_enum_nulls_hold_zero() {
+        let ty = "Nullable(Enum8('n' = -1, 'z' = 0, 'p' = 2))";
+        let mut rest = vec![1, 1];
+        rest.extend(groups(3, &[1]));
+        rest.push(2);
+        let bytes = raw_block(3, &[("a", ty, rest)]);
+        let mut bound = crate::codec::column::Nullable::new(Num::<i8>::new());
+        assert_eq!(
+            decode_block(&mut Reader::new(&bytes), TCP, &mut (&mut bound,), &mut None),
+            Ok(3)
+        );
+        assert_eq!(bound.nulls(), &[1, 0, 1]);
+        assert_eq!(bound.inner().values(), &[0, 2, 0]);
+
+        let mut cols = Vec::new();
+        assert_eq!(
+            decode_block_any(&mut Reader::new(&bytes), TCP, &mut cols, &mut None),
+            Ok(3)
+        );
+        let AnyColumn::Nullable(col) = &cols[0] else {
+            panic!()
+        };
+        assert_eq!(col.nulls(), &[1, 0, 1]);
+        let AnyColumn::I8(inner) = col.inner() else {
+            panic!()
+        };
+        assert_eq!(inner.values(), &[0, 2, 0]);
+    }
+
     /// Where the type cannot be sparse, the server reads a sparse kind as
     /// the default one, and so does the client.
     #[test]

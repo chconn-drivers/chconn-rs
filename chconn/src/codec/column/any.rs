@@ -107,6 +107,23 @@ impl AnyColumn {
     }
 }
 
+impl AnyColumn {
+    /// Sets the default of an Enum in a column of type `t` that
+    /// [`for_type`](Self::for_type) did not make.
+    pub(super) fn init_default(&mut self, t: &ChType) {
+        match (self, t) {
+            (c, ChType::SimpleAggregateFunction(_, t)) => c.init_default(t),
+            (Self::I8(c), ChType::Enum8(v)) => c.init_default(|| lowest(v)),
+            (Self::I16(c), ChType::Enum16(v)) => c.init_default(|| lowest(v)),
+            (Self::Tuple(c), ChType::Tuple(v)) => {
+                let cols = c.columns_mut().iter_mut();
+                cols.zip(v).for_each(|(c, (_, t))| c.init_default(t));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// An Enum's default, as the server's: its lowest value.
 fn lowest<T: Copy + Ord + Default>(values: &[(String, T)]) -> T {
     values.iter().map(|(_, x)| *x).min().unwrap_or_default()
@@ -205,8 +222,8 @@ impl Column for AnyColumn {
         each!(self, c => c.push_default())
     }
 
-    fn push_sparse_default(&mut self) {
-        each!(self, c => c.push_sparse_default())
+    fn push_zero(&mut self) {
+        each!(self, c => c.push_zero())
     }
 
     fn len(&self) -> usize {

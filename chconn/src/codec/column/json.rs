@@ -188,8 +188,11 @@ impl Json {
         let typed_seen = std::mem::take(&mut row.typed_seen);
         let shared = std::mem::take(&mut row.shared);
         drop(row);
-        for (c, seen) in self.typed.iter_mut().zip(typed_seen) {
+        let types = self.params.typed_paths.iter().map(|(_, t)| t);
+        for ((c, t), seen) in self.typed.iter_mut().zip(types).zip(typed_seen) {
             if !seen {
+                // A callback may have put another column in the place.
+                c.init_default(t);
                 c.push_default();
             }
         }

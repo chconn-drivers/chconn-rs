@@ -313,7 +313,7 @@ impl SparseState {
         let k = self.values.len();
         debug_assert_eq!(col.len(), k);
         if k < rows {
-            col.push_sparse_default();
+            col.push_zero();
             let at = &self.values;
             col.take_rows(&Pick::Sparse { at, fill: k, rows }, budget)?;
         }
