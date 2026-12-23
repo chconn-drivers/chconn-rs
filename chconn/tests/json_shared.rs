@@ -920,3 +920,92 @@ async fn shared_types_are_those_of_the_server() {
         assert_eq!(texts(&mut conn, &sql, &exp).await.len(), 1, "{ty}");
     }
 }
+
+/// Values with a Variant whose members only their server orders so (by the
+/// name `Nested`, or by one that versions quote differently), read and
+/// written again: the same values, or an error.
+#[tokio::test]
+async fn variants_read_are_written_again_whole_or_refused() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let mut exp = experimental(&mut conn).await;
+    exp.push("allow_suspicious_variant_types".into());
+    let (src, dst) = ("chconn_test_reorder_src", "chconn_test_reorder_dst");
+    let make = |ty: &str, a: &str, b: &str| {
+        format!("[CAST(materialize({a}), '{ty}'), CAST(materialize({b}), '{ty}')]")
+    };
+    let values = [
+        make(
+            "Variant(Int8, Nested(a UInt8))",
+            "7::Int8",
+            "CAST([tuple(8)], 'Nested(a UInt8)')",
+        ),
+        make(
+            "Variant(Tuple(a UInt8), Tuple(from UInt8))",
+            "CAST(tuple(7), 'Tuple(a UInt8)')",
+            "CAST(tuple(8), 'Tuple(from UInt8)')",
+        ),
+    ];
+    let show = |t: &str| {
+        format!(
+            "SELECT concat(CAST(dynamicType(d), 'String'), ' ', toString(d), ' ', \
+             assumeNotNull(toJSONString(d))) FROM {t}"
+        )
+    };
+    for value in values {
+        for max in [8, 0] {
+            let ty = format!("Dynamic(max_types={max})");
+            for t in [src, dst] {
+                exec(&mut conn, &format!("DROP TABLE IF EXISTS {t}"), &exp).await;
+                let sql = format!("CREATE TABLE {t} (d {ty}) ENGINE = Memory");
+                exec(&mut conn, &sql, &exp).await;
+            }
+            let sql = format!("INSERT INTO {src} SELECT {value}");
+            exec(&mut conn, &sql, &exp).await;
+            let want = texts(&mut conn, &show(src), &exp).await;
+            let sql = format!("SELECT d FROM {src}");
+            let mut sel = with(conn.query(&sql), &exp).select_any().await.unwrap();
+            assert!(sel.next().await.unwrap());
+            let read = sel.columns()[0].clone();
+            assert!(!sel.next().await.unwrap());
+            drop(sel);
+
+            // The column whole, in a value of the shared data.
+            let mut j = json_of("JSON(max_dynamic_paths=0)");
+            let pushed = j.push_row(|r| {
+                r.dynamic("p", &format!("Tuple(x {ty})"), |c| {
+                    let AnyColumn::Tuple(t) = c else {
+                        panic!("{c:?}")
+                    };
+                    t.columns_mut()[0] = read.clone();
+                    Ok(())
+                })
+            });
+            let mut again = vec![read];
+            if max == 0 {
+                pushed.unwrap();
+                let (_, value) = j.shared(0).next().unwrap();
+                let (_, AnyColumn::Tuple(t)) = decode_shared(value).unwrap() else {
+                    panic!("{value:?}")
+                };
+                again.push(t.columns()[0].clone());
+            } else {
+                let e = pushed.unwrap_err();
+                assert!(matches!(e, Error::Usage(_)), "{value}: {e}");
+                assert_eq!(j.len(), 0);
+            }
+            for col in again {
+                exec(&mut conn, &format!("TRUNCATE TABLE {dst}"), &exp).await;
+                let sql = format!("INSERT INTO {dst}");
+                let mut ins = with(conn.query(&sql), &exp).insert().await.unwrap();
+                ins.write(&vec![col]).await.unwrap();
+                ins.finish().await.unwrap();
+                assert_eq!(texts(&mut conn, &show(dst), &exp).await, want, "{ty}");
+            }
+        }
+    }
+    for t in [src, dst] {
+        exec(&mut conn, &format!("DROP TABLE {t}"), &exp).await;
+    }
+}

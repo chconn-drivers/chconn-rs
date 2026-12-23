@@ -5188,3 +5188,33 @@ fn dynamic_pushes_a_type_named_by_version_as_shared() {
         assert_eq!(j.len(), 0, "{ty}");
     }
 }
+
+/// A nested Dynamic decoded keeps a value in its binary form when its type,
+/// named as `ChType` does, may be ordered otherwise by the server.
+#[test]
+fn decoded_dynamic_keeps_types_ordered_by_version_as_bytes() {
+    let tuple = |name: &str| [&[0x20, 1], &wire_str(name.as_bytes())[..], &[1]].concat();
+    let variant = |a: &[u8], b: &[u8]| [&[0x1e, 0x2a, 2], a, b, &[1, 0, 7]].concat();
+    let nested = [&[0x2f, 1], &wire_str(b"a")[..], &[1]].concat();
+    for (value, shared) in [
+        (variant(&[0x07], &nested), true),
+        (variant(&tuple("a"), &tuple("from")), true),
+        ([&tuple("from")[..], &[7]].concat(), true),
+        (variant(&[0x07], &[0x15]), false),
+        ([&tuple("a")[..], &[7]].concat(), false),
+    ] {
+        // Array(Dynamic) of the value.
+        let bytes = [&[0x1e, 0x2b, 32, 1], &value[..]].concat();
+        let (_, AnyColumn::Array(a)) = decode_shared(&bytes).unwrap() else {
+            panic!("{bytes:02x?}")
+        };
+        let AnyColumn::Dynamic(d) = a.inner() else {
+            panic!("{a:?}")
+        };
+        match d.get(0) {
+            DynValue::Shared(b) => assert!(shared && b == value, "{value:02x?}"),
+            DynValue::Typed { ty, .. } => assert!(!shared, "{ty}"),
+            v => panic!("{v:?}"),
+        }
+    }
+}

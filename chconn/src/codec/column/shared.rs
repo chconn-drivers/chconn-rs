@@ -439,7 +439,8 @@ enum Gather {
 }
 
 /// A Dynamic in the V1 serialization: a member per type its values have;
-/// past `max_types` types, values keep their binary form in the shared variant.
+/// past `max_types` types, or of a type that server versions name or order
+/// differently, values keep their binary form in the shared variant.
 struct DynGather {
     max_types: u32,
     depth: usize,
@@ -805,7 +806,9 @@ impl DynGather {
         AnyColumn::for_type(&t).map_err(wire_error)?;
         let mut g = Gather::of(&t, self.depth + 1, budget)?;
         g.add(r, budget)?;
-        if self.types.len() >= self.max_types as usize {
+        // A server may order the type otherwise, by a name this one is not.
+        let varies = t.name_varies() || t.order_varies();
+        if varies || self.types.len() >= self.max_types as usize {
             self.shared
                 .push(start[..start.len() - r.remaining()].to_vec());
             self.rows.push(Some(SHARED_ROW));
@@ -1044,15 +1047,9 @@ impl SharedWriter {
     /// Errors as [`JsonRow::dynamic`](super::JsonRow::dynamic) for its type.
     pub(crate) fn new(type_name: &str) -> Result<Self, Error> {
         let ty = value_type(type_name)?;
-        // The server numbers the members in its own order, not the one given.
-        if ty.order_varies() {
-            return Err(Error::Usage(format!(
-                "a value of {ty}: server versions order the Variant's members differently"
-            )));
-        }
         let col = AnyColumn::for_type(&ty)?;
         let mut head = Vec::new();
-        write_type(&ty, &mut head)?;
+        write_value_type(&ty, &mut head)?;
         Ok(Self {
             cells: cells(&ty),
             ty,
@@ -1244,6 +1241,17 @@ fn refused(t: &ChType) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// [`write_type`] for a value to follow. The server numbers the members of a
+/// Variant in its own order, not the one written: refused when it may differ.
+pub(crate) fn write_value_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
+    if t.order_varies() {
+        return Err(Error::Usage(format!(
+            "a value of {t}: not every server orders the Variant's members so"
+        )));
+    }
+    write_type(t, w)
 }
 
 /// Writes the server's binary encoding of `t` (`BinaryTypeEncoding`), as
@@ -1485,7 +1493,7 @@ pub(crate) fn write_value(
         (ChType::Dynamic { .. }, AnyColumn::Dynamic(c)) => match c.get(i) {
             super::DynValue::Null => w.push(0x00),
             super::DynValue::Typed { ty, col, row } => {
-                write_type(ty, w)?;
+                write_value_type(ty, w)?;
                 write_value(ty, col, row, w)?;
             }
             super::DynValue::Shared(b) => w.extend_from_slice(b),

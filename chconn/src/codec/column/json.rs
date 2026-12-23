@@ -10,7 +10,7 @@
 //! data's. The data follows in the same order.
 
 use super::kinds::{Budget, Pick, Rollback};
-use super::shared::{SharedWriters, write_type, write_value};
+use super::shared::{SharedWriters, write_value, write_value_type};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
@@ -233,7 +233,8 @@ impl Json {
             put_string(w, p.bytes());
             match p.col.get(i) {
                 DynValue::Typed { ty, col, row } => {
-                    write_type(ty, w)?;
+                    write_value_type(ty, w)
+                        .map_err(|e| Error::Usage(format!("JSON path {}: {e}", p.name)))?;
                     write_value(ty, col, row, w)?;
                 }
                 DynValue::Shared(b) => w.extend_from_slice(b),

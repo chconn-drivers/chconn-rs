@@ -978,13 +978,14 @@ impl ChType {
         BARE.iter().any(|bare| unquoted(&name, bare) != name)
     }
 
-    /// Whether the server versions order the members of a Variant in the type
-    /// differently.
+    /// Whether some server version orders the members of a Variant in the type
+    /// otherwise than given, by the names `Display` writes.
     pub(crate) fn order_varies(&self) -> bool {
         match self {
             ChType::Variant(members) => {
                 let names: Vec<String> = members.iter().map(ToString::to_string).collect();
                 members.iter().any(Self::order_varies)
+                    || !names.is_sorted()
                     || BARE
                         .iter()
                         .any(|bare| !names.iter().map(|n| unquoted(n, bare)).is_sorted())
