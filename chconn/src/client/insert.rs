@@ -74,6 +74,13 @@ impl<'c> Insert<'c> {
     /// type and have equal lengths, or this returns [`Error::Schema`] and
     /// sends nothing. A block with no rows sends nothing.
     ///
+    /// A `Dynamic` read from a server of another version is refused with
+    /// [`Error::Usage`] when this one orders its types, or the members of a
+    /// `Variant` in them, differently: versions quote names such as `from` in
+    /// `Tuple(from UInt8)` differently, and order by the result. Values in the
+    /// shared data of a `Dynamic` or `JSON` are not checked: a `Variant` with
+    /// such members in one of them may be read as another member's there.
+    ///
     /// An [`Error::Io`] or [`Error::Timeout`] after earlier blocks were sent
     /// means those rows may already be stored.
     pub async fn write(&mut self, cols: &dyn ColumnSet) -> Result<()> {
