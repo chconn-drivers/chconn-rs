@@ -4778,3 +4778,22 @@ fn dropped_members_leave_the_others_in_place() {
     d.truncate(3);
     assert_eq!(encoded(&d), want);
 }
+
+/// `push_value` leaves its entries out of the index until `push_bytes` needs
+/// them there.
+#[test]
+fn lowcard_push_value_indexes_nothing() {
+    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
+    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
+        panic!()
+    };
+    assert!(c.push_bytes(b"x"));
+    for v in ["a", "b", "a"] {
+        c.push_value(string(v)).unwrap();
+    }
+    c.push_default();
+    assert_eq!((c.dict().len(), c.indexed()), (5, 1));
+    c.truncate(4);
+    assert!(c.push_bytes(b"a") && c.push_bytes(b"b"));
+    assert_eq!((c.keys(), c.indexed()), (&[0, 1, 2, 3, 1, 2][..], 4));
+}

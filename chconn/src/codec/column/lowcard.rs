@@ -24,9 +24,10 @@ const NEED_UPDATE_DICTIONARY: u64 = 1 << 10;
 pub struct LowCardinality<C: Column> {
     dict: C,
     keys: Vec<u32>,
-    /// Value → key, used by `push`; rebuilt from `dict` when `index_valid` is false.
+    /// Value → key of the first `indexed` entries of `dict`, used by `push`,
+    /// which indexes the rest when it misses a value.
     index: HashMap<Vec<u8>, u32, RandomState>,
-    index_valid: bool,
+    indexed: usize,
     /// Dictionary key of the default value pushed by `push_default`, if any.
     default_key: Option<u32>,
     /// The rows that added the last `added.len()` dictionary entries, which
@@ -42,7 +43,7 @@ impl<C: Column> LowCardinality<C> {
             dict,
             keys: Vec::new(),
             index: HashMap::default(),
-            index_valid: false,
+            indexed: 0,
             default_key: None,
             added: Vec::new(),
         }
@@ -75,16 +76,36 @@ impl<C: Column> LowCardinality<C> {
     }
 
     /// Records the last dictionary entry as added by the row being pushed,
-    /// and returns its key. A valid index stays valid.
+    /// and returns its key.
     fn add_last(&mut self) -> u32 {
         let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
-        if self.index_valid
-            && let Some(v) = self.dict.dict_bytes(k as usize)
-        {
-            self.index.entry(v.to_vec()).or_insert(k);
-        }
         self.added.push(self.keys.len());
         k
+    }
+
+    /// The first entry of a dictionary of strings with value `v`. Indexes
+    /// the entries not indexed yet when it is not among the others.
+    fn find(&mut self, v: &[u8]) -> Option<u32> {
+        if let Some(&k) = self.index.get(v) {
+            return Some(k);
+        }
+        let n = self.dict.len();
+        if self.indexed == n {
+            return None;
+        }
+        for k in self.indexed..n {
+            if let Some(v) = self.dict.dict_bytes(k) {
+                self.index.entry(v.to_vec()).or_insert(k as u32);
+            }
+        }
+        self.indexed = n;
+        self.index.get(v).copied()
+    }
+
+    /// How many entries are indexed.
+    #[cfg(test)]
+    pub(crate) fn indexed(&self) -> usize {
+        self.indexed
     }
 
     /// The dictionary and the keys, for the row read to swap out a block's
@@ -102,35 +123,25 @@ impl LowCardinality<Str> {
 
     /// Appends a row, adding `v` to the dictionary the first time it is seen.
     pub fn push(&mut self, v: &[u8]) {
-        if !self.index_valid {
-            self.index.clear();
-            for (k, s) in self.dict.iter().enumerate() {
-                self.index.entry(s.to_vec()).or_insert(k as u32);
-            }
-            self.index_valid = true;
-        }
-        if let Some(&k) = self.index.get(v) {
+        if let Some(k) = self.find(v) {
             self.keys.push(k);
             return;
         }
         let k = u32::try_from(self.dict.len()).expect("dictionary exceeds u32 keys");
         self.dict.push(v);
         self.index.insert(v.to_vec(), k);
+        self.indexed = self.dict.len();
         self.added.push(self.keys.len());
         self.keys.push(k);
     }
 }
 
-/// A `String` or `Nullable(String)` dictionary: its values, and its null
-/// map when `Nullable`.
-fn str_dict(dict: &AnyColumn) -> Option<(&Str, Option<&[u8]>)> {
+/// Whether a dictionary is a `String` or `Nullable(String)` one.
+fn has_str_dict(dict: &AnyColumn) -> bool {
     match dict {
-        AnyColumn::Str(s) => Some((s, None)),
-        AnyColumn::Nullable(n) => match n.inner() {
-            AnyColumn::Str(s) => Some((s, Some(n.nulls()))),
-            _ => None,
-        },
-        _ => None,
+        AnyColumn::Str(_) => true,
+        AnyColumn::Nullable(n) => matches!(n.inner(), AnyColumn::Str(_)),
+        _ => false,
     }
 }
 
@@ -144,19 +155,10 @@ impl LowCardinality<AnyColumn> {
     /// [`AnyColumn::for_type`] for `LowCardinality(String)` or
     /// `LowCardinality(Nullable(String))` is filled.
     pub fn push_bytes(&mut self, v: &[u8]) -> bool {
-        let Some((dict, nulls)) = str_dict(&self.dict) else {
+        if !has_str_dict(&self.dict) {
             return false;
-        };
-        if !self.index_valid {
-            self.index.clear();
-            for (k, b) in dict.iter().enumerate() {
-                if nulls.is_none_or(|n| n[k] == 0) {
-                    self.index.entry(b.to_vec()).or_insert(k as u32);
-                }
-            }
-            self.index_valid = true;
         }
-        if let Some(&k) = self.index.get(v) {
+        if let Some(k) = self.find(v) {
             self.keys.push(k);
             return true;
         }
@@ -175,7 +177,8 @@ impl LowCardinality<AnyColumn> {
             AnyColumn::Str(s) => s.push(v),
             _ => return false,
         }
-        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        self.indexed = self.dict.len();
+        let k = u32::try_from(self.indexed - 1).expect("dictionary exceeds u32 keys");
         self.index.insert(v.to_vec(), k);
         self.added.push(self.keys.len());
         self.keys.push(k);
@@ -252,7 +255,8 @@ impl<C: Column> LowCardinality<C> {
         rows: usize,
         more: bool,
     ) -> Result<(), DecodeError> {
-        self.index_valid = false;
+        self.index.clear();
+        self.indexed = 0;
         self.default_key = None;
         self.added.clear();
         if rows == 0 {
@@ -419,7 +423,6 @@ impl<C: Column> Column for LowCardinality<C> {
         if self.dict.is_nullable() {
             if self.dict.is_empty() {
                 self.dict.push_default();
-                self.index_valid = false;
             }
             self.keys.push(0);
             return;
@@ -444,7 +447,7 @@ impl<C: Column> Column for LowCardinality<C> {
         self.keys.clear();
         self.dict.clear();
         self.index.clear();
-        self.index_valid = false;
+        self.indexed = 0;
         self.default_key = None;
         self.added.clear();
     }
@@ -463,7 +466,7 @@ impl<C: Column> Column for LowCardinality<C> {
         while self.added.pop_if(|row| *row >= rows).is_some() {
             end -= 1;
             // A value pushed twice is indexed by its first entry.
-            if self.index_valid
+            if end < self.indexed
                 && let Some(v) = self.dict.dict_bytes(end)
                 && self.index.get(v) == Some(&(end as u32))
             {
@@ -476,6 +479,7 @@ impl<C: Column> Column for LowCardinality<C> {
         }
         if end < self.dict.len() {
             self.dict.truncate(end);
+            self.indexed = self.indexed.min(end);
             self.default_key = self.default_key.filter(|&k| (k as usize) < end);
         }
         self.keys.truncate(rows);
