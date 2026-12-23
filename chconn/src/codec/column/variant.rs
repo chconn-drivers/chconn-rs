@@ -6,7 +6,7 @@
 use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, oldest_spelling, parse};
+use crate::codec::types::{ChType, oldest_spelling, parse, parse_sent};
 use crate::error::{DecodeError, Error};
 
 /// The discriminator of a NULL row.
@@ -82,8 +82,15 @@ impl Variant {
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let spelled = || {
+            let find = |f: &dyn Fn(&ChType) -> bool| {
+                self.types.iter().position(|t| t.as_ref().is_some_and(f))
+            };
+            let sent = parse_sent(type_name).ok()?;
             let ty = parse(type_name).ok()?;
-            self.types.iter().position(|t| t.as_ref() == Some(&ty))
+            find(&|t| *t == sent)
+                .or_else(|| find(&|t| *t == ty))
+                // The server may have a nested Variant's members in another order.
+                .or_else(|| find(&|t| parse(&t.to_string()).is_ok_and(|t| t == ty)))
         };
         let Some(d) = self.position(type_name).or_else(spelled) else {
             return Err(Error::Usage(format!(

@@ -5686,6 +5686,39 @@ fn dynamic_push_tells_the_path_skip_from_the_keyword() {
     }
 }
 
+#[test]
+fn variant_push_finds_a_member_as_sent() {
+    use crate::codec::types::parse_sent;
+    let inner = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let path = "Array(JSON(skip UInt8))";
+    let ty = parse_sent(&format!(
+        "Variant(Array(JSON(SKIP UInt8)), {path}, {inner})"
+    ))
+    .unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    for (ty, d) in [
+        ("Array(JSON(SKIP UInt8))", 0),
+        (path, 1),
+        ("Array(JSON(`skip` UInt8))", 1),
+        (inner, 2),
+        ("Array(Variant(Tuple(a UInt8), Tuple(`from` UInt8)))", 2),
+        ("Array(Variant(Tuple(`from` UInt8), Tuple(a UInt8)))", 2),
+    ] {
+        v.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v.discriminator(v.len() - 1), Some(d), "{ty}");
+    }
+    assert!(
+        v.push("Array(Variant(Tuple(a UInt8)))", |_| Ok(()))
+            .is_err()
+    );
+}
+
 /// A shared value is written at once, so its nested columns are checked then.
 #[test]
 fn replaced_columns_in_a_shared_value_are_refused() {
