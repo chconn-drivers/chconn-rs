@@ -8,6 +8,7 @@
 //! column of that type read from the server would.
 
 use super::dynamic::value_type;
+use super::num::put_le;
 use super::{AnyColumn, Column};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
@@ -1370,15 +1371,6 @@ pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The little-endian bytes of row `i` of `c`.
-fn put_fixed<T: super::FixedWidth>(c: &super::Num<T>, i: usize, w: &mut Vec<u8>) {
-    let start = w.len();
-    w.extend_from_slice(bytemuck::bytes_of(&c.v[i]));
-    if cfg!(target_endian = "big") {
-        w[start..].reverse();
-    }
-}
-
 /// Writes row `i` of `col`, a column of type `t`, in binary (RowBinary)
 /// encoding, as [`Gather::add`] reads it.
 pub(crate) fn write_value(
@@ -1396,21 +1388,21 @@ pub(crate) fn write_value(
         ))
     };
     match (&*t, col) {
-        (_, AnyColumn::I8(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U8(c) | AnyColumn::Bool(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I64(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U64(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I128(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U128(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I256(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U256(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::Bf16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::F32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::F64(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I8(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U8(c) | AnyColumn::Bool(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I64(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U64(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I128(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U128(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I256(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U256(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::Bf16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::F32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::F64(c)) => put_le(&c.v[i], w),
         (_, AnyColumn::Str(c)) => put_string(w, c.get(i)),
         (_, AnyColumn::FixedStr(c)) => w.extend_from_slice(c.get(i)),
         // As the column writes it: each half little-endian.

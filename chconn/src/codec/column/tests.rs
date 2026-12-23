@@ -4969,3 +4969,60 @@ fn json_shared_value_errors_say_why() {
         assert!(m.contains(ty) && m.contains(why), "{m}");
     }
 }
+
+/// The bytes of every fixed-width type are the server's on any machine: read,
+/// written in a block and written as a shared value.
+#[test]
+fn fixed_width_bytes_are_the_servers() {
+    use crate::types::{Bf16, I256, U256};
+    fn check<T: FixedWidth + PartialEq + std::fmt::Debug>(ty: &str, value: T, bytes: &[u8]) {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let zeros = vec![0; bytes.len()];
+        let block = [bytes, &zeros, bytes].concat();
+        let mut n = Num::<T>::new();
+        n.read(&mut Reader::new(&block), 3).unwrap();
+        assert_eq!((n.values()[0], n.values()[2]), (value, value), "{ty}");
+        assert!(n.accepts(&t), "{ty}");
+        check_column(ty, &block, bytes);
+    }
+    /// A block of three rows, of which the first is `bytes`.
+    fn check_column(ty: &str, block: &[u8], bytes: &[u8]) {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let mut c = AnyColumn::for_type(&t).unwrap();
+        c.read(&mut Reader::new(block), 3).unwrap();
+        let mut w = Vec::new();
+        c.write(&mut w);
+        assert_eq!(w, block, "{ty}");
+        w.clear();
+        super::shared::write_value(&t, &c, 0, &mut w).unwrap();
+        assert_eq!(w, bytes, "{ty}");
+    }
+    let le: Vec<u8> = (1..=32).collect();
+    let wide: [u8; 32] = le[..].try_into().unwrap();
+    check("Int8", 1i8, &le[..1]);
+    check("UInt8", 1u8, &le[..1]);
+    check("Int16", 0x0201i16, &le[..2]);
+    check("UInt16", 0x0201u16, &le[..2]);
+    check("BFloat16", Bf16(0x0201), &le[..2]);
+    check("Int32", 0x0403_0201i32, &le[..4]);
+    check("UInt32", 0x0403_0201u32, &le[..4]);
+    check("IPv4", 0x0403_0201u32, &le[..4]);
+    check("Float32", 1.5f32, &[0, 0, 0xc0, 0x3f]);
+    check("Int64", 0x0807_0605_0403_0201i64, &le[..8]);
+    check("UInt64", 0x0807_0605_0403_0201u64, &le[..8]);
+    check("Float64", 1.5f64, &[0, 0, 0, 0, 0, 0, 0xf8, 0x3f]);
+    let v = 0x100f_0e0d_0c0b_0a09_0807_0605_0403_0201i128;
+    check("Int128", v, &le[..16]);
+    check("Decimal(38, 3)", v, &le[..16]);
+    check("UInt128", v as u128, &le[..16]);
+    check("Int256", I256(wide), &le);
+    check("Decimal(76, 3)", I256(wide), &le);
+    check("UInt256", U256(wide), &le);
+    let five = [&[5][..], &[0; 31]].concat();
+    check("Int256", I256::from(5), &five);
+    check("UInt256", U256::from(5), &five);
+    for (ty, width) in [("UUID", 16), ("IPv6", 16), ("FixedString(3)", 3)] {
+        let block = [&le[..width], &vec![0; width], &le[..width]].concat();
+        check_column(ty, &block, &le[..width]);
+    }
+}
