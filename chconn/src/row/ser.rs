@@ -2581,6 +2581,54 @@ mod tests {
         );
     }
 
+    /// Paths past `max_dynamic_paths` go to the shared data and read back,
+    /// in a JSON and in an Array of JSON.
+    #[test]
+    fn json_rows_past_max_dynamic_paths() {
+        #[derive(Serialize)]
+        struct R {
+            j: Value,
+            a: Vec<Value>,
+        }
+        let mut b = Block::new(&[
+            ("j", "JSON(max_dynamic_paths=1)"),
+            ("a", "Array(JSON(max_dynamic_paths=0))"),
+        ]);
+        let row = obj(vec![
+            (
+                "a",
+                obj(vec![("b", Value::U8(1)), ("c", Value::String("x".into()))]),
+            ),
+            ("d", Value::Array(vec![Value::I64(-1), Value::I64(2)])),
+        ]);
+        let other = obj(vec![("e", Value::Bool(true))]);
+        b.append(&R {
+            j: row.clone(),
+            a: vec![row, other.clone()],
+        })
+        .unwrap();
+        b.append(&R {
+            j: other.clone(),
+            a: vec![],
+        })
+        .unwrap();
+        let AnyColumn::Json(j) = &b.cols[0] else {
+            panic!()
+        };
+        assert_eq!(j.paths().count(), 1);
+        assert_eq!(j.shared(0).count(), 2);
+        let want = serde_json::json!({"a": {"b": 1, "c": "x"}, "d": [-1, 2]});
+        fn cell<T: for<'a> serde::Deserialize<'a>>(b: &Block, c: usize, row: usize) -> T {
+            crate::row::fast::cell(&b.cols[c], row, "j").unwrap()
+        }
+        let got: serde_json::Value = cell(&b, 0, 0);
+        assert_eq!(got, want);
+        let got: serde_json::Value = cell(&b, 0, 1);
+        assert_eq!(got, serde_json::json!({"e": true}));
+        let got: Vec<serde_json::Value> = cell(&b, 1, 0);
+        assert_eq!(got, [want, serde_json::json!({"e": true})]);
+    }
+
     #[test]
     fn json_reads_nest_paths() {
         let mut b = Block::new(&[("j", "JSON")]);

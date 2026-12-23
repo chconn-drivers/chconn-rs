@@ -2985,45 +2985,77 @@ fn json_push_errors_leave_the_column_unchanged() {
     assert_eq!(out.paths().collect::<Vec<_>>(), ["t", "x"]);
 }
 
-/// A block may hold more dynamic paths than `max_dynamic_paths` (the server
-/// moves the rest to the shared data), up to the 10000 it can list.
+/// A block has at most `max_dynamic_paths` dynamic paths, the ones first
+/// pushed; the other paths go to each row's shared data, sorted by path.
 #[test]
 fn json_push_past_max_dynamic_paths() {
     let mut j = json_of("JSON(max_dynamic_paths=2, t Int64)");
     j.push_row(|r| {
-        r.dynamic("a", "Int64", int64(1))?;
-        r.dynamic("b", "Int64", int64(2))
+        r.dynamic("b", "Int64", int64(2))?;
+        r.dynamic("a", "Int64", int64(1))
     })
     .unwrap();
     j.push_row(|r| {
         r.typed("t", int64(5))?;
+        r.dynamic("d", "String", string("x"))?;
         r.dynamic("a", "Int64", int64(3))?;
         r.dynamic("c", "Int64", int64(4))
     })
     .unwrap();
     assert!(j.consistent());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["t", "a", "b"]);
+    let shared: Vec<(&[u8], &[u8])> = j.shared(1).collect();
+    assert_eq!(
+        shared,
+        [
+            (&b"c"[..], &[0x0a, 4, 0, 0, 0, 0, 0, 0, 0][..]),
+            (&b"d"[..], &[0x15, 1, b'x'][..]),
+        ]
+    );
     let (_, out) = json_roundtrip(&j);
+    assert_eq!(out.paths().count(), 3);
     assert_eq!(
         json_rows(&out),
         [
             "{a: Int64 1, b: Int64 2, t: Int64 0}",
-            "{a: Int64 3, c: Int64 4, t: Int64 5}"
+            "{a: Int64 3, c: Int64 4, d: String x, t: Int64 5}"
         ]
     );
 
-    let mut z = json_of("JSON");
-    let e = z.push_row(|r| {
-        for i in 0..=10000 {
-            r.dynamic(&format!("p{i:05}"), "Int64", int64(1))?;
-        }
-        Ok(())
+    // A path in the shared data given twice is refused, and the row with it.
+    let e = j.push_row(|r| {
+        r.dynamic("c", "Int64", int64(1))?;
+        r.dynamic("c", "Int64", int64(2))
     });
     assert!(
-        matches!(&e, Err(Error::Usage(m)) if m.contains("at most 10000 dynamic paths")),
+        matches!(&e, Err(Error::Usage(m)) if m.contains("JSON path c is given twice")),
         "{e:?}"
     );
-    assert_eq!(z.len(), 0);
-    assert!(z.consistent());
+    assert_eq!(j.len(), 2);
+    assert!(j.consistent());
+
+    // Past the 10000 paths a block can list: in the shared data.
+    let mut z = json_of("JSON");
+    z.push_row(|r| {
+        for i in 0..=10000 {
+            r.dynamic(&format!("p{i:05}"), "Int64", int64(i))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(z.paths().count(), 1024);
+    assert_eq!(z.shared(0).count(), 10001 - 1024);
+    let (_, out) = json_roundtrip(&z);
+    let JsonValue::Shared(v) = out.get("p10000", 0) else {
+        panic!("p10000: {:?}", out.get("p10000", 0))
+    };
+    assert_eq!(v, [&[0x0a][..], &10000i64.to_le_bytes()].concat());
+
+    // Every path of JSON(max_dynamic_paths=0) is in the shared data.
+    let mut s = json_of("JSON(max_dynamic_paths=0)");
+    s.push_row(|r| r.dynamic("a", "Int64", int64(1))).unwrap();
+    assert_eq!(s.paths().count(), 0);
+    assert_eq!(json_rows(&json_roundtrip(&s).1), ["{a: Int64 1}"]);
 }
 
 #[test]
@@ -3725,4 +3757,82 @@ fn num_and_nullable_parts_are_moved_out() {
 
     let (nulls, inner) = Nullable::new(Num::<u8>::new()).into_parts();
     assert!(nulls.is_empty() && inner.is_empty());
+}
+
+/// Values as a 26.8 server encodes them (a Dynamic in RowBinary: the binary
+/// type, then the value): `encode_shared` gives back the same bytes for
+/// what `decode_shared` reads of them.
+#[test]
+fn encode_shared_gives_the_server_bytes() {
+    use super::{decode_shared, encode_shared};
+    let server = [
+        // toInt64(-5)
+        "0afbffffffffffffff",
+        // CAST('b', 'Enum8(\'a\' = 1, \'b\' = -2)')
+        "17020162fe016101fe",
+        // toDateTime64('2020-01-01 00:00:00.123', 3, 'Asia/Tehran')
+        "14030b417369612f54656872616ebba5a65d6f010000",
+        // toDecimal256('-1.5', 40)
+        "1c4c280000000080ee0f697ee008f55a1541ebd3ffffffffffffffffffffffffffffff",
+        // toUUID('00112233-4455-6677-8899-aabbccddeeff')
+        "1d7766554433221100ffeeddccbbaa9988",
+        // CAST((1, 'x'), 'Tuple(a UInt8, b String)')
+        "2002016101016215010178",
+        // CAST(map(1, [NULL, 2.5]), 'Map(UInt8, Array(Nullable(Float64)))')
+        "27011e230e01010201000000000000000440",
+        // CAST(['a', NULL], 'Array(LowCardinality(Nullable(String)))')
+        "1e2623150200016101",
+        // [1::UInt64, 'x', NULL] as Array(Variant(String, UInt64))
+        "1e2a02150403010100000000000000000178ff",
+        // toIntervalDay(5)
+        "22060500000000000000",
+        // CAST((1.5, 2.5), 'Point')
+        "2c05506f696e74000000000000f83f0000000000000440",
+        // [NULL, '1', 'x'] as Array(Dynamic)
+        "1e2b200300150131150178",
+        // '{"a": 1, "b": {"c": "x"}, "d": [1, 2]}'::JSON(max_dynamic_paths=1)
+        "300001200000000301610a010000000000000003622e6315017801641e230a02000100000000000000000200000000000000",
+        // '{"a": 1, "z": 2.5}'::JSON(a UInt8, SKIP q, SKIP REGEXP '^r')
+        "30008008200101610101017101025e7202016101017a0e0000000000000440",
+        // '-12:34:56.789'::Time64(3)
+        "34036bd34cfdffffffff",
+        // toBFloat16(1.5)
+        "31c03f",
+    ];
+    for hex in server {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let (ty, col) = decode_shared(&bytes).unwrap();
+        assert_eq!(encode_shared(&ty, &col, 0).unwrap(), bytes, "{ty}");
+    }
+}
+
+/// A value of a type with no binary encoding is refused; so is a column of
+/// another type.
+#[test]
+fn encode_shared_errors() {
+    use super::encode_shared;
+    use crate::codec::types::parse;
+    let ty = parse("SimpleAggregateFunction(sum, UInt64)").unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    col.push_default();
+    let e = encode_shared(&ty, &col, 0);
+    assert!(matches!(&e, Err(Error::Unsupported(_))), "{e:?}");
+    let e = encode_shared(&parse("String").unwrap(), &col, 0);
+    assert!(matches!(&e, Err(Error::Usage(_))), "{e:?}");
+
+    // Into the shared data of a JSON, the row with it is refused.
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let e = j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(1))?;
+        r.dynamic("s", "SimpleAggregateFunction(sum, UInt64)", |c| {
+            c.push_default();
+            Ok(())
+        })
+    });
+    assert!(matches!(&e, Err(Error::Unsupported(_))), "{e:?}");
+    assert_eq!(j.len(), 0);
+    assert!(j.consistent());
 }
