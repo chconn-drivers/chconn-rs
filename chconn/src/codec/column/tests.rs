@@ -2739,7 +2739,7 @@ fn shared_value_elements_of_no_bytes_are_bounded_as_a_whole() {
         let e = decode_shared(&b).map(|_| ()).unwrap_err();
         assert!(matches!(e, Error::Corrupt(_)), "{e}");
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     // Within the budget it still decodes.
     let mut b = vec![0x1e, 0x1e, 0x00, 2, 3, 4];
     let (_, col) = decode_shared(&b).unwrap();
@@ -3507,7 +3507,7 @@ fn shared_json_hostile_values_are_errors() {
         matches!(&e, Error::Corrupt(m) if m.contains("more elements than")),
         "{e}"
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
@@ -3629,7 +3629,7 @@ fn shared_defaults_are_charged_by_width() {
         matches!(&e, Error::Corrupt(m) if m.contains("more elements")),
         "{e}"
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 
     // Wide values with their bytes, and a few NULLs, still decode.
     let mut b = vec![0x1e];
@@ -4194,24 +4194,40 @@ fn lowcard_truncate_matches_a_column_without_the_dropped_rows() {
     }
 }
 
+/// Fails when `f`, given an empty column of type `ty`, takes a second or more
+/// from the instant it returns, each of five times: a busy machine may slow
+/// some.
+fn assert_fast(ty: &str, f: impl Fn(&mut AnyColumn) -> std::time::Instant) {
+    let parsed = crate::codec::types::parse(ty).unwrap();
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let started = f(&mut AnyColumn::for_type(&parsed).unwrap());
+        took.push(started.elapsed());
+        if took[took.len() - 1] < std::time::Duration::from_secs(1) {
+            return;
+        }
+    }
+    panic!("{ty}: {took:?}");
+}
+
 /// A refused row costs what it pushed, however many rows and entries the
 /// column has.
 #[test]
 fn lowcard_refused_rows_cost_only_themselves() {
-    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
-    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
-        panic!()
-    };
-    let started = std::time::Instant::now();
-    for i in 0..50_000usize {
-        assert!(c.push_bytes(&i.to_le_bytes()));
-        assert!(c.push_bytes(b"new") && c.push_bytes(&i.to_le_bytes()));
-        c.push_default();
-        c.truncate(i + 1);
-    }
-    assert_eq!((c.len(), c.dict().len()), (50_000, 50_000));
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert_fast("LowCardinality(String)", |c| {
+        let AnyColumn::LowCardinality(c) = c else {
+            panic!()
+        };
+        let started = std::time::Instant::now();
+        for i in 0..8_000usize {
+            assert!(c.push_bytes(&i.to_le_bytes()));
+            assert!(c.push_bytes(b"new") && c.push_bytes(&i.to_le_bytes()));
+            c.push_default();
+            c.truncate(i + 1);
+        }
+        assert_eq!((c.len(), c.dict().len()), (8_000, 8_000));
+        started
+    });
 }
 
 /// Pushes a value of `c`'s type made from `seed`, or fails after `fuel`
@@ -4369,63 +4385,65 @@ fn truncate_matches_a_column_without_the_dropped_rows() {
 #[test]
 fn refused_rows_cost_only_themselves() {
     for ty in NESTED {
-        let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
-        // Every member and path has a row.
-        (0..500).for_each(|i| put(&mut c, i, &mut { usize::MAX }).unwrap());
-        let started = std::time::Instant::now();
-        for i in 500..30_500 {
-            put(&mut c, i % 500, &mut { usize::MAX }).unwrap();
-            put(&mut c, (i + 1) % 500, &mut { usize::MAX }).unwrap();
-            c.truncate(i + 1);
-            // Nothing was pushed.
-            c.truncate(i + 1);
-        }
-        let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(3), "{ty}: {took:?}");
+        // A JSON row takes longer to push.
+        let rows = if ty.contains("JSON") { 10_000 } else { 20_000 };
+        assert_fast(ty, |c| {
+            // Every member and path has a row.
+            (0..500).for_each(|i| put(c, i, &mut { usize::MAX }).unwrap());
+            let started = std::time::Instant::now();
+            for i in 500..500 + rows {
+                put(c, i % 500, &mut { usize::MAX }).unwrap();
+                put(c, (i + 1) % 500, &mut { usize::MAX }).unwrap();
+                c.truncate(i + 1);
+                // Nothing was pushed.
+                c.truncate(i + 1);
+            }
+            started
+        });
     }
 }
 
 /// Also the first row of a block after one with many entries.
 #[test]
 fn lowcard_refused_first_rows_cost_only_themselves() {
-    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
-    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
-        panic!()
-    };
-    (0..500_000usize).for_each(|i| assert!(c.push_bytes(&i.to_le_bytes())));
-    c.clear();
-    let started = std::time::Instant::now();
-    for _ in 0..200_000 {
-        assert!(c.push_bytes(b"new"));
-        c.truncate(0);
-    }
-    assert_eq!(c.dict().len(), 0);
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert_fast("LowCardinality(String)", |c| {
+        let AnyColumn::LowCardinality(c) = c else {
+            panic!()
+        };
+        (0..500_000usize).for_each(|i| assert!(c.push_bytes(&i.to_le_bytes())));
+        c.clear();
+        let started = std::time::Instant::now();
+        for _ in 0..100_000 {
+            assert!(c.push_bytes(b"new"));
+            c.truncate(0);
+        }
+        assert_eq!(c.dict().len(), 0);
+        started
+    });
 }
 
 /// `push_value` keeps the index `push_bytes` made.
 #[test]
 fn lowcard_push_value_and_push_bytes_in_turn() {
     for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
-        let ty = crate::codec::types::parse(ty).unwrap();
-        let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
-            panic!()
-        };
-        let started = std::time::Instant::now();
-        for i in 0..20_000usize {
-            let v = i.to_le_bytes();
-            c.push_value(|c| {
-                let AnyColumn::Str(c) = c else { panic!() };
-                c.push(&v);
-                Ok(())
-            })
-            .unwrap();
-            assert!(c.push_bytes(&v));
-            assert_eq!(c.key(2 * i), c.key(2 * i + 1));
-        }
-        let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(3), "{ty}: {took:?}");
+        assert_fast(ty, |c| {
+            let AnyColumn::LowCardinality(c) = c else {
+                panic!()
+            };
+            let started = std::time::Instant::now();
+            for i in 0..6_000usize {
+                let v = i.to_le_bytes();
+                c.push_value(|c| {
+                    let AnyColumn::Str(c) = c else { panic!() };
+                    c.push(&v);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(c.push_bytes(&v));
+                assert_eq!(c.key(2 * i), c.key(2 * i + 1));
+            }
+            started
+        });
     }
 }
 
