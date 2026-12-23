@@ -183,10 +183,11 @@ pub trait Column: Send + Sync {
         true
     }
 
-    /// Whether the values can be written so that the server takes them for
-    /// what they are. The insert checks it before writing.
+    /// Fails when a server of version `server` (major, minor) would take the
+    /// values for others, or fail on them. The insert checks it before
+    /// writing a block; output that is not for one server has no such check.
     #[doc(hidden)]
-    fn check_write(&self) -> Result<(), Error> {
+    fn check_write(&self, _server: (u64, u64)) -> Result<(), Error> {
         Ok(())
     }
 

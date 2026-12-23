@@ -405,12 +405,12 @@ impl Column for Variant {
                 .all(|(c, k)| c.len() == k && c.consistent())
     }
 
-    fn check_write(&self) -> Result<(), Error> {
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
         for ((t, name), c) in self.types.iter().zip(&self.names).zip(&self.variants) {
             if t.as_ref().is_some_and(|t| !c.accepts(t)) {
                 return Err(replaced(name, c));
             }
-            c.check_write()?;
+            c.check_write(server)?;
         }
         Ok(())
     }

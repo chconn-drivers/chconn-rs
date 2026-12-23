@@ -177,8 +177,8 @@ impl<C: Column> Column for Array<C> {
         self.inner.consistent()
     }
 
-    fn check_write(&self) -> Result<(), Error> {
-        self.inner.check_write()
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+        self.inner.check_write(server)
     }
 
     fn encoded_len(&self) -> usize {

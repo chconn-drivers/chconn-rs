@@ -122,6 +122,16 @@ pub(crate) enum DecodeError {
     },
 }
 
+impl Error {
+    /// An error of what is written, as one of `place`.
+    pub(crate) fn at(self, place: std::fmt::Arguments<'_>) -> Error {
+        match self {
+            Error::Usage(m) => Error::Usage(format!("{place}: {m}")),
+            e => Error::Usage(format!("{place}: {e}")),
+        }
+    }
+}
+
 impl From<DecodeError> for Error {
     fn from(e: DecodeError) -> Self {
         match e {

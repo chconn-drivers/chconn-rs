@@ -126,6 +126,8 @@ impl<'c> Insert<'c> {
                 got: format!("{} columns", cols.count()),
             });
         }
+        let (major, minor, _) = self.conn.server().version;
+        let server = (major, minor);
         let mut rows = None;
         for (i, h) in self.schema.iter().enumerate() {
             let c = cols.get(i);
@@ -142,8 +144,8 @@ impl<'c> Insert<'c> {
                     h.name
                 )));
             }
-            c.check_write()
-                .map_err(|e| Error::Usage(format!("column {}: {e}", h.name)))?;
+            c.check_write(server)
+                .map_err(|e| e.at(format_args!("column {}", h.name)))?;
             let first = *rows.get_or_insert(c.len());
             if c.len() != first {
                 return Err(Error::Schema {

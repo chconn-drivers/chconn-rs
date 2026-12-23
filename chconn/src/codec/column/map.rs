@@ -208,9 +208,9 @@ impl<K: Column, V: Column> Column for Map<K, V> {
             && self.values.consistent()
     }
 
-    fn check_write(&self) -> Result<(), Error> {
-        self.keys.check_write()?;
-        self.values.check_write()
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+        self.keys.check_write(server)?;
+        self.values.check_write(server)
     }
 
     fn encoded_len(&self) -> usize {

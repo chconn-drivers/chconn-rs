@@ -269,6 +269,8 @@ fn parse_as(s: &str, sent: bool) -> Result<ChType> {
         src: s,
         pos: 0,
         sent,
+        bare: None,
+        ordered: true,
     };
     let t = p.ty(1)?;
     p.ws();
@@ -283,6 +285,10 @@ struct Parser<'a> {
     pos: usize,
     /// See [`parse_sent`].
     sent: bool,
+    /// Clears `ordered` at a Variant whose members, as written, a server that
+    /// has these words bare orders differently.
+    bare: Option<&'static [&'static str]>,
+    ordered: bool,
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -624,8 +630,16 @@ impl<'a> Parser<'a> {
     fn variant(&mut self, depth: usize) -> Result<ChType> {
         self.expect(b'(')?;
         let mut members: Vec<(String, ChType)> = Vec::new();
+        let mut last = String::new();
         loop {
+            self.ws();
+            let at = self.pos;
             let t = self.ty(depth + 1)?;
+            if let Some(bare) = self.bare {
+                let name = spelled(&self.src[at..self.pos], bare);
+                self.ordered &= last <= name;
+                last = name;
+            }
             let why = match &t {
                 ChType::Nullable(_) => Some("Nullable types"),
                 ChType::LowCardinality(i) if matches!(**i, ChType::Nullable(_)) => {
@@ -889,17 +903,65 @@ impl fmt::Display for Quoted<'_> {
     }
 }
 
-/// The words 24.8, 25.8 and 26.3 write bare where 26.8 has them in quotes;
+/// The words that servers write bare and 26.8 has in quotes, by version;
 /// `skip` is quoted as a typed JSON path only.
-const BARE: [&[&str]; 3] = [
-    &["from", "select", "skip", "values"],
-    &["from", "select", "values"],
-    &["from", "values"],
+const BARE: [((u64, u64), &[&str]); 4] = [
+    ((24, 8), &["from", "select", "skip", "values"]),
+    ((25, 8), &["from", "select", "values"]),
+    ((26, 3), &["from", "values"]),
+    ((26, 8), &[]),
 ];
 
-/// The type name `name`, as `Display` writes it, without the quotes of `bare`.
-fn unquoted(name: &str, bare: &[&str]) -> String {
+/// The `bare` words of a server: two sets when it is between two versions
+/// known, of which it has either.
+fn bare_words(server: (u64, u64)) -> impl Iterator<Item = &'static [&'static str]> {
+    let last = BARE.len() - 1;
+    let to = BARE.iter().position(|(v, _)| *v >= server).unwrap_or(last);
+    let from = BARE.iter().rposition(|(v, _)| *v <= server).unwrap_or(0);
+    BARE[from..=to].iter().map(|(_, bare)| *bare)
+}
+
+/// Whether `server` has the types `names` in the order given, and the members
+/// of the Variants in them. They are in the order of a server, as it wrote them.
+pub(crate) fn orders_as(server: (u64, u64), names: &[String]) -> bool {
+    // Only these words are written, and so ordered, by version.
+    let words = |n: &String| {
+        n.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| BARE[0].1.iter().any(|b| w.eq_ignore_ascii_case(b)))
+    };
+    !names.iter().any(words)
+        || bare_words(server).all(|bare| {
+            names.iter().map(|n| spelled(n, bare)).is_sorted()
+                && names.iter().all(|n| {
+                    let mut p = Parser {
+                        src: n,
+                        pos: 0,
+                        sent: true,
+                        bare: Some(bare),
+                        ordered: true,
+                    };
+                    // One not parsed is the shared variant.
+                    p.ty(1).is_err() || p.ordered
+                })
+        })
+}
+
+/// The type name `name`, written by a server or `Display`, as one that has
+/// the words `bare` without quotes writes it.
+fn spelled(name: &str, bare: &[&str]) -> String {
     let mut out = String::with_capacity(name.len());
+    let unquoted = |s: &str, out: &mut String| {
+        for part in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let is = |w: &&str| word.eq_ignore_ascii_case(w);
+            // A bare `skip` may be the keyword.
+            if ["from", "select", "values"].iter().any(is) && !bare.iter().any(is) {
+                out.push_str(&format!("`{word}`{}", &part[word.len()..]));
+            } else {
+                out.push_str(part);
+            }
+        }
+    };
     let mut rest = name;
     while let Some(at) = rest.find(['`', '\'']) {
         let b = rest.as_bytes();
@@ -910,7 +972,7 @@ fn unquoted(name: &str, bare: &[&str]) -> String {
         if end >= b.len() {
             break;
         }
-        out.push_str(&rest[..at]);
+        unquoted(&rest[..at], &mut out);
         let word = &rest[at + 1..end];
         if b[at] == b'`' && bare.iter().any(|w| word.eq_ignore_ascii_case(w)) {
             out.push_str(word);
@@ -919,7 +981,8 @@ fn unquoted(name: &str, bare: &[&str]) -> String {
         }
         rest = &rest[end + 1..];
     }
-    out + rest
+    unquoted(rest, &mut out);
+    out
 }
 
 /// Whether the newest servers write a name without quotes: an identifier, but
@@ -975,7 +1038,7 @@ impl ChType {
     /// may order it differently among others.
     pub(crate) fn name_varies(&self) -> bool {
         let name = self.to_string();
-        BARE.iter().any(|bare| unquoted(&name, bare) != name)
+        BARE.iter().any(|(_, bare)| spelled(&name, bare) != name)
     }
 
     /// Whether some server version orders the members of a Variant in the type
@@ -985,10 +1048,9 @@ impl ChType {
             ChType::Variant(members) => {
                 let names: Vec<String> = members.iter().map(ToString::to_string).collect();
                 members.iter().any(Self::order_varies)
-                    || !names.is_sorted()
                     || BARE
                         .iter()
-                        .any(|bare| !names.iter().map(|n| unquoted(n, bare)).is_sorted())
+                        .any(|(_, bare)| !names.iter().map(|n| spelled(n, bare)).is_sorted())
             }
             ChType::Nullable(t)
             | ChType::LowCardinality(t)

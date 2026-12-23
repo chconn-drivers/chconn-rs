@@ -240,8 +240,8 @@ impl Json {
                     DynValue::Shared(b) => b.into(),
                     DynValue::Typed { ty, col, row } => encode_shared(ty, col, row)
                         .map_err(|e| {
-                            Error::Usage(format!(
-                                "JSON path {}, past max_dynamic_paths={max}: {e}",
+                            e.at(format_args!(
+                                "JSON path {}, past max_dynamic_paths={max}",
                                 p.name
                             ))
                         })?
@@ -297,7 +297,7 @@ impl Json {
             match p.col.get(i) {
                 DynValue::Typed { ty, col, row } => {
                     write_value_type(ty, w)
-                        .map_err(|e| Error::Usage(format!("JSON path {}: {e}", p.name)))?;
+                        .map_err(|e| e.at(format_args!("JSON path {}", p.name)))?;
                     write_value(ty, col, row, w)?;
                 }
                 DynValue::Shared(b) => w.extend_from_slice(b),
@@ -705,15 +705,17 @@ impl Column for Json {
             && self.shared.consistent()
     }
 
-    fn check_write(&self) -> Result<(), Error> {
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
         for ((path, t), c) in self.params.typed_paths.iter().zip(&self.typed) {
             if !c.accepts(t) {
                 return Err(replaced(&format!("JSON path {path}"), c));
             }
-            c.check_write()?;
+            c.check_write(server)?;
         }
         for p in &self.dynamic {
-            p.col.check_write()?;
+            p.col
+                .check_write(server)
+                .map_err(|e| e.at(format_args!("JSON path {}", p.name)))?;
         }
         self.limited().map(|_| ())
     }

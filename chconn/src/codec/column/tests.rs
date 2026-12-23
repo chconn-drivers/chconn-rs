@@ -5231,7 +5231,7 @@ fn json_block_over_its_limit_is_written_within_it() {
         })
     };
     let bytes = |j: &Json| {
-        j.check_write().unwrap();
+        j.check_write((26, 8)).unwrap();
         let mut w = Vec::new();
         j.write_prefix(&mut w);
         j.write(&mut w);
@@ -5312,7 +5312,7 @@ fn json_block_over_its_limit_is_written_within_it() {
         let mut r = Reader::new(&block);
         a.read_prefix(&mut r).unwrap();
         a.read(&mut r, rows.len()).unwrap();
-        a.check_write().unwrap();
+        a.check_write((26, 8)).unwrap();
         let mut w = vec![];
         a.write_prefix(&mut w);
         assert_eq!(w[8..10], [max, max]);
@@ -5353,7 +5353,7 @@ fn json_block_over_its_limit_is_written_within_it() {
     let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
     wire[at + 1] = b'a';
     let e = read("JSON(max_dynamic_paths=0)", &wire, 1)
-        .check_write()
+        .check_write((26, 8))
         .unwrap_err();
     assert!(e.to_string().contains("path a"), "{e}");
 }
@@ -5363,6 +5363,64 @@ fn prefix_len(j: &Json) -> usize {
     let mut w = Vec::new();
     j.write_prefix(&mut w);
     w.len()
+}
+
+/// A Dynamic block read goes back to a server that orders its types, by the
+/// names as sent, as the one it came from, and is refused for another.
+#[test]
+fn dynamic_block_read_goes_to_servers_of_its_order() {
+    const ALL: [(u64, u64); 8] = [
+        (23, 1),
+        (24, 8),
+        (25, 3),
+        (25, 8),
+        (26, 1),
+        (26, 3),
+        (26, 5),
+        (26, 8),
+    ];
+    // The types as sent, and the first and last of ALL that take them.
+    let cases: [(&[&str], usize, usize); 14] = [
+        (&["Tuple(a UInt8)", "Tuple(from UInt8)"], 0, 5),
+        (&["Tuple(`from` UInt8)", "Tuple(a UInt8)"], 7, 7),
+        (&["Tuple(a UInt8)", "Tuple(select UInt8)"], 0, 3),
+        (&["Tuple(`select` UInt8)", "Tuple(a UInt8)"], 5, 7),
+        (&["Tuple(a UInt8)", "Tuple(z Tuple(VALUES UInt8))"], 0, 7),
+        (&["Tuple(from UInt8)"], 0, 7),
+        (&["Int8", "Tuple(from UInt8)"], 0, 7),
+        (&["Tuple(`table` UInt8)", "Tuple(a UInt8)"], 0, 7),
+        (&["Enum8('a' = 1)", "Enum8('from' = 1)"], 0, 7),
+        (&["Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))"], 0, 5),
+        (
+            &["Map(String, Variant(Tuple(`from` UInt8), Tuple(a UInt8)))"],
+            7,
+            7,
+        ),
+        (&["Array(Variant(Int8, Nested(a UInt8)))"], 0, 7),
+        (&["Array(Variant(Int8, Nested(from UInt8)))"], 0, 7),
+        (
+            &["Array(Variant(Nested(a UInt8), Nested(values UInt8)))"],
+            0,
+            5,
+        ),
+    ];
+    for (types, first, last) in cases {
+        let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        w.extend([types.len() as u8; 2]);
+        types.iter().for_each(|t| w.extend(wire_str(t.as_bytes())));
+        // No rows are needed; the members' prefixes are zeros.
+        w.extend([0; 64]);
+        let mut d = dynamic_of("Dynamic");
+        d.read_prefix(&mut Reader::new(&w)).unwrap();
+        for (i, server) in ALL.into_iter().enumerate() {
+            let got = d.check_write(server);
+            assert_eq!(
+                got.is_ok(),
+                (first..=last).contains(&i),
+                "{types:?}, {server:?}: {got:?}"
+            );
+        }
+    }
 }
 
 /// A callback may replace the column it is given: the block is refused when
@@ -5389,10 +5447,10 @@ fn replaced_member_columns_are_checked() {
             panic!()
         };
         c.push(hand, put).unwrap();
-        assert_eq!(v.check_write().is_ok(), ok);
+        assert_eq!(v.check_write((26, 8)).is_ok(), ok);
         let mut j = json_of(&format!("JSON(t {hand})"));
         j.push_row(|r| r.typed("t", put)).unwrap();
-        assert_eq!(j.check_write().is_ok(), ok);
+        assert_eq!(j.check_write((26, 8)).is_ok(), ok);
     }
     let mut d = dynamic_of("Dynamic");
     d.push("Array(UInt8)", |c| {
@@ -5401,7 +5459,7 @@ fn replaced_member_columns_are_checked() {
         Ok(())
     })
     .unwrap();
-    let e = d.check_write().unwrap_err();
+    let e = d.check_write((26, 8)).unwrap_err();
     assert!(e.to_string().contains("Array(UInt8)"), "{e}");
 }
 

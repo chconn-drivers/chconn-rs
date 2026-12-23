@@ -14,7 +14,7 @@ use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
-    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse, parse_sent,
+    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, orders_as, parse, parse_sent,
 };
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
@@ -395,8 +395,17 @@ impl Column for Dynamic {
         self.added.len() == self.variant.names().len() && self.variant.consistent()
     }
 
-    fn check_write(&self) -> Result<(), Error> {
-        self.variant.check_write()
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+        // A block read has the order of the server it came from.
+        if !orders_as(server, self.variant.names()) {
+            return Err(Error::Usage(format!(
+                "a Dynamic block of types that server {}.{} orders differently: {}",
+                server.0,
+                server.1,
+                self.variant.names().join(", ")
+            )));
+        }
+        self.variant.check_write(server)
     }
 
     fn encoded_len(&self) -> usize {

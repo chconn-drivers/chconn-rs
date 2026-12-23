@@ -218,8 +218,8 @@ impl Column for AnyColumn {
         each!(self, c => c.consistent())
     }
 
-    fn check_write(&self) -> Result<(), Error> {
-        each!(self, c => c.check_write())
+    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+        each!(self, c => c.check_write(server))
     }
 
     fn encoded_len(&self) -> usize {
