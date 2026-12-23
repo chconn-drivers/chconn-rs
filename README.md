@@ -150,7 +150,10 @@ another position, which is an error; an insert of such a struct is always an err
 
 In an enum that is `untagged` or has a `tag`, and in a field with `#[serde(flatten)]`, serde itself
 takes a `Tuple` with names as a map: a struct there reads it only by name, and a Rust tuple does not
-read it.
+read it. Elements that the struct has no field for are then ignored, and an `Option` field without an
+element is `None`. So an `untagged` enum can take a variant with fewer fields than the `Tuple` has
+elements: put the variant with more fields first, or give the structs
+`#[serde(deny_unknown_fields)]`.
 
 ## Queries
 

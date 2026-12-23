@@ -22,7 +22,10 @@ use fast::BlockRead;
 ///
 /// Within an enum that is `untagged` or has a `tag`, or a field with
 /// `#[serde(flatten)]`, a `Tuple` with names is a map: a struct reads it
-/// only by name, and a Rust tuple does not read it.
+/// only by name, and a Rust tuple does not read it. Elements without a field
+/// are then ignored, and an `Option` field without an element is `None`: in
+/// an `untagged` enum, put the variant with more fields first, or give the
+/// structs `#[serde(deny_unknown_fields)]`.
 ///
 /// `Row` must be derived: its hidden items are not a stable API and may
 /// change in any release, so a hand-written impl can break without notice.

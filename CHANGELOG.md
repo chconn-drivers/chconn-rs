@@ -12,10 +12,16 @@
 - **Breaking:** a `Tuple` with names is a map to what takes any value: an enum that is `untagged` or
   has a `tag`, a field with `#[serde(flatten)]`, a `serde_json::Value`. It was a sequence, which a
   struct in such an enum reads by position. A Rust tuple there no longer reads a `Tuple` with names.
-  A `chconn::Value` still reads any `Tuple` as an `Array`.
+  A struct there ignores elements it has no field for, and an `Option` field without an element is
+  `None`, so an `untagged` enum can take a variant with fewer fields than the `Tuple` has elements:
+  put the variant with more fields first, or give the structs `#[serde(deny_unknown_fields)]`.
+  A `chconn::Value` still reads any `Tuple` as an `Array`, but inside such an enum or flattened field
+  it reads one with names as an `Object`.
 - **Breaking:** a struct for a `Variant` with both a `Map` and a `Tuple` that take it goes to the
-  `Tuple` with its field names; it went to the `Map`. When only a `Tuple` without names takes it as
-  well, it is an error.
+  `Tuple` with its field names; it went to the `Map`. It is an error when more than one `Tuple` has
+  its names, or none does and several have exactly its types: a `Map` and a `Tuple` without names,
+  or two `Map`s of which one has a `Tuple` for a struct inside it, as in
+  `Variant(Map(String, Map(String, T)), Map(String, Tuple(a T, b T)))`.
 - Values that a server would store and then fail to read are refused when they are pushed: types that
   no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
   (#4, #5).

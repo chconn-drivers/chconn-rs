@@ -23,6 +23,24 @@ pub(crate) const U256_NAME: &str = "\0chconn::U256";
 /// The newtype struct a [`Value::Object`] is written as (around a map), so
 /// that a `Tuple` column takes it as a struct.
 pub(crate) const OBJECT_NAME: &str = "\0chconn::Object";
+/// As [`OBJECT_NAME`], for an object collected from a struct, which has this
+/// as the name of one more entry, its last (see [`origin`]).
+pub(crate) const STRUCT_NAME: &str = "\0chconn::Struct";
+/// As [`STRUCT_NAME`], for a struct with a skipped field.
+pub(crate) const PARTIAL_NAME: &str = "\0chconn::Partial";
+
+/// What an object was collected from ([`OBJECT_NAME`] for a [`Value`]), and
+/// its own entries.
+pub(crate) fn origin(o: &[(String, Value)]) -> (&'static str, &[(String, Value)]) {
+    if let Some(((last, _), rest)) = o.split_last() {
+        for name in [STRUCT_NAME, PARTIAL_NAME] {
+            if last == name {
+                return (name, rest);
+            }
+        }
+    }
+    (OBJECT_NAME, o)
+}
 
 /// The entries of an object, written as a map.
 struct Entries<'a>(&'a [(String, Value)]);
@@ -148,7 +166,10 @@ impl Serialize for NotNull<'_> {
                 }
                 m.end()
             }
-            Value::Object(v) => s.serialize_newtype_struct(OBJECT_NAME, &Entries(v)),
+            Value::Object(v) => {
+                let (name, entries) = origin(v);
+                s.serialize_newtype_struct(name, &Entries(entries))
+            }
         }
     }
 }
