@@ -149,8 +149,11 @@ impl Dynamic {
             .or_else(|| {
                 // One read may have a Variant's members in another order.
                 let sorted = |t: &ChType| parse(&t.to_string()).is_ok_and(|t| t == ty);
+                // A Nested in the name is one more Array in the type.
+                let arrays = |n: &str| n.matches("Array(").count();
                 let find = |(t, n): (&Option<ChType>, &String)| {
-                    t.as_ref().is_some_and(sorted) && !n.contains("Nested(")
+                    let same = |t: &ChType| sorted(t) && arrays(&t.to_string()) == arrays(n);
+                    t.as_ref().is_some_and(same)
                 };
                 ty.order_varies().then(|| types().position(find))?
             });

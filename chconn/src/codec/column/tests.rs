@@ -5779,3 +5779,23 @@ fn replaced_columns_in_a_shared_value_are_refused() {
         assert!(matches!(d.get(0), DynValue::Shared(_)));
     }
 }
+
+#[test]
+fn dynamic_push_finds_a_type_with_a_field_named_nested() {
+    let put = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let hand = "Variant(Tuple(`from` UInt8), Tuple(a UInt8))";
+    let sent = "Variant(Tuple(a UInt8), Tuple(from UInt8))";
+    let mut d = dynamic_sent(&[&format!("Array(Tuple(`Nested(` {sent}))")]);
+    d.push(&format!("Array(Tuple(`Nested(` {hand}))"), put)
+        .unwrap();
+    assert!(matches!(d.get(1), DynValue::Typed { row: 1, .. }));
+    // A Nested is another type than the Array it is read as.
+    let mut d = dynamic_sent(&[&format!("Nested(`Array(` {sent})")]);
+    assert!(
+        d.push(&format!("Array(Tuple(`Array(` {hand}))"), put)
+            .is_err()
+    );
+}
