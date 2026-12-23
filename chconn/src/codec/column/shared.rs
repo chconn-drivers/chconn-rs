@@ -1077,6 +1077,7 @@ impl SharedWriter {
                 col.type_name()
             )));
         }
+        col.check_write(None)?;
         if !col.consistent() {
             return Err(Error::Usage(format!(
                 "a shared value of {ty} has parts of different row counts"

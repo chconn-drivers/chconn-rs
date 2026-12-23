@@ -705,7 +705,7 @@ impl Column for Json {
             && self.shared.consistent()
     }
 
-    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         for ((path, t), c) in self.params.typed_paths.iter().zip(&self.typed) {
             if !c.accepts(t) {
                 return Err(replaced(&format!("JSON path {path}"), c));
@@ -717,7 +717,11 @@ impl Column for Json {
                 .check_write(server)
                 .map_err(|e| e.at(format_args!("JSON path {}", p.name)))?;
         }
-        self.limited().map(|_| ())
+        // A shared value has all paths in it.
+        if server.is_some() {
+            self.limited()?;
+        }
+        Ok(())
     }
 
     fn encoded_len(&self) -> usize {

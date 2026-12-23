@@ -5231,7 +5231,7 @@ fn json_block_over_its_limit_is_written_within_it() {
         })
     };
     let bytes = |j: &Json| {
-        j.check_write((26, 8)).unwrap();
+        j.check_write(Some((26, 8))).unwrap();
         let mut w = Vec::new();
         j.write_prefix(&mut w);
         j.write(&mut w);
@@ -5312,7 +5312,7 @@ fn json_block_over_its_limit_is_written_within_it() {
         let mut r = Reader::new(&block);
         a.read_prefix(&mut r).unwrap();
         a.read(&mut r, rows.len()).unwrap();
-        a.check_write((26, 8)).unwrap();
+        a.check_write(Some((26, 8))).unwrap();
         let mut w = vec![];
         a.write_prefix(&mut w);
         assert_eq!(w[8..10], [max, max]);
@@ -5353,7 +5353,7 @@ fn json_block_over_its_limit_is_written_within_it() {
     let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
     wire[at + 1] = b'a';
     let e = read("JSON(max_dynamic_paths=0)", &wire, 1)
-        .check_write((26, 8))
+        .check_write(Some((26, 8)))
         .unwrap_err();
     assert!(e.to_string().contains("path a"), "{e}");
 }
@@ -5421,7 +5421,7 @@ fn dynamic_block_read_goes_to_servers_of_its_order() {
         let mut d = dynamic_of("Dynamic");
         d.read_prefix(&mut Reader::new(&w)).unwrap();
         for (i, server) in ALL.into_iter().enumerate() {
-            let got = d.check_write(server);
+            let got = d.check_write(Some(server));
             assert_eq!(
                 got.is_ok(),
                 (first..=last).contains(&i),
@@ -5455,10 +5455,10 @@ fn replaced_member_columns_are_checked() {
             panic!()
         };
         c.push(hand, put).unwrap();
-        assert_eq!(v.check_write((26, 8)).is_ok(), ok);
+        assert_eq!(v.check_write(Some((26, 8))).is_ok(), ok);
         let mut j = json_of(&format!("JSON(t {hand})"));
         j.push_row(|r| r.typed("t", put)).unwrap();
-        assert_eq!(j.check_write((26, 8)).is_ok(), ok);
+        assert_eq!(j.check_write(Some((26, 8))).is_ok(), ok);
     }
     let mut d = dynamic_of("Dynamic");
     d.push("Array(UInt8)", |c| {
@@ -5467,7 +5467,7 @@ fn replaced_member_columns_are_checked() {
         Ok(())
     })
     .unwrap();
-    let e = d.check_write((26, 8)).unwrap_err();
+    let e = d.check_write(Some((26, 8))).unwrap_err();
     assert!(e.to_string().contains("Array(UInt8)"), "{e}");
 }
 
@@ -5610,5 +5610,66 @@ fn dynamic_push_finds_a_variant_type_read() {
         .unwrap();
         let i = d.len() - 1;
         assert!(matches!(d.get(i), DynValue::Typed { row, .. } if row == i));
+    }
+}
+
+/// A shared value is written at once, so its nested columns are checked then.
+#[test]
+fn replaced_columns_in_a_shared_value_are_refused() {
+    // Replaces the typed path of the JSON column in `c` with an empty string.
+    fn replace(c: &mut AnyColumn) {
+        match c {
+            AnyColumn::Json(j) => {
+                let mut text = AnyColumn::Str(Default::default());
+                text.push_default();
+                j.push_row(|r| {
+                    r.typed("from", |c| {
+                        *c = text;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            }
+            AnyColumn::Array(a) => {
+                a.push_with(replace);
+            }
+            AnyColumn::Tuple(t) => replace(&mut t.columns_mut()[0]),
+            AnyColumn::Map(m) => {
+                m.keys_mut().push_default();
+                replace(m.values_mut());
+                m.push_row(1);
+            }
+            AnyColumn::Variant(v) => v
+                .push("JSON(from UInt8)", |c| {
+                    replace(c);
+                    Ok(())
+                })
+                .unwrap(),
+            c => panic!("{c:?}"),
+        }
+    }
+    for ty in [
+        "JSON(from UInt8)",
+        "Array(JSON(from UInt8))",
+        "Tuple(JSON(from UInt8))",
+        "Map(String, JSON(from UInt8))",
+        "Array(Variant(JSON(from UInt8), UInt8))",
+    ] {
+        let mut d = dynamic_of("Dynamic");
+        let e = d
+            .push(ty, |c| {
+                replace(c);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("JSON path from"), "{e}");
+        assert_eq!(d.len(), 0);
+        // The next value is as before.
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(d.get(0), DynValue::Shared(_)));
     }
 }

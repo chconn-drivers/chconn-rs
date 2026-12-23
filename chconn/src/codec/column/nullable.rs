@@ -208,7 +208,7 @@ impl<C: Column> Column for Nullable<C> {
         self.nulls.len() == self.inner.len() && self.inner.consistent()
     }
 
-    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         self.inner.check_write(server)
     }
 

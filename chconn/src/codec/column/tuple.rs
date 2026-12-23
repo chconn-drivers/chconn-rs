@@ -247,7 +247,7 @@ impl<S: TupleColumns> Column for Tuple<S> {
         })
     }
 
-    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         (0..self.columns.element_count())
             .try_for_each(|i| self.columns.element(i).check_write(server))
     }

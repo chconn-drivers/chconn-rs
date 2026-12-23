@@ -151,7 +151,7 @@ impl<'c> Insert<'c> {
                     h.name
                 )));
             }
-            c.check_write(server)
+            c.check_write(Some(server))
                 .map_err(|e| e.at(format_args!("column {}", h.name)))?;
             let first = *rows.get_or_insert(c.len());
             if c.len() != first {

@@ -177,7 +177,7 @@ impl<C: Column> Column for Array<C> {
         self.inner.consistent()
     }
 
-    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         self.inner.check_write(server)
     }
 

@@ -410,13 +410,13 @@ impl Column for Dynamic {
         self.added.len() == self.variant.names().len() && self.variant.consistent()
     }
 
-    fn check_write(&self, server: (u64, u64)) -> Result<(), Error> {
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         // A block read has the order of the server it came from.
-        if !orders_as(server, self.variant.names()) {
+        if let Some((major, minor)) = server
+            && !orders_as((major, minor), self.variant.names())
+        {
             return Err(Error::Usage(format!(
-                "a Dynamic block of types that server {}.{} orders differently: {}",
-                server.0,
-                server.1,
+                "a Dynamic block of types that server {major}.{minor} orders differently: {}",
                 self.variant.names().join(", ")
             )));
         }
