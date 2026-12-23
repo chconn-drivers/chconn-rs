@@ -19,7 +19,7 @@ use crate::Value;
 use crate::codec::column::{AnyColumn, DynValue, Json, JsonValue, Order, Str, decode_shared};
 use crate::codec::types::ChType;
 use crate::error::Error;
-use crate::value::{I256_NAME, U256_NAME, VALUE_NAME};
+use crate::value::{I256_NAME, U256_NAME, Unit, VALUE_NAME};
 
 /// A deserialize error; becomes the crate [`Error`] it holds.
 #[derive(Debug)]
@@ -88,6 +88,19 @@ macro_rules! newtype {
             v.visit_newtype_struct(self)
         }
     };
+}
+
+/// Checks the unit of a time helper against its column's; plain integers have
+/// none.
+fn same_unit(helper: Unit, column: Option<Unit>) -> Result<(), DeError> {
+    match column {
+        Some(own) if own != helper => Err(DeError(Error::Schema {
+            column: String::new(),
+            expected: format!("the {helper} of the serde helper"),
+            got: format!("a value of {own}"),
+        })),
+        _ => Ok(()),
+    }
 }
 
 #[cold]
@@ -509,12 +522,17 @@ impl<'de> Deserializer<'de> for Cell<'de> {
     }
 
     /// A [`Value`] reads an `Int256` or `UInt256` as such (see
-    /// [`VALUE_NAME`]); any other newtype struct reads the value inside.
+    /// [`VALUE_NAME`]); any other newtype struct reads the value inside, a
+    /// time helper's only from a column of its unit.
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
         v: V,
     ) -> Result<V::Value, DeError> {
+        if let Some(unit) = Unit::named(name) {
+            inner_first!(self, v, deserialize_newtype_struct(name));
+            same_unit(unit, self.col.unit())?;
+        }
         if name != VALUE_NAME {
             return v.visit_newtype_struct(self);
         }
@@ -1238,7 +1256,10 @@ fn shared_value(cell: Cell<'_>) -> Result<Value, DeError> {
             Value::Tuple(vec![Value::Object(named.collect::<Result<_, _>>()?)])
         }
         AnyColumn::Json(c) => object(json_object(c, row)?)?,
-        _ => Value::deserialize(cell)?,
+        col => match (col.unit(), Value::deserialize(cell)?) {
+            (Some(unit), v) if v != Value::Null => Value::Ticks(unit, Box::new(v)),
+            (_, v) => v,
+        },
     })
 }
 
@@ -1281,6 +1302,7 @@ impl ValueDe {
             Value::U128(x) => v.visit_u128(x),
             Value::I256(x) => v.visit_bytes(&x.0),
             Value::U256(x) => v.visit_bytes(&x.0),
+            Value::Ticks(_, x) => ValueDe(*x).visit(v),
             Value::F32(x) => v.visit_f32(x),
             Value::F64(x) => v.visit_f64(x),
             Value::String(x) => v.visit_string(x),
@@ -1407,6 +1429,12 @@ impl<'de> Deserializer<'de> for ValueDe {
             Value::I256(x) if name == VALUE_NAME => v.visit_enum(Wide(I256_NAME, x.0)),
             Value::U256(x) if name == VALUE_NAME => v.visit_enum(Wide(U256_NAME, x.0)),
             x if name == VALUE_NAME => ValueDe(x).visit(v),
+            Value::Ticks(own, x) => {
+                if let Some(unit) = Unit::named(name) {
+                    same_unit(unit, Some(own))?;
+                }
+                v.visit_newtype_struct(ValueDe(Value::Ticks(own, x)))
+            }
             x => v.visit_newtype_struct(ValueDe(x)),
         }
     }

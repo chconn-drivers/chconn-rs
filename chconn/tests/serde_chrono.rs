@@ -171,6 +171,62 @@ async fn serde_chrono_helpers() {
     .await;
 }
 
+/// `DateTime64(3)` and `Time64(3)` helpers on columns of microseconds.
+#[tokio::test]
+async fn helpers_of_another_precision_are_errors() {
+    #[derive(Row, Serialize, Deserialize, Debug)]
+    struct At {
+        #[serde(with = "chconn::serde::chrono::datetime64::millis")]
+        v: DateTime<Utc>,
+    }
+    #[derive(Row, Serialize, Deserialize, Debug)]
+    struct Of {
+        #[serde(with = "chconn::serde::chrono::time64::millis::option")]
+        v: Option<Duration>,
+    }
+    async fn check<T>(ty: &str, own: &str, text: &str, row: T)
+    where
+        T: RowWrite + RowRead + std::fmt::Debug + for<'a> Row<Value<'a> = T>,
+    {
+        let Some(mut conn) = connect().await else {
+            return;
+        };
+        let named = |e: chconn::Error| {
+            let e = e.to_string();
+            assert!(e.contains(own) && e.contains(&own.replace('3', "6")), "{e}");
+        };
+        conn.exec(&format!(
+            "CREATE TEMPORARY TABLE serde_chrono_precision (v {ty})"
+        ))
+        .await
+        .unwrap();
+        let mut ins = conn
+            .query("INSERT INTO serde_chrono_precision")
+            .setting("async_insert", 0)
+            .insert_rows::<T>()
+            .await
+            .unwrap();
+        named(ins.write(&row).await.unwrap_err());
+        assert_eq!(ins.end().await.unwrap(), 0);
+        let mut cur = conn
+            .query(&format!("SELECT CAST('{text}', '{ty}') AS v"))
+            .fetch::<T>()
+            .await
+            .unwrap();
+        named(cur.next().await.unwrap_err());
+    }
+    let v = DateTime::from_timestamp_millis(1234).unwrap();
+    check(
+        "DateTime64(6)",
+        "DateTime64(3)",
+        "1970-01-01 00:00:01.234",
+        At { v },
+    )
+    .await;
+    let v = Some(Duration::milliseconds(1234));
+    check("Nullable(Time64(6))", "Time64(3)", "00:00:01.234", Of { v }).await;
+}
+
 #[test]
 fn chrono_helpers_reject_values_outside_the_column() {
     use serde_json::value::Serializer as S;

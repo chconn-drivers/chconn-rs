@@ -1,9 +1,10 @@
 //! Types of the [`chrono`](::chrono) crate as date and time columns.
 
+use super::read;
 use ::chrono::{DateTime, Duration, NaiveDate, Utc};
 use ::serde::de::Error as _;
 use ::serde::ser::Error as _;
-use ::serde::{Deserialize, Deserializer, Serialize, Serializer};
+use ::serde::{Deserializer, Serializer};
 
 /// 1970-01-01, the day 0 of `Date` and `Date32`.
 fn epoch() -> NaiveDate {
@@ -19,13 +20,13 @@ pub mod datetime {
     option!(Utc_, "`Option<DateTime<Utc>>` as `Nullable(DateTime)`.");
 
     pub fn serialize<S: Serializer>(dt: &Utc_, s: S) -> Result<S::Ok, S::Error> {
-        u32::try_from(dt.timestamp())
-            .map_err(|_| S::Error::custom(format!("{dt} is not a DateTime")))?
-            .serialize(s)
+        let ticks = u32::try_from(dt.timestamp())
+            .map_err(|_| S::Error::custom(format!("{dt} is not a DateTime")))?;
+        s.serialize_newtype_struct("\0chconn::DateTime64(0)", &ticks)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Utc_, D::Error> {
-        let secs = u32::deserialize(d)?;
+        let secs = read::<u32, _>("\0chconn::DateTime64(0)", d)?;
         DateTime::from_timestamp(i64::from(secs), 0)
             .ok_or_else(|| D::Error::custom(format!("{secs} is not a DateTime<Utc>")))
     }
@@ -48,13 +49,13 @@ pub mod datetime64 {
 
                 pub fn serialize<S: Serializer>(dt: &Utc_, s: S) -> Result<S::Ok, S::Error> {
                     let to: fn(&Utc_) -> Option<i64> = $to;
-                    to(dt)
-                        .ok_or_else(|| S::Error::custom(format!("{dt} is not a {}", $doc)))?
-                        .serialize(s)
+                    let ticks = to(dt)
+                        .ok_or_else(|| S::Error::custom(format!("{dt} is not a {}", $doc)))?;
+                    s.serialize_newtype_struct(concat!("\0chconn::", $doc), &ticks)
                 }
 
                 pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Utc_, D::Error> {
-                    let ticks = i64::deserialize(d)?;
+                    let ticks = read::<i64, _>(concat!("\0chconn::", $doc), d)?;
                     let from: fn(i64) -> Option<Utc_> = $from;
                     from(ticks)
                         .ok_or_else(|| D::Error::custom(format!("{ticks} is not a DateTime<Utc>")))
@@ -90,13 +91,13 @@ pub mod date {
     option!(NaiveDate, "`Option<NaiveDate>` as `Nullable(Date)`.");
 
     pub fn serialize<S: Serializer>(date: &NaiveDate, s: S) -> Result<S::Ok, S::Error> {
-        u16::try_from((*date - epoch()).num_days())
-            .map_err(|_| S::Error::custom(format!("{date} is not a Date")))?
-            .serialize(s)
+        let ticks = u16::try_from((*date - epoch()).num_days())
+            .map_err(|_| S::Error::custom(format!("{date} is not a Date")))?;
+        s.serialize_newtype_struct("\0chconn::Date", &ticks)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NaiveDate, D::Error> {
-        let days = u16::deserialize(d)?;
+        let days = read::<u16, _>("\0chconn::Date", d)?;
         Ok(epoch() + Duration::days(i64::from(days)))
     }
 }
@@ -113,13 +114,13 @@ pub mod date32 {
         if *date < min || *date > max {
             return Err(S::Error::custom(format!("{date} is not a Date32")));
         }
-        i32::try_from((*date - epoch()).num_days())
-            .map_err(|_| S::Error::custom(format!("{date} is not a Date32")))?
-            .serialize(s)
+        let ticks = i32::try_from((*date - epoch()).num_days())
+            .map_err(|_| S::Error::custom(format!("{date} is not a Date32")))?;
+        s.serialize_newtype_struct("\0chconn::Date", &ticks)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NaiveDate, D::Error> {
-        let days = i32::deserialize(d)?;
+        let days = read::<i32, _>("\0chconn::Date", d)?;
         epoch()
             .checked_add_signed(Duration::days(i64::from(days)))
             .ok_or_else(|| D::Error::custom(format!("{days} days is out of range")))
@@ -134,13 +135,13 @@ pub mod time {
     option!(Duration, "`Option<Duration>` as `Nullable(Time)`.");
 
     pub fn serialize<S: Serializer>(v: &Duration, s: S) -> Result<S::Ok, S::Error> {
-        i32::try_from(v.num_seconds())
-            .map_err(|_| S::Error::custom(format!("{v} is not a Time")))?
-            .serialize(s)
+        let ticks = i32::try_from(v.num_seconds())
+            .map_err(|_| S::Error::custom(format!("{v} is not a Time")))?;
+        s.serialize_newtype_struct("\0chconn::Time64(0)", &ticks)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-        let secs = i32::deserialize(d)?;
+        let secs = read::<i32, _>("\0chconn::Time64(0)", d)?;
         Duration::try_seconds(i64::from(secs))
             .ok_or_else(|| D::Error::custom(format!("{secs} seconds is out of range")))
     }
@@ -163,13 +164,13 @@ pub mod time64 {
 
                 pub fn serialize<S: Serializer>(v: &Duration, s: S) -> Result<S::Ok, S::Error> {
                     let whole: fn(&Duration) -> Option<i64> = $whole;
-                    whole(v)
-                        .ok_or_else(|| S::Error::custom(format!("{v} is not a {}", $doc)))?
-                        .serialize(s)
+                    let ticks = whole(v)
+                        .ok_or_else(|| S::Error::custom(format!("{v} is not a {}", $doc)))?;
+                    s.serialize_newtype_struct(concat!("\0chconn::", $doc), &ticks)
                 }
 
                 pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-                    let ticks = i64::deserialize(d)?;
+                    let ticks = read::<i64, _>(concat!("\0chconn::", $doc), d)?;
                     let make: fn(i64) -> Option<Duration> = $make;
                     make(ticks).ok_or_else(|| D::Error::custom(format!("{ticks} is out of range")))
                 }

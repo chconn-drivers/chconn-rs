@@ -24,6 +24,11 @@
   for a struct inside it, as in `Variant(Map(String, Map(String, T)), Map(String, Tuple(a T, b T)))`.
 - **Breaking:** a newtype struct reads the value in it, so `struct W(i64)` on a `Tuple` or `Array` is
   an error; it read the first element.
+- **Breaking:** the date and time helpers of `chconn::serde` are an error on a column of another unit,
+  for inserts and selects: `datetime64::millis` on a `DateTime64(6)` stored 1.234 s as 0.001234 s, and
+  `datetime` on a `DateTime64(3)` was wrong too. The error names both. A plain integer field is still
+  the raw ticks, and a column of plain integers takes any helper. Reading an `untagged` or tagged enum,
+  or a field with `#[serde(flatten)]`, does not check this, as serde copies the integer first.
 - Values that a server would store and then fail to read are refused when they are pushed: types that
   no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
   (#4, #5).

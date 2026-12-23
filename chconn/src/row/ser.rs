@@ -21,7 +21,9 @@ use crate::codec::column::{
 use crate::codec::types::ChType;
 use crate::error::Error;
 use crate::types::{Bf16, I256, U256};
-use crate::value::{I256_NAME, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, Written, origin};
+use crate::value::{
+    I256_NAME, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, Unit, Written, origin,
+};
 
 /// Why a value was not appended.
 #[derive(Debug)]
@@ -534,6 +536,14 @@ impl<'a> Serializer for Cell<'a> {
                 Value::Object(o) => write_object(c, self.scratch, &o),
                 _ => Err(SerError::Mismatch),
             };
+        }
+        if let Some(unit) = Unit::named(name)
+            && let Some(own) = self.col.unit()
+            && own != unit
+        {
+            return Err(SerError::Value(format!(
+                "the serde helper of {unit} for a value of {own}"
+            )));
         }
         v.serialize(self)
     }
@@ -1447,13 +1457,17 @@ impl Serializer for ValueSer {
     }
 
     /// [`Value::I256`], [`Value::U256`] and [`Value::Object`] as themselves
-    /// (see [`I256_NAME`]); any other newtype struct as the value inside.
+    /// (see [`I256_NAME`]), a time with its unit; any other newtype struct as
+    /// the value inside.
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         name: &'static str,
         v: &T,
     ) -> Result<Value, SerError> {
         let inner = v.serialize(self)?;
+        if let Some(unit) = Unit::named(name) {
+            return Ok(Value::Ticks(unit, Box::new(inner)));
+        }
         if is_object(name) {
             return Ok(match object(inner) {
                 Ok(mut o) => {
@@ -1848,6 +1862,7 @@ fn fits(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
     use ChType as T;
     use Value as V;
     match (v, t) {
+        (V::Ticks(_, v), t) => fits(v, t, by),
         (_, T::LowCardinality(t)) => fits(v, t, by),
         (V::Null, T::Nullable(_)) => true,
         (v, T::Nullable(t)) => fits(v, t, by),
@@ -2172,6 +2187,7 @@ fn kind(v: &Value) -> Result<Kind, SerError> {
         _ => Ok(Kind::Int),
     };
     match v {
+        Value::Ticks(_, v) => kind(v),
         Value::Bool(_) => Ok(Kind::Bool),
         Value::String(_) | Value::Bytes(_) => Ok(Kind::String),
         Value::I8(n) => int((*n).into()),
@@ -2248,6 +2264,7 @@ fn infer(v: &Value) -> Result<(String, Value), SerError> {
             _ => unreachable!("a number"),
         };
         match (v, k) {
+            (Value::Ticks(_, v), k) => convert(v, k),
             (_, Kind::Float) => Value::F64(float(v)),
             (Value::Array(items) | Value::Tuple(items), Kind::Array(k)) => {
                 Value::Array(items.iter().map(|x| convert(x, k)).collect())
@@ -4460,6 +4477,273 @@ mod tests {
             assert_eq!(get::<Vec<W<(i64, i64)>>>(&b), [W((2, 1))], "{max}");
             let two = Value::Array(vec![Value::I64(2), Value::I64(1)]);
             assert_eq!(get::<Vec<Value>>(&b), [two], "{max}");
+        }
+    }
+
+    /// The `chconn::serde` helpers of times on columns of other units.
+    #[cfg(all(feature = "chrono", feature = "time"))]
+    mod time_units {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::fmt::Debug;
+
+        macro_rules! helpers {
+            ($($name:ident: $ty:ty = $with:literal;)*) => {$(
+                #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+                #[serde(transparent)]
+                struct $name(#[serde(with = $with)] $ty);
+            )*};
+        }
+
+        type Utc = ::chrono::DateTime<::chrono::Utc>;
+
+        helpers! {
+            Secs: Utc = "crate::serde::chrono::datetime";
+            Secs64: Utc = "crate::serde::chrono::datetime64::secs";
+            Millis: Utc = "crate::serde::chrono::datetime64::millis";
+            Micros: Utc = "crate::serde::chrono::datetime64::micros";
+            Nanos: Utc = "crate::serde::chrono::datetime64::nanos";
+            Day: ::chrono::NaiveDate = "crate::serde::chrono::date";
+            Day32: ::chrono::NaiveDate = "crate::serde::chrono::date32";
+            Time: ::chrono::Duration = "crate::serde::chrono::time";
+            TimeSecs: ::chrono::Duration = "crate::serde::chrono::time64::secs";
+            TimeMillis: ::chrono::Duration = "crate::serde::chrono::time64::millis";
+            TimeMicros: ::chrono::Duration = "crate::serde::chrono::time64::micros";
+            TimeNanos: ::chrono::Duration = "crate::serde::chrono::time64::nanos";
+            TSecs: ::time::OffsetDateTime = "crate::serde::time::datetime";
+            TSecs64: ::time::OffsetDateTime = "crate::serde::time::datetime64::secs";
+            TMillis: ::time::OffsetDateTime = "crate::serde::time::datetime64::millis";
+            TMicros: ::time::OffsetDateTime = "crate::serde::time::datetime64::micros";
+            TNanos: ::time::OffsetDateTime = "crate::serde::time::datetime64::nanos";
+            TDay: ::time::Date = "crate::serde::time::date";
+            TDay32: ::time::Date = "crate::serde::time::date32";
+            TTime: ::time::Duration = "crate::serde::time::time";
+            TTimeSecs: ::time::Duration = "crate::serde::time::time64::secs";
+            TTimeMillis: ::time::Duration = "crate::serde::time::time64::millis";
+            TTimeMicros: ::time::Duration = "crate::serde::time::time64::micros";
+            TTimeNanos: ::time::Duration = "crate::serde::time::time64::nanos";
+        }
+
+        #[derive(Serialize)]
+        struct Row<T> {
+            v: T,
+        }
+
+        fn insert<T: Serialize>(ty: &str, v: T) -> Result<Block, Error> {
+            let mut b = Block::new(&[("v", ty)]);
+            b.append(&Row { v }).map(|()| b)
+        }
+
+        fn select<T: for<'de> Deserialize<'de>>(b: &Block) -> Result<T, Error> {
+            crate::row::fast::cell(&b.cols[0], 0, "v")
+        }
+
+        /// `v` goes to `ty` and back, or neither when they are of other
+        /// units; `raw` makes a row of the same shape from plain integers.
+        fn check<T, R>(ty: &str, v: T, raw: R, ok: bool)
+        where
+            T: Serialize + for<'de> Deserialize<'de> + Debug + PartialEq,
+            R: Serialize,
+        {
+            let read = select::<T>(&insert(ty, raw).unwrap());
+            if ok {
+                assert_eq!(select::<T>(&insert(ty, &v).unwrap()).unwrap(), v, "{ty}");
+                read.unwrap();
+                return;
+            }
+            let Err(e) = insert(ty, &v) else {
+                panic!("{v:?} was written to {ty}")
+            };
+            let e = e.to_string();
+            assert!(e.contains("serde helper"), "{ty}: {e}");
+            let e = read.expect_err(ty).to_string();
+            assert!(e.contains("serde helper"), "{ty}: {e}");
+        }
+
+        const COLUMNS: [&str; 14] = [
+            "Date",
+            "Date32",
+            "DateTime",
+            "DateTime('UTC')",
+            "DateTime64(0)",
+            "DateTime64(2)",
+            "DateTime64(3)",
+            "DateTime64(6, 'UTC')",
+            "DateTime64(9)",
+            "Time",
+            "Time64(0)",
+            "Time64(3)",
+            "Time64(6)",
+            "Time64(9)",
+        ];
+
+        /// Every column type takes `v` only if it is one of `own`, at any depth.
+        fn check_all<T>(v: T, own: &[&str])
+        where
+            T: Serialize + for<'de> Deserialize<'de> + Debug + PartialEq + Copy + Ord,
+        {
+            for ty in COLUMNS {
+                let ok = own.contains(&ty);
+                check(ty, v, 7, ok);
+                check(&format!("Nullable({ty})"), Some(v), Some(7), ok);
+                check(&format!("Array({ty})"), vec![v], vec![7], ok);
+                check(
+                    &format!("Array(Nullable({ty}))"),
+                    vec![None, Some(v)],
+                    vec![None, Some(7)],
+                    ok,
+                );
+                let map = BTreeMap::from([(1u8, v)]);
+                check(
+                    &format!("Map(UInt8, {ty})"),
+                    map,
+                    BTreeMap::from([(1, 7)]),
+                    ok,
+                );
+                let map = BTreeMap::from([(v, 1u8)]);
+                check(
+                    &format!("Map({ty}, UInt8)"),
+                    map,
+                    BTreeMap::from([(7, 1)]),
+                    ok,
+                );
+                check(&format!("Tuple(UInt8, {ty})"), (1u8, v), (1, 7), ok);
+                check(&format!("SimpleAggregateFunction(max, {ty})"), v, 7, ok);
+                // Collected as a value before it is written.
+                let p = || "p".to_string();
+                let json = BTreeMap::from([(p(), v)]);
+                check(
+                    &format!("JSON(p {ty})"),
+                    json,
+                    BTreeMap::from([(p(), 7)]),
+                    ok,
+                );
+                let json = BTreeMap::from([(p(), vec![v])]);
+                let raw = BTreeMap::from([(p(), vec![7])]);
+                check(&format!("JSON(p Array({ty}))"), json, raw, ok);
+            }
+        }
+
+        #[test]
+        fn a_helper_takes_only_columns_of_its_unit() {
+            const DAYS: &[&str] = &["Date", "Date32"];
+            const SECS: &[&str] = &["DateTime", "DateTime('UTC')", "DateTime64(0)"];
+            const TIME: &[&str] = &["Time", "Time64(0)"];
+            let at = Utc::from_timestamp(1, 0).unwrap();
+            let day = ::chrono::NaiveDate::from_ymd_opt(1970, 1, 3).unwrap();
+            let t = ::chrono::Duration::seconds(1);
+            check_all(Secs(at), SECS);
+            check_all(Secs64(at), SECS);
+            check_all(Millis(at), &["DateTime64(3)"]);
+            check_all(Micros(at), &["DateTime64(6, 'UTC')"]);
+            check_all(Nanos(at), &["DateTime64(9)"]);
+            check_all(Day(day), DAYS);
+            check_all(Day32(day), DAYS);
+            check_all(Time(t), TIME);
+            check_all(TimeSecs(t), TIME);
+            check_all(TimeMillis(t), &["Time64(3)"]);
+            check_all(TimeMicros(t), &["Time64(6)"]);
+            check_all(TimeNanos(t), &["Time64(9)"]);
+            let at = ::time::OffsetDateTime::from_unix_timestamp(1).unwrap();
+            let day = ::time::Date::from_ordinal_date(1970, 3).unwrap();
+            let t = ::time::Duration::seconds(1);
+            check_all(TSecs(at), SECS);
+            check_all(TSecs64(at), SECS);
+            check_all(TMillis(at), &["DateTime64(3)"]);
+            check_all(TMicros(at), &["DateTime64(6, 'UTC')"]);
+            check_all(TNanos(at), &["DateTime64(9)"]);
+            check_all(TDay(day), DAYS);
+            check_all(TDay32(day), DAYS);
+            check_all(TTime(t), TIME);
+            check_all(TTimeSecs(t), TIME);
+            check_all(TTimeMillis(t), &["Time64(3)"]);
+            check_all(TTimeMicros(t), &["Time64(6)"]);
+            check_all(TTimeNanos(t), &["Time64(9)"]);
+        }
+
+        /// The error names both, and leaves the row out.
+        #[test]
+        fn the_error_names_both_units() {
+            let v = Millis(Utc::from_timestamp_millis(1234).unwrap());
+            let mut b = Block::new(&[("v", "DateTime64(6)")]);
+            b.append(&Row { v: 5i64 }).unwrap();
+            let before = b.encoded();
+            for e in [
+                b.append(&Row { v }).unwrap_err(),
+                select::<Millis>(&b).unwrap_err(),
+            ] {
+                let e = e.to_string();
+                assert!(
+                    e.contains("DateTime64(3)") && e.contains("DateTime64(6)"),
+                    "{e}"
+                );
+            }
+            assert_eq!(b.encoded(), before);
+            assert_eq!(select::<i64>(&b).unwrap(), 5);
+        }
+
+        /// A column of plain integers has no unit: it holds the ticks.
+        #[test]
+        fn integer_columns_hold_the_ticks() {
+            let v = Millis(Utc::from_timestamp_millis(1234).unwrap());
+            for ty in ["Int64", "UInt32", "Dynamic", "Variant(Int64, String)"] {
+                let b = insert(ty, v).unwrap();
+                assert_eq!(select::<i64>(&b).unwrap(), 1234, "{ty}");
+                assert_eq!(select::<Millis>(&b).unwrap(), v, "{ty}");
+            }
+            let b = insert("Dynamic", vec![v]).unwrap();
+            assert_eq!(select::<Vec<Millis>>(&b).unwrap(), [v]);
+            let b = insert("JSON", BTreeMap::from([("a", v)])).unwrap();
+            assert_eq!(select::<BTreeMap<String, Millis>>(&b).unwrap()["a"], v);
+        }
+
+        /// A value of a `Variant` or `Dynamic` has the unit of its type, also
+        /// in the shared data.
+        #[test]
+        fn values_of_any_type_keep_their_unit() {
+            let push = |c: &mut AnyColumn| {
+                let mut scratch = Vec::new();
+                5i64.serialize(Cell {
+                    col: c,
+                    scratch: &mut scratch,
+                })
+                .unwrap();
+                Ok(())
+            };
+            for ty in [
+                "Dynamic",
+                "Dynamic(max_types=0)",
+                "Variant(DateTime64(6), String)",
+            ] {
+                let mut b = Block::new(&[("v", ty)]);
+                match &mut b.cols[0] {
+                    AnyColumn::Dynamic(c) => c.push("DateTime64(6)", push).unwrap(),
+                    AnyColumn::Variant(c) => c.push_at(0, push).unwrap(),
+                    _ => unreachable!(),
+                }
+                let us = Micros(Utc::from_timestamp_micros(5).unwrap());
+                assert_eq!(select::<Micros>(&b).unwrap(), us, "{ty}");
+                assert_eq!(select::<Option<Micros>>(&b).unwrap(), Some(us), "{ty}");
+                assert_eq!(select::<i64>(&b).unwrap(), 5, "{ty}");
+                assert_eq!(select::<crate::Value>(&b).unwrap(), Value::I64(5), "{ty}");
+                let e = select::<Millis>(&b).expect_err(ty).to_string();
+                assert!(
+                    e.contains("DateTime64(3)") && e.contains("DateTime64(6)"),
+                    "{e}"
+                );
+            }
+        }
+
+        /// Other formats see the integer alone, and give it without a newtype.
+        #[test]
+        fn other_formats_see_the_ticks() {
+            use ::serde::de::IntoDeserializer;
+            use ::serde::de::value::{Error, I64Deserializer};
+            let v = Millis(Utc::from_timestamp_millis(-1234).unwrap());
+            assert_eq!(serde_json::to_string(&v).unwrap(), "-1234");
+            assert_eq!(serde_json::from_str::<Millis>("-1234").unwrap(), v);
+            let d: I64Deserializer<Error> = (-1234i64).into_deserializer();
+            assert_eq!(Millis::deserialize(d).unwrap(), v);
         }
     }
 }
