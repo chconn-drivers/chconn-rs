@@ -108,7 +108,19 @@ impl Dynamic {
         type_name: &str,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.start_block();
+        let old = self.start_block();
+        let res = self.push_value(type_name, f);
+        if let (Err(_), Some(old)) = (&res, old) {
+            (self.types, self.variant) = old;
+        }
+        res
+    }
+
+    fn push_value(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if let Some(d) = self.member(type_name) {
             return self.variant.push_at(d, f);
         }
@@ -160,11 +172,21 @@ impl Dynamic {
             .filter(|&d| self.types[d].is_some())
     }
 
+    /// Whether a row is not NULL.
+    pub(crate) fn has_values(&self) -> bool {
+        (0..self.types.len()).any(|d| !self.variant.variant(d as u8).is_empty())
+    }
+
     /// An empty column starts a block: its types are those pushed from now.
-    fn start_block(&mut self) {
-        if self.variant.is_empty() && self.types.len() > 1 {
-            (self.types, self.variant) = shared_only();
-        }
+    /// Returns the ones it had.
+    fn start_block(&mut self) -> Option<(Vec<Option<ChType>>, Variant)> {
+        (self.variant.is_empty() && self.types.len() > 1).then(|| {
+            let (types, variant) = shared_only();
+            (
+                std::mem::replace(&mut self.types, types),
+                std::mem::replace(&mut self.variant, variant),
+            )
+        })
     }
 }
 

@@ -3836,3 +3836,235 @@ fn encode_shared_errors() {
     assert_eq!(j.len(), 0);
     assert!(j.consistent());
 }
+
+// ---- Refused rows ----
+
+fn refused() -> Error {
+    Error::Usage("refused".into())
+}
+
+fn ints(v: &[i64]) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> + '_ {
+    move |c| {
+        let AnyColumn::Array(a) = c else {
+            panic!("{c:?}")
+        };
+        a.push_with(|c| v.iter().for_each(|&x| int64(x)(c).unwrap()));
+        Ok(())
+    }
+}
+
+/// Pushes part of a row to the columns inside `c`, then fails.
+fn half_filled(c: &mut AnyColumn) -> Result<(), Error> {
+    match c {
+        AnyColumn::Array(a) => int64(66)(a.inner_mut())?,
+        AnyColumn::Map(m) => string("k")(m.keys_mut())?,
+        AnyColumn::Tuple(t) => int64(66)(&mut t.columns_mut()[1])?,
+        c => panic!("{c:?}"),
+    }
+    Err(refused())
+}
+
+/// A typed path whose value fails half-way keeps none of it, when the row
+/// is refused and when the caller goes on without the path.
+#[test]
+fn json_half_filled_typed_paths_are_rolled_back() {
+    for ty in ["Array(Int64)", "Map(String, Int64)", "Tuple(Int64, Int64)"] {
+        let mut j = json_of(&format!("JSON(t {ty})"));
+        j.push_row(|_| Ok(())).unwrap();
+        let before = json_bytes(&j);
+        assert!(j.push_row(|r| r.typed("t", half_filled)).is_err());
+        assert!(j.consistent(), "{ty}");
+        assert_eq!(json_bytes(&j), before, "{ty}");
+        j.push_row(|r| {
+            assert!(r.typed("t", half_filled).is_err());
+            Ok(())
+        })
+        .unwrap();
+        let mut want = json_of(&format!("JSON(t {ty})"));
+        (0..2).for_each(|_| want.push_row(|_| Ok(())).unwrap());
+        assert_eq!(json_bytes(&j), json_bytes(&want), "{ty}");
+    }
+}
+
+/// A dynamic path whose value fails leaves neither the value nor the path
+/// when the caller goes on, and can be given again.
+#[test]
+fn json_failed_dynamic_paths_leave_nothing() {
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    j.push_row(|r| {
+        assert!(r.dynamic("a", "Array(Int64)", half_filled).is_err());
+        r.dynamic("b", "Array(Int64)", ints(&[1]))?;
+        assert!(r.dynamic("c", "Array(Int64)", half_filled).is_err());
+        r.dynamic("c", "Array(Int64)", ints(&[2]))
+    })
+    .unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+    assert_eq!(
+        json_rows(&j),
+        ["{b: Array(Int64) [1], c: Array(Int64) [2]}"]
+    );
+}
+
+/// Every way a row with shared values fails leaves the bytes as they were.
+#[test]
+fn json_failed_shared_values_leave_nothing() {
+    let mut j = json_of("JSON(max_dynamic_paths=1, t Int64)");
+    j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(1))?;
+        r.dynamic("s", "Array(Int64)", ints(&[5]))
+    })
+    .unwrap();
+    let before = json_bytes(&j);
+    type Fails = fn(&mut JsonRow<'_>) -> Result<(), Error>;
+    let fails: [Fails; 7] = [
+        |r| r.dynamic("y", "Array(Int64)", half_filled),
+        |r| r.dynamic("y", "Array(Int64)", |_| Ok(())),
+        |r| r.dynamic("y", "Nullable(Int64)", int64(1)),
+        |r| r.dynamic("y", "SimpleAggregateFunction(sum, Int64)", int64(1)),
+        |r| r.dynamic("y", "Bogus", |_| Ok(())),
+        |r| r.dynamic("x", "Int64", int64(1)),
+        |r| r.dynamic("t", "Int64", int64(1)),
+    ];
+    for (i, fail) in fails.into_iter().enumerate() {
+        let r = j.push_row(|r| {
+            r.typed("t", int64(4))?;
+            r.dynamic("a", "String", string("zz"))?;
+            r.dynamic("x", "Int64", int64(1))?;
+            fail(r)
+        });
+        assert!(r.is_err(), "{i}");
+        assert!(j.consistent(), "{i}");
+        assert_eq!(json_bytes(&j), before, "{i}");
+    }
+}
+
+/// Rows dropped from outside, as an Array, Tuple, Map or row around the
+/// JSON does, take the paths they added with them; a path the block read
+/// lists stays.
+#[test]
+fn json_truncate_drops_the_paths_of_dropped_rows() {
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    j.push_row(|_| Ok(())).unwrap();
+    let before = json_bytes(&j);
+    j.push_row(|r| r.dynamic("gone", "Int64", int64(1)))
+        .unwrap();
+    j.truncate(1);
+    assert_eq!(json_bytes(&j), before);
+    j.push_row(|r| r.dynamic("b", "Int64", int64(1))).unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+
+    let mut j = read_json("JSON", &json_block(&[("x", 1)], &[]), 1).unwrap();
+    j.push_row(|_| Ok(())).unwrap();
+    j.take_rows(&Pick::Rows(&[1]), &mut Budget::default())
+        .unwrap();
+    j.push_row(|r| r.dynamic("x", "Int64", int64(2))).unwrap();
+    j.truncate(1);
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    let e = j.push_row(|r| {
+        r.dynamic("x", "Int64", int64(2))?;
+        Err(refused())
+    });
+    assert!(e.is_err());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), ["{}"]);
+}
+
+/// A refused row right after `clear` leaves the paths, and a Dynamic's
+/// types, as they were.
+#[test]
+fn failed_first_push_after_clear_changes_nothing() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| r.dynamic("old", "Int64", int64(1))).unwrap();
+    j.clear();
+    let before = json_bytes(&j);
+    let e = j.push_row(|r| {
+        r.dynamic("new", "Int64", int64(1))?;
+        Err(refused())
+    });
+    assert!(e.is_err());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["old"]);
+    assert_eq!(json_bytes(&j), before);
+    j.push_row(|r| r.dynamic("new", "Int64", int64(1))).unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["new"]);
+
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let mut d = dynamic_of("Dynamic");
+    d.push("Int64", int64(1)).unwrap();
+    d.clear();
+    let before = bytes(&d);
+    assert!(d.push("String", |_| Err(refused())).is_err());
+    assert!(d.push("Bogus", |_| Ok(())).is_err());
+    assert_eq!(bytes(&d), before);
+    d.push("String", string("x")).unwrap();
+    assert_eq!(dyn_cell(&d, 0), "String x");
+}
+
+/// A path in the shared data of a row the column has stays there for the
+/// rows pushed after it.
+#[test]
+fn json_push_onto_shared_data_keeps_paths_shared() {
+    let block = json_block(&[("x", 1)], &[("a", &[0x0a, 7, 0, 0, 0, 0, 0, 0, 0])]);
+    let mut j = read_json("JSON", &block, 1).unwrap();
+    j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(8))?;
+        r.dynamic("x", "Int64", int64(2))
+    })
+    .unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    let want = ["{a: Int64 7, x: Int64 1}", "{a: Int64 8, x: Int64 2}"];
+    assert_eq!(json_rows(&j), want);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), want);
+}
+
+/// Dropped rows take their dictionary entries with them, also in a
+/// dictionary whose values hold a dictionary.
+#[test]
+fn lowcard_truncate_drops_the_entries_of_dropped_rows() {
+    let of = |ty: &str| match AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()) {
+        Ok(AnyColumn::LowCardinality(c)) => *c,
+        c => panic!("{ty}: {c:?}"),
+    };
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        let mut c = of(ty);
+        assert!(c.push_bytes(b"bad"));
+        c.truncate(0);
+        assert_eq!(c.dict().len(), 0, "{ty}");
+        assert!(c.push_bytes(b"a") && c.push_bytes(b"b") && c.push_bytes(b"a"));
+        let entries = c.dict().len();
+        assert!(c.push_bytes(b"bad") && c.push_bytes(b"b") && c.push_bytes(b"worse"));
+        c.push_default();
+        c.truncate(3);
+        assert_eq!(c.dict().len(), entries, "{ty}");
+        c.push_default();
+        assert!(c.push_bytes(b"worse") && c.push_bytes(b"b"));
+        let c = AnyColumn::LowCardinality(Box::new(c));
+        let rows: Vec<String> = (0..6).map(|i| any_cell(&c, i)).collect();
+        let null = if ty.contains("Nullable") { "NULL" } else { "" };
+        assert_eq!(rows, ["a", "b", "a", null, "worse", "b"], "{ty}");
+    }
+
+    let mut c = of("LowCardinality(Array(LowCardinality(String)))");
+    let e = c.push_value(|c| {
+        let AnyColumn::Array(a) = c else { panic!() };
+        a.push_with(|c| {
+            let AnyColumn::LowCardinality(c) = c else {
+                panic!()
+            };
+            assert!(c.push_bytes(b"orphan"));
+        });
+        Err(refused())
+    });
+    assert!(e.is_err());
+    let AnyColumn::Array(a) = c.dict() else {
+        panic!()
+    };
+    let AnyColumn::LowCardinality(inner) = a.inner() else {
+        panic!()
+    };
+    assert_eq!((inner.len(), inner.dict().len()), (0, 0));
+}

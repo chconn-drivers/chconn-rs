@@ -44,7 +44,8 @@ impl<C: Column> LowCardinality<C> {
         }
     }
 
-    /// The distinct values.
+    /// The dictionary: distinct values, except those
+    /// [`push_value`](LowCardinality::push_value) added, one per row.
     pub fn dict(&self) -> &C {
         &self.dict
     }
@@ -432,9 +433,23 @@ impl<C: Column> Column for LowCardinality<C> {
         self.clear();
     }
 
-    // Only the keys: a dictionary entry the dropped rows added stays, unused,
-    // and still matches the index.
+    // With the dictionary entries the dropped rows added: those past every
+    // entry of the rows kept.
     fn truncate(&mut self, rows: usize) {
+        if rows >= self.keys.len() {
+            return;
+        }
+        if rows == 0 {
+            self.clear();
+            return;
+        }
+        let kept = self.keys[..rows].iter().max().copied();
+        let added = self.keys[rows..].iter().filter(|&&k| Some(k) > kept);
+        if let Some(&end) = added.min() {
+            self.dict.truncate(end as usize);
+            self.index.retain(|_, k| *k < end);
+            self.default_key = self.default_key.filter(|&k| k < end);
+        }
         self.keys.truncate(rows);
     }
 
