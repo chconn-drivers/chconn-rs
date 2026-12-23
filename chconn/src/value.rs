@@ -23,17 +23,17 @@ pub(crate) const U256_NAME: &str = "\0chconn::U256";
 /// The newtype struct a [`Value::Object`] is written as (around a map), so
 /// that a `Tuple` column takes it as a struct.
 pub(crate) const OBJECT_NAME: &str = "\0chconn::Object";
-/// As [`OBJECT_NAME`], for an object collected from a struct, which has this
-/// as the name of one more entry, its last, of NULL (see [`origin`]).
+/// As [`OBJECT_NAME`], for an object collected from a struct.
 pub(crate) const STRUCT_NAME: &str = "\0chconn::Struct";
 /// As [`STRUCT_NAME`], for a struct with a skipped field.
 pub(crate) const PARTIAL_NAME: &str = "\0chconn::Partial";
 
-/// What an object was collected from ([`OBJECT_NAME`] for a [`Value`]), and
-/// its own entries.
+/// What a collected object was ([`OBJECT_NAME`] for a [`Value`]), and its own
+/// entries: one more, the last, has that as its name, but may be left out for
+/// a [`Value`] whose own last entry has no such name.
 pub(crate) fn origin(o: &[(String, Value)]) -> (&'static str, &[(String, Value)]) {
-    if let Some(((last, Value::Null), rest)) = o.split_last() {
-        for name in [STRUCT_NAME, PARTIAL_NAME] {
+    if let Some(((last, _), rest)) = o.split_last() {
+        for name in [OBJECT_NAME, STRUCT_NAME, PARTIAL_NAME] {
             if last == name {
                 return (name, rest);
             }
@@ -43,13 +43,13 @@ pub(crate) fn origin(o: &[(String, Value)]) -> (&'static str, &[(String, Value)]
 }
 
 /// The entries of an object, written as a map.
-struct Entries<'a>(&'a [(String, Value)]);
+struct Entries<'a>(&'a [(String, Value)], bool);
 
 impl Serialize for Entries<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
         for (k, x) in self.0 {
-            m.serialize_entry(k, x)?;
+            m.serialize_entry(k, &Written(x, self.1))?;
         }
         m.end()
     }
@@ -108,22 +108,31 @@ pub enum Value {
     Array(Vec<Value>),
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
-    /// Names that start with `"\0chconn::"` are reserved.
     Object(Vec<(String, Value)>),
 }
 
 impl Serialize for Value {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
+        Written(self, false).serialize(s)
+    }
+}
+
+/// A [`Value`] as it is written, and whether this crate collected it, so that
+/// its objects have an [`origin`]: a caller's own have none.
+pub(crate) struct Written<'a>(pub(crate) &'a Value, pub(crate) bool);
+
+impl Serialize for Written<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
             Value::Null => s.serialize_none(),
-            v => s.serialize_some(&NotNull(v)),
+            v => s.serialize_some(&NotNull(v, self.1)),
         }
     }
 }
 
 /// A value other than NULL, as itself: [`Value`] writes it as `Some` of
 /// this, so it goes to a `Nullable` column as well as to its inner type's.
-struct NotNull<'a>(&'a Value);
+struct NotNull<'a>(&'a Value, bool);
 
 impl Serialize for NotNull<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -149,27 +158,31 @@ impl Serialize for NotNull<'_> {
             Value::Array(v) => {
                 let mut seq = s.serialize_seq(Some(v.len()))?;
                 for x in v {
-                    seq.serialize_element(x)?;
+                    seq.serialize_element(&Written(x, self.1))?;
                 }
                 seq.end()
             }
             Value::Tuple(v) => {
                 let mut t = s.serialize_tuple(v.len())?;
                 for x in v {
-                    t.serialize_element(x)?;
+                    t.serialize_element(&Written(x, self.1))?;
                 }
                 t.end()
             }
             Value::Map(v) => {
                 let mut m = s.serialize_map(Some(v.len()))?;
                 for (k, x) in v {
-                    m.serialize_entry(k, x)?;
+                    m.serialize_entry(&Written(k, self.1), &Written(x, self.1))?;
                 }
                 m.end()
             }
             Value::Object(v) => {
-                let (name, entries) = origin(v);
-                s.serialize_newtype_struct(name, &Entries(entries))
+                let (name, entries) = if self.1 {
+                    origin(v)
+                } else {
+                    (OBJECT_NAME, &v[..])
+                };
+                s.serialize_newtype_struct(name, &Entries(entries, self.1))
             }
         }
     }

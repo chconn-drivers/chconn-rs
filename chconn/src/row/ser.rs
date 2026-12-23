@@ -21,7 +21,7 @@ use crate::codec::column::{
 use crate::codec::types::ChType;
 use crate::error::Error;
 use crate::types::{Bf16, I256, U256};
-use crate::value::{I256_NAME, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, origin};
+use crate::value::{I256_NAME, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, Written, origin};
 
 /// Why a value was not appended.
 #[derive(Debug)]
@@ -1347,7 +1347,7 @@ fn write_object(
     let cols = c.columns_mut();
     for ((_, v), i) in o.iter().zip(order) {
         let col = &mut cols[i];
-        v.serialize(Cell { col, scratch })?;
+        Written(v, true).serialize(Cell { col, scratch })?;
     }
     Ok(())
 }
@@ -1457,7 +1457,8 @@ impl Serializer for ValueSer {
         if is_object(name) {
             return Ok(match object(inner) {
                 Ok(mut o) => {
-                    if name != OBJECT_NAME {
+                    // Its own last entry may have the name of a mark.
+                    if name != OBJECT_NAME || o.last().is_some_and(|(k, _)| is_object(k)) {
                         o.push((name.into(), Value::Null));
                     }
                     Value::Object(o)
@@ -1667,7 +1668,7 @@ fn write_value(col: &mut AnyColumn, scratch: &mut Vec<u8>, v: Value) -> Result<(
         AnyColumn::Variant(c) => write_variant(c, scratch, v),
         AnyColumn::Dynamic(c) => write_dynamic(c, scratch, v),
         AnyColumn::Json(c) => write_json(c, scratch, v),
-        col => v.serialize(Cell { col, scratch }),
+        col => Written(&v, true).serialize(Cell { col, scratch }),
     }
 }
 
@@ -1679,11 +1680,13 @@ fn writer<'a>(
     err: &'a mut Option<SerError>,
 ) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> + 'a {
     move |col| {
-        v.serialize(Cell { col, scratch }).map_err(|e| {
-            let msg = e.to_string();
-            *err = Some(e);
-            Error::Usage(msg)
-        })
+        Written(v, true)
+            .serialize(Cell { col, scratch })
+            .map_err(|e| {
+                let msg = e.to_string();
+                *err = Some(e);
+                Error::Usage(msg)
+            })
     }
 }
 
@@ -1699,47 +1702,57 @@ fn kept(r: Result<(), Error>, err: Option<SerError>) -> Result<(), SerError> {
 /// `Array` member), else of the member of the type [`infer`] gives it, else
 /// of the first plain integer member that holds it. No other member takes
 /// it: a `Date`, `Decimal` or `String` member does not take an integer.
-/// Of several members, those that a struct goes to by name, or a
-/// [`Value::Object`] as the `Map` it was, come first; more than one `Tuple`
-/// that takes it by name is always an error.
+/// Before all of these comes the member with a `Tuple` that a struct goes to
+/// by name, also if it only holds its integers. Of several members, a
+/// [`Value::Object`] goes to the one with the `Map` it was. More than one
+/// `Tuple` that takes it by name is an error.
 fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
     if v == Value::Null {
         c.push_null();
         return Ok(());
     }
-    // The members that take `v`, and whether by name.
-    let fitting = |widen: bool| {
+    // The members that take `v`.
+    let fitting = |widen: bool| -> Vec<(usize, &ChType)> {
         let members = c.types();
         let by = Fit { widen, members };
         let types = members.iter().enumerate();
-        let mut found: Vec<(usize, &ChType)> = types
+        types
             .filter_map(|(d, t)| Some((d, t.as_ref()?)))
             .filter(|(_, t)| fits(&v, t, by))
-            .collect();
-        if found.len() > 1 {
-            let own = |t| count(&v, t, |from, by_name| (from == OBJECT_NAME) != by_name);
-            let most = found.iter().map(|(_, t)| own(t)).max();
-            found.retain(|(_, t)| Some(own(t)) == most);
-        }
-        let named = found
-            .first()
-            .is_some_and(|(_, t)| count(&v, t, |_, by_name| by_name) > 0);
-        let found: Vec<usize> = found.into_iter().map(|(d, _)| d).collect();
-        (found, named)
+            .collect()
+    };
+    // Leaves the members that `count` the most, and gives how many that is.
+    let most = |found: &mut Vec<(usize, &ChType)>, is| {
+        let n = found.iter().map(|(_, t)| count(&v, t, is)).max();
+        found.retain(|(_, t)| Some(count(&v, t, is)) == n);
+        n.unwrap_or(0)
     };
     // A value may be one of several member types as it is (16 bytes a UUID
     // or a FixedString(16), and so in an Array or Tuple): which one is not
     // for this to guess.
-    let several = |members: &[usize]| {
-        let names: Vec<&str> = members.iter().map(|&d| c.names()[d].as_str()).collect();
+    let several = |found: &[(usize, &ChType)]| {
+        let names: Vec<&str> = found.iter().map(|&(d, _)| c.names()[d].as_str()).collect();
         let names = names.join(", ");
         SerError::Value(format!("a value that members {names} all take"))
     };
-    let (exact, _) = fitting(false);
-    if exact.len() > 1 {
-        return Err(several(&exact));
+    let was_map = |from: &str, by_name: bool| from == OBJECT_NAME && !by_name;
+    let mut found = fitting(false);
+    if has_struct(&v) {
+        let mut wide = fitting(true);
+        if most(&mut wide, |from, by_name| from != OBJECT_NAME && by_name) > 0 {
+            found.retain(|(d, _)| wide.iter().any(|(w, _)| w == d));
+            if found.is_empty() {
+                found = wide;
+            }
+        }
     }
-    let (d, v) = if let Some(&d) = exact.first() {
+    if found.len() > 1 {
+        most(&mut found, was_map);
+    }
+    if found.len() > 1 {
+        return Err(several(&found));
+    }
+    let (d, v) = if let Some(&(d, _)) = found.first() {
         (d, v)
     } else if let Some((d, x)) = infer(&v)
         .ok()
@@ -1747,14 +1760,28 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
     {
         (d, x)
     } else {
-        match fitting(true) {
-            (members, true) if members.len() > 1 => return Err(several(&members)),
-            (members, _) => (*members.first().ok_or(SerError::Mismatch)?, v),
+        let mut found = fitting(true);
+        if found.len() > 1 {
+            most(&mut found, was_map);
+            if most(&mut found, |_, by_name| by_name) > 0 && found.len() > 1 {
+                return Err(several(&found));
+            }
         }
+        (found.first().ok_or(SerError::Mismatch)?.0, v)
     };
     let mut err = None;
     let r = c.push_at(d, writer(&v, scratch, &mut err));
     kept(r, err)
+}
+
+/// Whether `v` is a struct, or has one that is in no other object.
+fn has_struct(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => origin(o).0 != OBJECT_NAME,
+        Value::Array(items) | Value::Tuple(items) => items.iter().any(has_struct),
+        Value::Map(m) => m.iter().any(|(k, x)| has_struct(k) || has_struct(x)),
+        _ => false,
+    }
 }
 
 /// How many of the outermost objects in `v`, which [`fits`] `t`, are what
@@ -1780,7 +1807,10 @@ fn count(v: &Value, t: &ChType, is: fn(&str, bool) -> bool) -> usize {
             let items = items.iter().zip(ts);
             items.map(|(x, (_, t))| count(x, t, is)).sum()
         }
-        (V::Map(m), T::Map(_, t)) => m.iter().map(|(_, x)| count(x, t, is)).sum(),
+        (V::Map(m), T::Map(kt, vt)) => m
+            .iter()
+            .map(|(k, x)| count(k, kt, is) + count(x, vt, is))
+            .sum(),
         _ => 0,
     }
 }
@@ -1838,7 +1868,10 @@ fn fits(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
             let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
             let names = ts.iter().map(|(n, _)| n.as_deref());
             let names: Vec<&str> = names.collect::<Option<_>>().unwrap_or_default();
-            let order = if names.is_empty() && o.len() == ts.len() && from != PARTIAL_NAME {
+            let order = if names.is_empty() {
+                if o.len() != ts.len() || from == PARTIAL_NAME {
+                    return false;
+                }
                 (0..o.len()).collect()
             } else if let Some(order) = by_name(&names, &keys) {
                 order
@@ -3851,24 +3884,95 @@ mod tests {
         assert_eq!(get::<Value>(&b), ab());
     }
 
-    /// The names that mark a struct are a caller's own with a value.
+    /// The names that mark an object are a caller's own in a `Value`.
     #[test]
     fn a_value_with_the_name_of_a_mark_is_kept() {
-        for name in [STRUCT_NAME, PARTIAL_NAME] {
-            let v = obj(vec![("a", Value::I64(1)), (name, Value::I64(2))]);
-            for ty in [
-                "Map(String, Int64)",
-                "Variant(Map(String, Int64))",
-                "JSON(p Map(String, Int64))",
-            ] {
-                let v = if ty.starts_with("JSON") {
-                    obj(vec![("p", v.clone())])
-                } else {
-                    v.clone()
-                };
-                assert_eq!(get::<Value>(&write(ty, &v).unwrap()), v, "{ty}");
+        const MAP: &str = "Map(String, Nullable(Int64))";
+        let names = [OBJECT_NAME, STRUCT_NAME, PARTIAL_NAME];
+        for last in names {
+            for x in [Value::Null, Value::I64(2)] {
+                let mut o = vec![("a", Value::I64(1))];
+                o.extend(
+                    names
+                        .iter()
+                        .filter(|n| **n != last)
+                        .map(|n| (*n, Value::Null)),
+                );
+                o.push((last, x));
+                let v = obj(o);
+                for (ty, v) in [
+                    (MAP.to_string(), v.clone()),
+                    (format!("Variant({MAP}, Tuple(a Int64))"), v.clone()),
+                    (
+                        format!("Variant(Array({MAP}))"),
+                        Value::Array(vec![v.clone()]),
+                    ),
+                    (format!("Map(String, {MAP})"), obj(vec![(last, v.clone())])),
+                    (format!("JSON(p {MAP})"), obj(vec![("p", v.clone())])),
+                    (
+                        format!("JSON(p Variant({MAP}))"),
+                        obj(vec![("p", v.clone())]),
+                    ),
+                ] {
+                    assert_eq!(get::<Value>(&write(&ty, &v).unwrap()), v, "{ty}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_variant_member_is_chosen_by_all_of_a_struct() {
+        let member = |ty: &str, b: Result<Block, Error>| {
+            let b = b.unwrap_or_else(|e| panic!("{ty}: {e}"));
+            let AnyColumn::Variant(v) = &b.cols[0] else {
+                panic!()
+            };
+            v.names()[v.discriminator(0).unwrap() as usize].clone()
+        };
+        const T: &str = "Tuple(b Int64, a Int64)";
+        // A struct that is a key.
+        struct Key;
+        impl Serialize for Key {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_map([(AB, 1u8)])
+            }
+        }
+        let ty = format!("Variant(Map(Tuple(Int64, Int64), UInt8), Map({T}, UInt8))");
+        assert_eq!(member(&ty, write(&ty, Key)), format!("Map({T}, UInt8)"));
+
+        // One without fields is no Tuple of another length.
+        #[derive(Serialize)]
+        struct Empty {}
+        let ty = "Variant(Map(String, Int64), Tuple(Int64))";
+        assert_eq!(member(ty, write(ty, obj(vec![]))), "Map(String, Int64)");
+        assert_eq!(member(ty, write(ty, Empty {})), "Map(String, Int64)");
+        assert!(write("Variant(Tuple(Int64))", Empty {}).is_err());
+
+        // By name, though only another member has its exact types.
+        #[derive(Serialize, Clone, Copy)]
+        struct Narrow {
+            a: i32,
+            b: i32,
+        }
+        let n = Narrow { a: 1, b: 2 };
+        for other in ["Map(String, Int32)", "Tuple(Int32, Int32)"] {
+            let ty = format!("Variant({other}, {T})");
+            let b = write(&ty, n).unwrap();
+            assert_eq!(get::<(i64, i64)>(&b), (2, 1), "{ty}");
+            assert_eq!(member(&ty, Ok(b)), T);
+            let ty = format!("Variant(Array({other}), Array({T}))");
+            assert_eq!(member(&ty, write(&ty, vec![n])), format!("Array({T})"));
+        }
+        // Of two by name, the one with its exact types.
+        let exact = "Tuple(a Int32, b Int32)";
+        let ty = format!("Variant({T}, {exact})");
+        assert_eq!(member(&ty, write(&ty, n)), exact);
+        // A `Value` goes by its types first.
+        let v = obj(vec![("a", Value::I32(1)), ("b", Value::I32(2))]);
+        let ty = format!("Variant(Map(String, Int32), {T})");
+        assert_eq!(member(&ty, write(&ty, &v)), "Map(String, Int32)");
+        let ty = format!("Variant({exact}, Map(String, Int64))");
+        assert_eq!(member(&ty, write(&ty, &v)), exact);
     }
 
     /// A skipped field that is no element of the Tuple does not matter to it.
