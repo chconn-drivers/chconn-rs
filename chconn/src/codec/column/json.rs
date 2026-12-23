@@ -10,7 +10,7 @@
 //! data's. The data follows in the same order.
 
 use super::kinds::{Budget, Pick};
-use super::shared::{write_type, write_value};
+use super::shared::{SharedWriter, write_type, write_value};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
@@ -22,6 +22,9 @@ const STRING: u64 = 1;
 const V2: u64 = 2;
 const FLATTENED: u64 = 3;
 const V3: u64 = 4;
+
+/// How many types of shared values a column keeps ready.
+const MAX_WRITERS: usize = 32;
 
 /// The value of a path in a row of a [`Json`] column.
 #[derive(Debug, Clone, Copy)]
@@ -70,8 +73,8 @@ pub struct Json {
     shared: Map<Str, Str>,
     /// The layout reads take, for the dynamic paths of the next block too.
     layout: StrLayout,
-    /// Holds a value bound for the shared data while it is encoded.
-    scratch: Dynamic,
+    /// The types of values given for the shared data, by the name given.
+    writers: Vec<(String, SharedWriter)>,
 }
 
 /// A dynamic path and its column.
@@ -110,7 +113,7 @@ impl Json {
                 shared
             },
             layout: StrLayout::Inline,
-            scratch: Dynamic::new(None),
+            writers: Vec::new(),
         })
     }
 
@@ -209,8 +212,8 @@ impl Json {
         Ok(())
     }
 
-    /// The most dynamic paths a block of this column has: the type's
-    /// `max_dynamic_paths`.
+    /// The dynamic paths past which a push adds no more: the type's
+    /// `max_dynamic_paths`. A block read may have more, which stay.
     fn max_paths(&self) -> usize {
         self.params
             .max_dynamic_paths
@@ -330,12 +333,24 @@ impl JsonRow<'_> {
 
     /// Sets dynamic path `path` to a value of type `type_name`, as
     /// [`Dynamic::push`] does. A path new to a block that already has
-    /// `max_dynamic_paths` dynamic paths goes to the row's shared data.
+    /// `max_dynamic_paths` dynamic paths, or shared data, goes to the row's
+    /// shared data.
     ///
-    /// [`Error::Usage`] when `path` is a typed path or is given twice, or as
-    /// `Dynamic::push`; [`Error::Unsupported`] for a value bound for the
-    /// shared data whose type has no binary encoding
-    /// (`SimpleAggregateFunction`).
+    /// [`Error::Usage`] when `path` is a typed path or is given twice (for a
+    /// path of the shared data, from [`Json::push_row`] once the row is
+    /// whole), or as `Dynamic::push`.
+    ///
+    /// The server takes shared data without a look at its types, and then
+    /// fails on every read of a value whose type it does not know. So for a
+    /// value bound for the shared data it is also [`Error::Usage`] when no
+    /// server has the type (`Array(Nullable(Array(Int8)))`, a Tuple with an
+    /// element name twice), or when [`decode_shared`](super::decode_shared)
+    /// would refuse the value, and [`Error::Unsupported`] when the type has
+    /// no binary encoding (`SimpleAggregateFunction`). Not checked, so for
+    /// the caller to get right: that a time zone exists, that a
+    /// `SKIP REGEXP` compiles and matches no typed path, and that the
+    /// server's version has the type (`Nullable(Tuple(..))` is not in 25.8,
+    /// `BFloat16` not in 24.8).
     pub fn dynamic(
         &mut self,
         path: &str,
@@ -391,19 +406,22 @@ impl JsonRow<'_> {
         type_name: &str,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let d = &mut self.json.scratch;
-        d.clear();
-        let res = d.push(type_name, f).and_then(|()| {
-            let DynValue::Typed { ty, col, row } = d.get(0) else {
-                unreachable!("a pushed value is typed")
-            };
-            let mut v = Vec::new();
-            write_type(ty, &mut v)?;
-            write_value(ty, col, row, &mut v)?;
-            Ok(v)
-        });
-        d.clear();
-        self.shared.push((path.into(), res?));
+        let writers = &mut self.json.writers;
+        let k = match writers.iter().position(|(n, _)| n == type_name) {
+            Some(k) => k,
+            None => {
+                let w = SharedWriter::new(type_name)?;
+                if writers.len() == MAX_WRITERS {
+                    writers.clear();
+                }
+                writers.push((type_name.into(), w));
+                writers.len() - 1
+            }
+        };
+        let value = writers[k].1.write(f).inspect_err(|_| {
+            writers.remove(k);
+        })?;
+        self.shared.push((path.into(), value));
         Ok(())
     }
 }

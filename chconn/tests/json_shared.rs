@@ -2,8 +2,11 @@
 //! against a live server named by `CHCONN_TEST_URL`. Skipped when it is
 //! unset.
 
-use chconn::codec::column::{AnyColumn, Column, DynValue, Json, encode_shared};
-use chconn::{Config, Conn, Query};
+use chconn::codec::column::{AnyColumn, Column, DynValue, Json, Num, decode_shared};
+use chconn::codec::types::parse;
+use chconn::{Config, Conn, Error, Query, Row};
+use serde::Serialize;
+use serde_json::{Value, json};
 
 async fn connect() -> Option<Conn> {
     let Ok(url) = std::env::var("CHCONN_TEST_URL") else {
@@ -47,6 +50,13 @@ fn with<'c>(mut q: Query<'c>, exp: &[String]) -> Query<'c> {
     q
 }
 
+fn json_of(ty: &str) -> Json {
+    match AnyColumn::for_type(&parse(ty).unwrap()) {
+        Ok(AnyColumn::Json(j)) => *j,
+        c => panic!("{ty}: {c:?}"),
+    }
+}
+
 async fn exec(conn: &mut Conn, sql: &str, exp: &[String]) {
     with(conn.query(sql), exp).exec().await.unwrap();
 }
@@ -66,10 +76,10 @@ async fn assert_memory_sane(conn: &mut Conn) {
     );
 }
 
-/// `encode_shared` of a value gives the bytes the server puts in a
+/// A value in a JSON's shared data has the bytes the server puts in a
 /// Dynamic's shared variant for it.
 #[tokio::test]
-async fn encode_shared_matches_the_server() {
+async fn shared_values_match_the_server() {
     let Some(mut conn) = connect().await else {
         return;
     };
@@ -145,7 +155,15 @@ async fn encode_shared_matches_the_server() {
                 let DynValue::Shared(want) = d.get(0) else {
                     panic!("{sql}: not in the shared variant: {:?}", d.get(0))
                 };
-                let got = encode_shared(&ty, v, 0).unwrap_or_else(|err| panic!("{sql}: {err}"));
+                let mut j = json_of("JSON(max_dynamic_paths=0)");
+                j.push_row(|r| {
+                    r.dynamic("p", &ty.to_string(), |c| {
+                        *c = v.clone();
+                        Ok(())
+                    })
+                })
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                let (_, got) = j.shared(0).next().unwrap();
                 assert_eq!(got, want, "{sql} ({ty})");
                 while sel.next().await.unwrap() {}
                 None
@@ -462,4 +480,421 @@ async fn json_past_max_dynamic_paths_in_blocks() {
         exec(&mut conn, &format!("DROP TABLE IF EXISTS {t}"), &exp).await;
     }
     assert_memory_sane(&mut conn).await;
+}
+
+#[derive(Row, Serialize)]
+struct Cell<'a> {
+    id: u32,
+    v: &'a Value,
+}
+
+/// A table of one `v` column of type `ty`; `None` when the server has no
+/// such type.
+async fn table(conn: &mut Conn, name: &str, ty: &str, exp: &[String]) -> Option<()> {
+    exec(conn, &format!("DROP TABLE IF EXISTS {name}"), exp).await;
+    let sql = format!("CREATE TABLE {name} (id UInt32, v {ty}) ENGINE = MergeTree ORDER BY id");
+    match with(conn.query(&sql), exp).exec().await {
+        Ok(()) => Some(()),
+        Err(e) => {
+            eprintln!("skipping {ty}: {e}");
+            *conn = connect().await.unwrap();
+            None
+        }
+    }
+}
+
+/// A row refused half-way leaves nothing for the rows after it: the table
+/// holds the same as one the refused rows were never written to.
+#[tokio::test]
+async fn refused_rows_leave_nothing_for_the_next() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let exp = experimental(&mut conn).await;
+    // A type, a good row, a refused one and a good row.
+    let cases = [
+        (
+            "JSON(t Array(Int64))",
+            json!({"t": [1]}),
+            json!({"t": [66, 77, "x"]}),
+            json!({"t": [3]}),
+        ),
+        (
+            "JSON(t Map(String, Int64))",
+            json!({"t": {"a": 1}}),
+            json!({"t": {"bad": 66, "c": "x"}}),
+            json!({"t": {"d": 3}}),
+        ),
+        (
+            "JSON(t Tuple(Int64, Array(Int64)))",
+            json!({"t": [1, [1]]}),
+            json!({"t": [66, [77, "x"]]}),
+            json!({"t": [3, [3]]}),
+        ),
+        (
+            "JSON(t Array(LowCardinality(Nullable(String))), u Nullable(Int64))",
+            json!({"t": ["a", null], "u": 1}),
+            json!({"u": 66, "t": ["bad", 5]}),
+            json!({"t": ["b", null]}),
+        ),
+        (
+            "JSON(t JSON(a Array(Int64)))",
+            json!({"t": {"a": [1], "b": 1}}),
+            json!({"t": {"b": 66, "a": [77, "x"]}}),
+            json!({"t": {"a": [3]}}),
+        ),
+        (
+            "JSON",
+            json!({"a": [1], "b": 1}),
+            json!({"a": [66], "bad": 77, "b": [1, "x"]}),
+            json!({"b": 3}),
+        ),
+        (
+            "JSON(max_dynamic_paths=1)",
+            json!({}),
+            json!({"bad": 66, "a": "bad", "b": [1, "x"]}),
+            json!({"b": 3, "a": [3]}),
+        ),
+        (
+            "Array(JSON(max_dynamic_paths=1, t Array(Int64)))",
+            json!([{"a": 1, "b": 1}, {"t": [1]}]),
+            json!([{"bad": 66, "b": 77}, {"t": [77]}, {"t": [77, "x"]}]),
+            json!([{"b": 3}, {"t": [3]}]),
+        ),
+        (
+            "Map(String, JSON(max_dynamic_paths=0, t Array(Int64)))",
+            json!({"k": {"a": 1}}),
+            json!({"bad": {"a": 66}, "k": {"t": [77, "x"]}}),
+            json!({"k": {"t": [3]}}),
+        ),
+        (
+            "Tuple(Int64, JSON(t Array(Int64)))",
+            json!([1, {"a": 1}]),
+            json!([66, {"a": 77, "t": [77, "x"]}]),
+            json!([3, {"t": [3]}]),
+        ),
+        (
+            "Map(LowCardinality(String), Array(Int64))",
+            json!({"k": [1]}),
+            json!({"bad": [66, "x"]}),
+            json!({"k": [3]}),
+        ),
+    ];
+    let mut checked = 0;
+    'cases: for (ty, first, bad, last) in &cases {
+        let (ours, want) = ("chconn_test_refused", "chconn_test_refused_ref");
+        for t in [ours, want] {
+            if table(&mut conn, t, ty, &exp).await.is_none() {
+                continue 'cases;
+            }
+            let sql = format!("INSERT INTO {t}");
+            let mut ins = with(conn.query(&sql), &exp)
+                .insert_rows::<Cell<'_>>()
+                .await
+                .unwrap();
+            let mut n = 0;
+            for v in [bad, first, bad, last, bad, first] {
+                let row = Cell { id: n, v };
+                if v != bad {
+                    ins.write(&row).await.unwrap();
+                    n += 1;
+                } else if t == ours {
+                    let e = ins.write(&row).await;
+                    assert!(matches!(e, Err(Error::Schema { .. })), "{ty}: {e:?}");
+                }
+            }
+            assert_eq!(ins.end().await.unwrap(), 3);
+            checked += 1;
+        }
+        let view = |t: &str| format!("SELECT toJSONString(v) FROM {t} ORDER BY id");
+        let got = texts(&mut conn, &view(ours), &exp).await;
+        assert_eq!(got, texts(&mut conn, &view(want), &exp).await, "{ty}");
+        assert_eq!(got.len(), 3, "{ty}");
+        for s in &got {
+            assert!(!s.contains("66") && !s.contains("77") && !s.contains("bad"));
+        }
+    }
+    assert_eq!(checked, 2 * cases.len());
+}
+
+/// As above through the columns: a value refused half-way in a Dynamic, a
+/// Variant and a JSON's typed, dynamic and shared paths.
+#[tokio::test]
+async fn refused_values_leave_nothing_for_the_next() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let exp = experimental(&mut conn).await;
+    const MAP: &str = "Map(String, UInt8)";
+    fn entry(c: &mut AnyColumn, k: &str, whole: bool) -> Result<(), Error> {
+        let AnyColumn::Map(m) = c else {
+            panic!("{c:?}")
+        };
+        let AnyColumn::Str(keys) = m.keys_mut() else {
+            panic!("map keys")
+        };
+        keys.push_str(k);
+        if !whole {
+            return Err(Error::Usage("refused".into()));
+        }
+        let AnyColumn::U8(v) = m.values_mut() else {
+            panic!("map values")
+        };
+        v.push(1);
+        m.push_row(1);
+        Ok(())
+    }
+    for (ty, path) in [
+        ("Dynamic", None),
+        ("Variant(Map(String, UInt8), String)", None),
+        ("JSON(t Map(String, UInt8))", Some("t")),
+        ("JSON", Some("p")),
+        ("JSON(max_dynamic_paths=0)", Some("p")),
+    ] {
+        let t = "chconn_test_refused_values";
+        table(&mut conn, t, ty, &exp).await.unwrap();
+        let sql = format!("INSERT INTO {t}");
+        let mut ins = with(conn.query(&sql), &exp).insert().await.unwrap();
+        let mut cols: Vec<AnyColumn> = ins
+            .schema()
+            .iter()
+            .map(|h| AnyColumn::for_type(&h.ty).unwrap())
+            .collect();
+        for i in 0..3u32 {
+            for whole in [false, true] {
+                let k = if whole { "good" } else { "bad" };
+                let r = match &mut cols[1] {
+                    AnyColumn::Dynamic(d) => d.push(MAP, |c| entry(c, k, whole)),
+                    AnyColumn::Variant(v) => v.push(MAP, |c| entry(c, k, whole)),
+                    AnyColumn::Json(j) => j.push_row(|r| match path.unwrap() {
+                        "t" => r.typed("t", |c| entry(c, k, whole)),
+                        p => r.dynamic(p, MAP, |c| entry(c, k, whole)),
+                    }),
+                    c => panic!("{c:?}"),
+                };
+                assert_eq!(r.is_ok(), whole, "{ty}");
+            }
+            let AnyColumn::U32(id) = &mut cols[0] else {
+                panic!("id")
+            };
+            id.push(i);
+        }
+        ins.write(&cols).await.unwrap();
+        ins.finish().await.unwrap();
+        let got = texts(
+            &mut conn,
+            &format!("SELECT assumeNotNull(toJSONString(v)) FROM {t}"),
+            &exp,
+        )
+        .await;
+        let want = match path {
+            None => r#"{"good":1}"#.to_string(),
+            Some(p) => format!(r#"{{"{p}":{{"good":1}}}}"#),
+        };
+        assert_eq!(got, vec![want; 3], "{ty}");
+    }
+}
+
+/// Rows pushed onto a JSON column that came with shared data: the server
+/// holds the values of both.
+#[tokio::test]
+async fn rows_after_shared_data_keep_every_value() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let exp = experimental(&mut conn).await;
+    let int = |v: i64| {
+        move |c: &mut AnyColumn| {
+            V::Int(v).push(c);
+            Ok(())
+        }
+    };
+    let mut outer = json_of("JSON(max_dynamic_paths=0)");
+    outer
+        .push_row(|r| {
+            r.dynamic("p", "JSON", |c| {
+                let AnyColumn::Json(j) = c else {
+                    panic!("{c:?}")
+                };
+                j.push_row(|r| r.dynamic("a", "Int64", int(1)))
+            })
+        })
+        .unwrap();
+    let (_, value) = outer.shared(0).next().unwrap();
+    let (_, mut col) = decode_shared(value).unwrap();
+    let AnyColumn::Json(j) = &mut col else {
+        panic!("{col:?}")
+    };
+    j.push_row(|r| {
+        r.dynamic("b", "Int64", int(3))?;
+        r.dynamic("a", "Int64", int(2))
+    })
+    .unwrap();
+    let t = "chconn_test_onto_shared";
+    table(&mut conn, t, "JSON", &exp).await.unwrap();
+    let sql = format!("INSERT INTO {t}");
+    let mut ins = with(conn.query(&sql), &exp).insert().await.unwrap();
+    let mut ids = Num::<u32>::new();
+    ids.extend_from_slice(&[0, 1]);
+    ins.write(&vec![AnyColumn::U32(ids), col]).await.unwrap();
+    ins.finish().await.unwrap();
+    let got = texts(
+        &mut conn,
+        &format!(
+            "SELECT toString((v.a::Nullable(Int64), v.b::Nullable(Int64))) FROM {t} ORDER BY id"
+        ),
+        &exp,
+    )
+    .await;
+    assert_eq!(got, ["(1,NULL)", "(2,3)"]);
+}
+
+/// The type of a value for the shared data is refused exactly when the
+/// server refuses it, but for what `JsonRow::dynamic` leaves to the caller.
+#[tokio::test]
+async fn shared_types_are_those_of_the_server() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let exp = experimental(&mut conn).await;
+    // Not checked, or not in every server version.
+    let unchecked = [
+        "DateTime('Nope/Zone')",
+        "JSON(SKIP REGEXP '(')",
+        "JSON(a Int8, SKIP REGEXP 'a')",
+        "Array(Nullable(Tuple(a Int8)))",
+        "Array(Nullable(Point))",
+        "Array(Nullable(JSON))",
+        "BFloat16",
+        "Array(LowCardinality(BFloat16))",
+        "Map(BFloat16, Int8)",
+        "Array(Time)",
+        "Array(Time64(3))",
+    ];
+    let mut types: Vec<String> = [
+        "DateTime('')",
+        "DateTime('a b')",
+        "DateTime('../UTC')",
+        "DateTime('Etc/GMT+3')",
+        "DateTime('Fixed/UTC+01:00:00')",
+        "DateTime64(3, 'America/Port-au-Prince')",
+        "DateTime64(3, 'a b')",
+        "Tuple(a Int64, String)",
+        "Tuple(a Int8, a Int8)",
+        "Tuple(a Int8, A Int8)",
+        "Tuple(`` Int8)",
+        "Tuple(`1` Int8, `a.b` Int8)",
+        "Nested(a Int8, a Int8)",
+        "Nested(a Int8, b Int8)",
+        "Enum8('a' = 1, 'a' = 2)",
+        "Enum8('a' = 1, 'b' = 1)",
+        "Enum16('a' = 1, 'b' = 1)",
+        "Enum16('' = 1, 'b' = 0)",
+        "Enum8()",
+        "Map(Nullable(String), Int8)",
+        "Map(LowCardinality(Nullable(String)), Int8)",
+        "Map(LowCardinality(String), Int8)",
+        "Map(Array(Nullable(Int8)), Int8)",
+        "Map(Float64, Int8)",
+        "Map(Dynamic, Int8)",
+        "Array(Variant(Array(Nullable(Int8)), String))",
+        "Array(Variant(Array(Nullable(Array(Int8))), String))",
+        "Array(Nothing)",
+        "JSON(a Int8, `a.b` Int8)",
+        "JSON(a Int8, SKIP a)",
+        "JSON(ab Int8, SKIP a)",
+        "JSON(a Int8, SKIP a.b)",
+        "JSON(a Array(Nullable(Array(Int8))))",
+        "JSON(a JSON)",
+        "LineString",
+        "MultiLineString",
+    ]
+    .map(String::from)
+    .into();
+    types.extend(unchecked.map(String::from));
+    let inner = [
+        "Int8",
+        "UInt64",
+        "Int128",
+        "UInt256",
+        "Float32",
+        "Bool",
+        "String",
+        "FixedString(3)",
+        "Date",
+        "Date32",
+        "DateTime('UTC')",
+        "DateTime64(3)",
+        "Decimal(9, 2)",
+        "Decimal(76, 2)",
+        "UUID",
+        "IPv4",
+        "IPv6",
+        "Enum8('a' = 1)",
+        "Enum16('a' = 1)",
+        "IntervalDay",
+        "Nothing",
+        "Array(Int8)",
+        "Map(String, Int8)",
+        "Ring",
+        "LowCardinality(String)",
+        "Nullable(Int8)",
+    ];
+    for t in inner {
+        types.push(format!("Array(Nullable({t}))"));
+        types.push(format!("Array(LowCardinality({t}))"));
+        types.push(format!("Array(LowCardinality(Nullable({t})))"));
+    }
+    let name = "chconn_test_shared_types";
+    table(&mut conn, name, "JSON(max_dynamic_paths=0)", &exp)
+        .await
+        .unwrap();
+    for ty in &types {
+        let sql = format!(
+            "SELECT toTypeName(defaultValueOfTypeName('{}'))",
+            ty.replace('\'', "\\'")
+        );
+        let known = match with(conn.query(&sql), &exp).select_any().await {
+            Ok(mut sel) => {
+                while sel.next().await.unwrap() {}
+                true
+            }
+            Err(_) => false,
+        };
+        if !known {
+            conn = connect().await.unwrap();
+        }
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        let r = j.push_row(|r| {
+            r.dynamic("p", ty, |c| {
+                match c {
+                    // No text has a Nothing.
+                    AnyColumn::Array(a) if ty != "Array(Nothing)" => {
+                        a.push_with(|c| c.push_default());
+                    }
+                    c => c.push_default(),
+                }
+                Ok(())
+            })
+        });
+        if unchecked.contains(&ty.as_str()) {
+            r.unwrap();
+            continue;
+        }
+        assert_eq!(r.is_ok(), known, "{ty}: {r:?}");
+        if !known {
+            continue;
+        }
+        exec(&mut conn, &format!("TRUNCATE TABLE {name}"), &exp).await;
+        let sql = format!("INSERT INTO {name}");
+        let mut ins = with(conn.query(&sql), &exp).insert().await.unwrap();
+        let mut id = Num::<u32>::new();
+        id.push(0);
+        ins.write(&vec![AnyColumn::U32(id), AnyColumn::Json(Box::new(j))])
+            .await
+            .unwrap();
+        ins.finish().await.unwrap();
+        let sql = format!("SELECT concat(toJSONString(v), dynamicType(v.p)) FROM {name}");
+        assert_eq!(texts(&mut conn, &sql, &exp).await.len(), 1, "{ty}");
+    }
 }

@@ -7,12 +7,13 @@
 //! and reading that with the type's [`AnyColumn`], so it holds exactly what a
 //! column of that type read from the server would.
 
+use super::dynamic::value_type;
 use super::{AnyColumn, Column};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
-    ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, IntervalKind, JsonParams, MAX_DEPTH,
-    MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
+    ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, GeoKind, IntervalKind, JsonParams,
+    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
 };
 use crate::error::{DecodeError, Error};
 
@@ -974,36 +975,190 @@ impl JsonGather {
     }
 }
 
-/// Encodes row `row` of `col`, a column of type `ty`, as a value of a
-/// Dynamic's shared variant or a JSON's shared data: `ty`'s binary
-/// encoding, then the value's binary (RowBinary) encoding. The inverse of
-/// [`decode_shared`]; a NULL of a Dynamic is the type `Nothing` alone.
-///
-/// [`Error::Unsupported`] for a type that has no binary encoding here
-/// (`SimpleAggregateFunction`, and types this crate has no column for);
-/// [`Error::Usage`] when `col` is not a column of `ty`. Panics when
-/// `row >= col.len()`.
-pub fn encode_shared(ty: &ChType, col: &AnyColumn, row: usize) -> Result<Vec<u8>, Error> {
-    if !col.accepts(ty) {
-        return Err(Error::Usage(format!(
-            "encode_shared: a {} column is not a column of {ty}",
-            col.type_name()
-        )));
+/// Encodes values of one type for a JSON's shared data, as
+/// [`decode_shared`] reads them: the type, then the value.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedWriter {
+    ty: ChType,
+    /// `ty`'s binary encoding.
+    head: Vec<u8>,
+    /// The [`cells`] of `ty`.
+    cells: Option<usize>,
+    /// Holds a value while it is encoded.
+    col: AnyColumn,
+}
+
+impl SharedWriter {
+    /// Errors as [`JsonRow::dynamic`](super::JsonRow::dynamic) for its type.
+    pub(crate) fn new(type_name: &str) -> Result<Self, Error> {
+        let ty = value_type(type_name)?;
+        let col = AnyColumn::for_type(&ty)?;
+        let mut head = Vec::new();
+        write_type(&ty, &mut head)?;
+        Ok(Self {
+            cells: cells(&ty),
+            ty,
+            head,
+            col,
+        })
     }
-    let mut w = Vec::new();
-    write_type(ty, &mut w)?;
-    write_value(ty, col, row, &mut w)?;
-    Ok(w)
+
+    /// The value `f` pushes, as exactly one, encoded.
+    pub(crate) fn write(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let Self {
+            ty,
+            head,
+            cells,
+            col,
+        } = self;
+        col.clear();
+        f(col)?;
+        if col.len() != 1 || !col.consistent() || !col.accepts(ty) {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} must push 1 value"
+            )));
+        }
+        let mut w = head.clone();
+        write_value(ty, col, 0, &mut w)?;
+        if cells.is_none_or(|n| n.saturating_mul(w.len()) > BASE_CELLS) {
+            decode_shared(&w).map_err(|e| {
+                Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
+            })?;
+        }
+        Ok(w)
+    }
+}
+
+/// The most cells of the budget that a byte of a value of `t` spends in
+/// [`decode`]; `None` when a value may spend more, or nest types deeper than
+/// `t` does.
+fn cells(t: &ChType) -> Option<usize> {
+    let default = |t| {
+        Gather::of(t, 1, &mut { usize::MAX })
+            .ok()
+            .map(|g| g.width())
+    };
+    match &*t.resolved() {
+        ChType::Nothing | ChType::Dynamic { .. } | ChType::Json(_) => None,
+        ChType::Nullable(i) => cells(i)?.checked_add(default(i)?),
+        ChType::LowCardinality(i) => cells(i),
+        ChType::Array(el) => cells(el)?.checked_add(slots(el)),
+        ChType::Map(k, v) => cells(k)?
+            .checked_add(cells(v)?)?
+            .checked_add(slots(k))?
+            .checked_add(slots(v)),
+        ChType::Tuple(v) => v
+            .iter()
+            .try_fold(0usize, |n, (_, t)| n.checked_add(cells(t)?)),
+        ChType::Variant(v) => v.iter().try_fold(0usize, |n, t| n.checked_add(cells(t)?)),
+        _ => Some(0),
+    }
 }
 
 fn unsupported(t: &ChType) -> Error {
     Error::Unsupported(format!("the binary encoding of {t}"))
 }
 
+fn repeats<T: Ord>(items: impl Iterator<Item = T>) -> bool {
+    let mut v: Vec<T> = items.collect();
+    v.sort_unstable();
+    v.windows(2).any(|w| w[0] == w[1])
+}
+
+/// Why every server version refuses `t`, its parts aside, where the parser
+/// does not. The server reads a type in shared data only with its value.
+fn refused(t: &ChType) -> Option<&'static str> {
+    use ChType as T;
+    /// An empty zone is none.
+    fn zone(tz: &str) -> bool {
+        tz.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_+-:".contains(&c))
+            && !tz.starts_with('/')
+            && !tz.ends_with('/')
+    }
+    fn values<N: Ord>(v: &[(String, N)]) -> Option<&'static str> {
+        if v.is_empty() {
+            Some("it has no values")
+        } else if repeats(v.iter().map(|(n, _)| n)) || repeats(v.iter().map(|(_, x)| x)) {
+            Some("a name or value is given twice")
+        } else {
+            None
+        }
+    }
+    let no = |bad: bool, why| bad.then_some(why);
+    match t {
+        T::DateTime(Some(tz)) | T::DateTime64(_, Some(tz)) => no(!zone(tz), "no such time zone"),
+        T::Enum8(v) => values(v),
+        T::Enum16(v) => values(v),
+        T::Tuple(v) => {
+            let names = || v.iter().filter_map(|(n, _)| n.as_deref());
+            let n = names().count();
+            no(n != 0 && n != v.len(), "only some elements have a name")
+                .or(no(names().any(str::is_empty), "an element name is empty"))
+                .or(no(repeats(names()), "an element name is given twice"))
+        }
+        T::Nullable(i) => no(
+            matches!(
+                **i,
+                T::Array(_) | T::Map(..) | T::Nullable(_) | T::LowCardinality(_)
+            ) || matches!(**i, T::Geo(k) if k != GeoKind::Point),
+            "Nullable cannot hold it",
+        ),
+        T::LowCardinality(i) => {
+            let i = match &**i {
+                T::Nullable(i) => i,
+                i => i,
+            };
+            let bad = matches!(
+                i,
+                T::Array(_)
+                    | T::Map(..)
+                    | T::Tuple(_)
+                    | T::Geo(_)
+                    | T::LowCardinality(_)
+                    | T::Nothing
+                    | T::Decimal(..)
+                    | T::DateTime64(..)
+                    | T::Time64(_)
+                    | T::Enum8(_)
+                    | T::Enum16(_)
+            );
+            no(bad, "LowCardinality cannot hold it")
+        }
+        T::Map(k, _) => {
+            let k = match &**k {
+                T::LowCardinality(i) => i,
+                k => k,
+            };
+            no(matches!(k, T::Nullable(_)), "a Map key cannot be Nullable")
+        }
+        T::Json(p) => {
+            let paths = || p.typed_paths.iter().map(|(n, _)| n);
+            let mut skip = p.skip.iter();
+            no(
+                paths().chain(&p.skip).any(|n| n.is_empty()),
+                "a path is empty",
+            )
+            .or(no(
+                skip.any(|s| paths().any(|n| n.starts_with(s.as_str()))),
+                "a typed path is skipped",
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Writes the server's binary encoding of `t` (`BinaryTypeEncoding`), as
-/// [`read_type`] reads it.
+/// [`read_type`] reads it. [`Error::Usage`] when the server has no such type,
+/// [`Error::Unsupported`] when it has no binary encoding here.
 pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
     use crate::codec::write::{put_string, put_uvarint};
+    if let Some(why) = refused(t) {
+        return Err(Error::Usage(format!("the server has no type {t}: {why}")));
+    }
     let tag = |w: &mut Vec<u8>, b: u8| w.push(b);
     match t {
         ChType::Nothing => tag(w, 0x00),
@@ -1068,7 +1223,7 @@ pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
             tag(w, 0x1e);
             write_type(el, w)?;
         }
-        ChType::Tuple(v) if !v.is_empty() && v.iter().all(|(n, _)| n.is_some()) => {
+        ChType::Tuple(v) if v.iter().any(|(n, _)| n.is_some()) => {
             tag(w, 0x20);
             put_uvarint(w, v.len() as u64);
             for (n, t) in v {

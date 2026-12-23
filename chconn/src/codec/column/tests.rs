@@ -3760,11 +3760,10 @@ fn num_and_nullable_parts_are_moved_out() {
 }
 
 /// Values as a 26.8 server encodes them (a Dynamic in RowBinary: the binary
-/// type, then the value): `encode_shared` gives back the same bytes for
-/// what `decode_shared` reads of them.
+/// type, then the value): a JSON's shared data has the same bytes
+/// for what `decode_shared` reads of them.
 #[test]
-fn encode_shared_gives_the_server_bytes() {
-    use super::{decode_shared, encode_shared};
+fn json_shared_values_have_the_server_bytes() {
     let server = [
         // toInt64(-5)
         "0afbffffffffffffff",
@@ -3805,25 +3804,22 @@ fn encode_shared_gives_the_server_bytes() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         let (ty, col) = decode_shared(&bytes).unwrap();
-        assert_eq!(encode_shared(&ty, &col, 0).unwrap(), bytes, "{ty}");
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        j.push_row(|r| {
+            r.dynamic("p", &ty.to_string(), |c| {
+                *c = col;
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(j.shared(0).next(), Some((&b"p"[..], &bytes[..])), "{ty}");
     }
 }
 
-/// A value of a type with no binary encoding is refused; so is a column of
-/// another type.
+/// A shared value of a type with no binary encoding is refused, and one put
+/// in a column of another type; the row with it too.
 #[test]
-fn encode_shared_errors() {
-    use super::encode_shared;
-    use crate::codec::types::parse;
-    let ty = parse("SimpleAggregateFunction(sum, UInt64)").unwrap();
-    let mut col = AnyColumn::for_type(&ty).unwrap();
-    col.push_default();
-    let e = encode_shared(&ty, &col, 0);
-    assert!(matches!(&e, Err(Error::Unsupported(_))), "{e:?}");
-    let e = encode_shared(&parse("String").unwrap(), &col, 0);
-    assert!(matches!(&e, Err(Error::Usage(_))), "{e:?}");
-
-    // Into the shared data of a JSON, the row with it is refused.
+fn json_shared_value_errors() {
     let mut j = json_of("JSON(max_dynamic_paths=0)");
     let e = j.push_row(|r| {
         r.dynamic("a", "Int64", int64(1))?;
@@ -3833,8 +3829,17 @@ fn encode_shared_errors() {
         })
     });
     assert!(matches!(&e, Err(Error::Unsupported(_))), "{e:?}");
+    let e = j.push_row(|r| {
+        r.dynamic("a", "Int64", |c| {
+            *c = AnyColumn::for_type(&ChType::String).unwrap();
+            string("x")(c)
+        })
+    });
+    assert!(matches!(&e, Err(Error::Usage(_))), "{e:?}");
     assert_eq!(j.len(), 0);
     assert!(j.consistent());
+    j.push_row(|r| r.dynamic("a", "Int64", int64(1))).unwrap();
+    assert_eq!(json_rows(&j), ["{a: Int64 1}"]);
 }
 
 // ---- Refused rows ----
@@ -4067,4 +4072,180 @@ fn lowcard_truncate_drops_the_entries_of_dropped_rows() {
         panic!()
     };
     assert_eq!((inner.len(), inner.dict().len()), (0, 0));
+}
+
+/// A shared value whose parts do not agree would lose some of them.
+#[test]
+fn json_refuses_inconsistent_shared_values() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let e = j.push_row(|r| {
+        r.dynamic("p", "Tuple(Int64, Int64)", |c| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            int64(1)(&mut t.columns_mut()[0])?;
+            int64(2)(&mut t.columns_mut()[1])?;
+            int64(3)(&mut t.columns_mut()[1])
+        })
+    });
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    assert_eq!(
+        json_bytes(&j),
+        json_bytes(&json_of("JSON(max_dynamic_paths=0)"))
+    );
+}
+
+/// Types every server version refuses are refused before their value goes
+/// to the shared data, wherever they are in the type.
+#[test]
+fn json_refuses_shared_types_the_server_has_not() {
+    let bad = [
+        "DateTime('a b')",
+        "DateTime64(3, '../UTC')",
+        "Tuple(a Int64, String)",
+        "Tuple(a Int8, b String, a Int8)",
+        "Tuple(`` Int8)",
+        "Nested(a Int8, a Int8)",
+        "Enum8('a' = 1, 'a' = 2)",
+        "Enum16('a' = 1, 'b' = 1)",
+        "Enum8()",
+        "Array(Nullable(Array(Int8)))",
+        "Array(Nullable(Map(String, Int8)))",
+        "Array(Nullable(Nullable(Int8)))",
+        "Array(Nullable(LowCardinality(String)))",
+        "Array(Nullable(Ring))",
+        "LowCardinality(Array(Int8))",
+        "LowCardinality(LowCardinality(String))",
+        "LowCardinality(Decimal(9, 2))",
+        "LowCardinality(DateTime64(3))",
+        "LowCardinality(Enum8('a' = 1))",
+        "Array(LowCardinality(Nullable(Time64(3))))",
+        "Map(Nullable(String), Int8)",
+        "Map(LowCardinality(Nullable(String)), Int8)",
+        "Array(Variant(Int8, Enum8()))",
+        "JSON(a Array(Nullable(Array(Int8))))",
+        "JSON(a.b Int8, SKIP a)",
+        "JSON(`` Int8)",
+        "JSON(SKIP ``)",
+    ];
+    for ty in bad {
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        let r = j.push_row(|r| {
+            r.dynamic("p", ty, |c| {
+                c.push_default();
+                Ok(())
+            })
+        });
+        assert!(matches!(&r, Err(Error::Usage(_))), "{ty}: {r:?}");
+        assert_eq!(j.len(), 0);
+        // The same type of a value inside a shared value.
+        let r = j.push_row(|r| {
+            r.dynamic("p", "Array(Dynamic)", |c| {
+                let AnyColumn::Array(a) = c else { panic!() };
+                a.push_with(|c| {
+                    let AnyColumn::Dynamic(d) = c else { panic!() };
+                    d.push(ty, |c| {
+                        c.push_default();
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                Ok(())
+            })
+        });
+        assert!(matches!(&r, Err(Error::Usage(_))), "{ty}: {r:?}");
+    }
+}
+
+/// A shared value `decode_shared` would refuse is refused when pushed.
+#[test]
+fn json_refuses_shared_values_it_cannot_read() {
+    let arrays = |n: usize, inner: &str| format!("{}{inner}{}", "Array(".repeat(n), ")".repeat(n));
+    fn nest(c: &mut AnyColumn, leaf: &mut dyn FnMut(&mut AnyColumn)) {
+        match c {
+            AnyColumn::Array(a) => {
+                a.push_with(|c| nest(c, leaf));
+            }
+            c => leaf(c),
+        }
+    }
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let mut push = |ty: &str, leaf: &mut dyn FnMut(&mut AnyColumn)| {
+        j.push_row(|r| {
+            r.dynamic("p", ty, |c| {
+                nest(c, leaf);
+                Ok(())
+            })
+        })
+        .map(|()| {
+            let (_, v) = j.shared(j.len() - 1).next().unwrap();
+            decode_shared(v).unwrap();
+        })
+    };
+    // Nesting that a Dynamic inside carries on.
+    let mut dynamic = |n: usize| {
+        push(&arrays(20, "Dynamic"), &mut |c| {
+            let AnyColumn::Dynamic(d) = c else { panic!() };
+            d.push(&arrays(n, "Int64"), |c| {
+                nest(c, &mut |c| int64(1)(c).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    dynamic(10).unwrap();
+    let e = dynamic(20);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // A path longer than the reader takes, inside a JSON value.
+    let mut path = |n: usize| {
+        push("Array(JSON)", &mut |c| {
+            let AnyColumn::Json(j) = c else { panic!() };
+            j.push_row(|r| r.dynamic(&"p".repeat(n), "Int64", int64(1)))
+                .unwrap();
+        })
+    };
+    path(65536).unwrap();
+    let e = path(65537);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // NULLs that take more cells than their bytes allow.
+    let mut nulls = |ty: &str, n: usize| {
+        push(&format!("Array(Tuple({ty}))"), &mut |c| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            (0..n).for_each(|_| t.push_default());
+        })
+    };
+    nulls("Nullable(FixedString(4096))", 2000).unwrap();
+    let e = nulls("Nullable(FixedString(4096))", 2100);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    nulls("Nothing", 1 << 20).unwrap();
+    let e = nulls("Nothing", (1 << 20) + 100);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // Values the budget always covers are not counted.
+    nulls("Int64, Int64", 1 << 21).unwrap();
+}
+
+/// Shared values of types that take turns, given under other spellings.
+#[test]
+fn json_shared_values_of_types_in_turn() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    for i in 0..50 {
+        j.push_row(|r| {
+            r.dynamic("a", "Array( Int64 )", ints(&[i, i]))?;
+            r.dynamic("i", "Int64", int64(i))?;
+            r.dynamic("n", &format!("Tuple(Int64, FixedString({}))", i + 1), |c| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                int64(i)(&mut t.columns_mut()[0])?;
+                t.columns_mut()[1].push_default();
+                Ok(())
+            })?;
+            r.dynamic("s", "String", string(&i.to_string()))
+        })
+        .unwrap();
+    }
+    for (i, row) in json_rows(&j).iter().enumerate() {
+        let start = format!(
+            "{{a: Array(Int64) [{i}, {i}], i: Int64 {i}, n: Tuple(Int64, FixedString({})) ({i}, ",
+            i + 1
+        );
+        assert!(row.starts_with(&start), "{row}");
+        assert!(row.ends_with(&format!("s: String {i}}}")), "{row}");
+    }
 }

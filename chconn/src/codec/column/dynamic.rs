@@ -124,20 +124,10 @@ impl Dynamic {
         if let Some(d) = self.member(type_name) {
             return self.variant.push_at(d, f);
         }
-        let ty = parse(type_name)
-            .map_err(|e| Error::Usage(format!("Dynamic cannot hold type {type_name}: {e}")))?;
+        let ty = value_type(type_name)?;
         let name = ty.to_string();
         if let Some(d) = self.member(&name) {
             return self.variant.push_at(d, f);
-        }
-        let barred = match &ty {
-            ChType::Nullable(_) => true,
-            ChType::LowCardinality(i) => matches!(**i, ChType::Nullable(_)),
-            ChType::Variant(_) | ChType::Dynamic { .. } | ChType::Nothing => true,
-            _ => false,
-        };
-        if barred {
-            return Err(Error::Usage(format!("Dynamic cannot hold type {name}")));
         }
         let held = self.types.len() - 1;
         if held >= MAX_DYNAMIC_TYPES as usize {
@@ -188,6 +178,22 @@ impl Dynamic {
             )
         })
     }
+}
+
+/// The type `type_name` names, when a Dynamic holds values of it.
+pub(crate) fn value_type(type_name: &str) -> Result<ChType, Error> {
+    let ty = parse(type_name)
+        .map_err(|e| Error::Usage(format!("Dynamic cannot hold type {type_name}: {e}")))?;
+    let barred = match &ty {
+        ChType::Nullable(_) => true,
+        ChType::LowCardinality(i) => matches!(**i, ChType::Nullable(_)),
+        ChType::Variant(_) | ChType::Dynamic { .. } | ChType::Nothing => true,
+        _ => false,
+    };
+    if barred {
+        return Err(Error::Usage(format!("Dynamic cannot hold type {ty}")));
+    }
+    Ok(ty)
 }
 
 /// A type name from the list, its length bounded as the type parser's input.

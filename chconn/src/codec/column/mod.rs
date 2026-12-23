@@ -25,7 +25,7 @@ pub use map::Map;
 pub use nothing::Nothing;
 pub use nullable::Nullable;
 pub use num::{FixedWidth, Num};
-pub use shared::{decode_shared, encode_shared};
+pub use shared::decode_shared;
 #[cfg(test)]
 pub(crate) use string::SCANNED;
 pub use string::{FixedStr, Str};
