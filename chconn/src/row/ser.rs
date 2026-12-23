@@ -1703,9 +1703,8 @@ fn kept(r: Result<(), Error>, err: Option<SerError>) -> Result<(), SerError> {
 /// of the first plain integer member that holds it. No other member takes
 /// it: a `Date`, `Decimal` or `String` member does not take an integer.
 /// Before all of these comes the member with a `Tuple` that a struct goes to
-/// by name, also if it only holds its integers. Of several members, a
-/// [`Value::Object`] goes to the one with the `Map` it was. More than one
-/// `Tuple` that takes it by name is an error.
+/// by name, also if it only holds its integers; more than one that takes it
+/// so is an error.
 fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
     if v == Value::Null {
         c.push_null();
@@ -1721,11 +1720,11 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
             .filter(|(_, t)| fits(&v, t, by))
             .collect()
     };
-    // Leaves the members that `count` the most, and gives how many that is.
-    let most = |found: &mut Vec<(usize, &ChType)>, is| {
-        let n = found.iter().map(|(_, t)| count(&v, t, is)).max();
-        found.retain(|(_, t)| Some(count(&v, t, is)) == n);
-        n.unwrap_or(0)
+    // Leaves the members that take the most objects by name, if any does.
+    let named = |found: &mut Vec<(usize, &ChType)>| {
+        let most = found.iter().map(|(_, t)| by_names(&v, t)).max();
+        found.retain(|(_, t)| Some(by_names(&v, t)) == most);
+        most > Some(0)
     };
     // A value may be one of several member types as it is (16 bytes a UUID
     // or a FixedString(16), and so in an Array or Tuple): which one is not
@@ -1735,19 +1734,17 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
         let names = names.join(", ");
         SerError::Value(format!("a value that members {names} all take"))
     };
-    let was_map = |from: &str, by_name: bool| from == OBJECT_NAME && !by_name;
     let mut found = fitting(false);
-    if has_struct(&v) {
-        let mut wide = fitting(true);
-        if most(&mut wide, |from, by_name| from != OBJECT_NAME && by_name) > 0 {
+    if let (all, true) = objects(&v) {
+        // None takes more by name than one of its types that takes all.
+        let done = found.iter().any(|(_, t)| by_names(&v, t) == all);
+        let mut wide = if done { found.clone() } else { fitting(true) };
+        if named(&mut wide) {
             found.retain(|(d, _)| wide.iter().any(|(w, _)| w == d));
             if found.is_empty() {
                 found = wide;
             }
         }
-    }
-    if found.len() > 1 {
-        most(&mut found, was_map);
     }
     if found.len() > 1 {
         return Err(several(&found));
@@ -1761,11 +1758,8 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
         (d, x)
     } else {
         let mut found = fitting(true);
-        if found.len() > 1 {
-            most(&mut found, was_map);
-            if most(&mut found, |_, by_name| by_name) > 0 && found.len() > 1 {
-                return Err(several(&found));
-            }
+        if found.len() > 1 && named(&mut found) && found.len() > 1 {
+            return Err(several(&found));
         }
         (found.first().ok_or(SerError::Mismatch)?.0, v)
     };
@@ -1774,42 +1768,36 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
     kept(r, err)
 }
 
-/// Whether `v` is a struct, or has one that is in no other object.
-fn has_struct(v: &Value) -> bool {
+/// How many outermost objects `v` has, and whether one is a struct.
+fn objects(v: &Value) -> (usize, bool) {
+    let sum = |(n, s): (usize, bool), v| {
+        let (m, t) = objects(v);
+        (n + m, s || t)
+    };
     match v {
-        Value::Object(o) => origin(o).0 != OBJECT_NAME,
-        Value::Array(items) | Value::Tuple(items) => items.iter().any(has_struct),
-        Value::Map(m) => m.iter().any(|(k, x)| has_struct(k) || has_struct(x)),
-        _ => false,
+        Value::Object(o) => (1, origin(o).0 != OBJECT_NAME),
+        Value::Array(items) | Value::Tuple(items) => items.iter().fold((0, false), sum),
+        Value::Map(m) => m.iter().flat_map(|(k, x)| [k, x]).fold((0, false), sum),
+        _ => (0, false),
     }
 }
 
-/// How many of the outermost objects in `v`, which [`fits`] `t`, are what
-/// `is` says, given their [`origin`] and whether they go to a `Tuple` by name
-/// (else to a `Map`). In a [`Value`] for a `Map`, the objects within count too.
-fn count(v: &Value, t: &ChType, is: fn(&str, bool) -> bool) -> usize {
+/// How many of the outermost objects in `v`, which [`fits`] `t`, go to a
+/// `Tuple` by name.
+fn by_names(v: &Value, t: &ChType) -> usize {
     use ChType as T;
     use Value as V;
     match (v, t) {
-        (v, T::Nullable(t)) => count(v, t, is),
-        (V::Object(o), T::Tuple(ts)) => {
-            (ts.iter().all(|(n, _)| n.is_some()) && is(origin(o).0, true)).into()
-        }
-        (V::Object(o), T::Map(_, t)) => match origin(o) {
-            (OBJECT_NAME, o) => {
-                let within: usize = o.iter().map(|(_, x)| count(x, t, is)).sum();
-                within + usize::from(is(OBJECT_NAME, false))
-            }
-            (from, _) => is(from, false).into(),
-        },
-        (V::Array(items), T::Array(t)) => items.iter().map(|x| count(x, t, is)).sum(),
+        (v, T::Nullable(t)) => by_names(v, t),
+        (V::Object(_), T::Tuple(ts)) => ts.iter().all(|(n, _)| n.is_some()).into(),
+        (V::Array(items), T::Array(t)) => items.iter().map(|x| by_names(x, t)).sum(),
         (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
             let items = items.iter().zip(ts);
-            items.map(|(x, (_, t))| count(x, t, is)).sum()
+            items.map(|(x, (_, t))| by_names(x, t)).sum()
         }
         (V::Map(m), T::Map(kt, vt)) => m
             .iter()
-            .map(|(k, x)| count(k, kt, is) + count(x, vt, is))
+            .map(|(k, x)| by_names(k, kt) + by_names(x, vt))
             .sum(),
         _ => 0,
     }
@@ -1823,12 +1811,13 @@ struct Fit<'a> {
     members: &'a [Option<ChType>],
 }
 
-/// Whether type `t` may read as an object that [`fits`] does not match to it.
+/// Whether type `t` may read as an object, or have one in it. [`fits`] need
+/// not match it back: the items of a `Map(String, Date)` read as integers.
 fn gives_objects(t: &ChType) -> bool {
     use ChType as T;
     match t {
-        T::Json(_) | T::Dynamic { .. } | T::Variant(_) => true,
-        T::Nullable(t) | T::Array(t) | T::Map(_, t) => gives_objects(t),
+        T::Map(..) | T::Json(_) | T::Dynamic { .. } | T::Variant(_) => true,
+        T::Nullable(t) | T::Array(t) | T::SimpleAggregateFunction(_, t) => gives_objects(t),
         T::Tuple(ts) => ts.iter().any(|(_, t)| gives_objects(t)),
         _ => false,
     }
@@ -1861,7 +1850,7 @@ fn fits(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
         // By name, or by position to a Tuple without names.
         (V::Object(o), T::Tuple(ts)) => {
             let (from, o) = origin(o);
-            // It may be that member's, which does not take it back.
+            // It may be that member's; no `Tuple` reads as an object.
             if from == OBJECT_NAME && by.members.iter().flatten().any(gives_objects) {
                 return false;
             }
@@ -3884,6 +3873,104 @@ mod tests {
         assert_eq!(get::<Value>(&b), ab());
     }
 
+    /// A `Value` read from a Map goes back into it or is refused, also when
+    /// its items read as another type than they are written as.
+    #[test]
+    fn a_value_from_a_map_of_any_type_does_not_go_to_a_tuple() {
+        let items = [
+            "Int64",
+            "UInt16",
+            "Int32",
+            "Int8",
+            "Date",
+            "Date32",
+            "DateTime",
+            "DateTime64(3)",
+            "Decimal(9, 2)",
+            "Enum8('x' = 1)",
+            "Enum16('x' = 1)",
+            "IPv4",
+            "Time",
+            "Bool",
+            "String",
+            "BFloat16",
+            "Float32",
+            "Nullable(Date)",
+            "Array(Date)",
+            "Array(Int64)",
+        ];
+        let elements = [
+            "Int64",
+            "UInt16",
+            "UInt32",
+            "Int32",
+            "Int8",
+            "Bool",
+            "String",
+            "Float32",
+            "Nullable(Int64)",
+            "Array(UInt16)",
+            "Array(Int64)",
+        ];
+        for (item, element) in items.iter().flat_map(|i| elements.map(|e| (i, e))) {
+            let map = format!("Map(String, {item})");
+            for tuple in [
+                format!("Tuple(a {element}, b {element})"),
+                format!("Tuple({element}, {element})"),
+            ] {
+                for wrap in [
+                    "@",
+                    "Array(@)",
+                    "Map(String, @)",
+                    "SimpleAggregateFunction(any, @)",
+                ] {
+                    let of = |t: &str| wrap.replace('@', t);
+                    let ty = format!("Variant({}, {})", of(&map), of(&tuple));
+                    let mut b = Block::new(&[("f", &ty)]);
+                    let AnyColumn::Variant(v) = &mut b.cols[0] else {
+                        panic!()
+                    };
+                    fn fill(c: &mut AnyColumn) {
+                        match c {
+                            AnyColumn::Array(c) => {
+                                fill(c.inner_mut());
+                                c.end_row();
+                            }
+                            AnyColumn::Map(c) => {
+                                let nested = matches!(c.values(), AnyColumn::Map(_));
+                                let keys: &[&str] = if nested { &["k"] } else { &["a", "b"] };
+                                for k in keys {
+                                    let AnyColumn::Str(c) = c.keys_mut() else {
+                                        panic!()
+                                    };
+                                    c.push_str(k);
+                                }
+                                if nested {
+                                    fill(c.values_mut());
+                                } else {
+                                    c.values_mut().push_zero();
+                                    c.values_mut().push_zero();
+                                }
+                                c.push_row(keys.len());
+                            }
+                            c => panic!("{}", c.type_name()),
+                        }
+                    }
+                    let d = v.position(&of(&map)).unwrap();
+                    v.push_at(d, |c| {
+                        fill(c);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let value: Value = get(&b);
+                    if let Ok(back) = write(&ty, &value) {
+                        assert_eq!(back.encoded(), b.encoded(), "{ty} {value:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The names that mark an object are a caller's own in a `Value`.
     #[test]
     fn a_value_with_the_name_of_a_mark_is_kept() {
@@ -3943,9 +4030,11 @@ mod tests {
         // One without fields is no Tuple of another length.
         #[derive(Serialize)]
         struct Empty {}
-        let ty = "Variant(Map(String, Int64), Tuple(Int64))";
-        assert_eq!(member(ty, write(ty, obj(vec![]))), "Map(String, Int64)");
-        assert_eq!(member(ty, write(ty, Empty {})), "Map(String, Int64)");
+        for tuple in ["Tuple(Int64)", "Tuple(Int64, Int64)"] {
+            let ty = &format!("Variant(Map(String, Int64), {tuple})");
+            assert_eq!(member(ty, write(ty, obj(vec![]))), "Map(String, Int64)");
+            assert_eq!(member(ty, write(ty, Empty {})), "Map(String, Int64)");
+        }
         assert!(write("Variant(Tuple(Int64))", Empty {}).is_err());
 
         // By name, though only another member has its exact types.
@@ -3971,7 +4060,7 @@ mod tests {
         let v = obj(vec![("a", Value::I32(1)), ("b", Value::I32(2))]);
         let ty = format!("Variant(Map(String, Int32), {T})");
         assert_eq!(member(&ty, write(&ty, &v)), "Map(String, Int32)");
-        let ty = format!("Variant({exact}, Map(String, Int64))");
+        let ty = format!("Variant({exact}, {T})");
         assert_eq!(member(&ty, write(&ty, &v)), exact);
     }
 
