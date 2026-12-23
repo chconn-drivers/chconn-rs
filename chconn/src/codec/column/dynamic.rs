@@ -50,6 +50,8 @@ pub struct Dynamic {
     max_types: u32,
     /// Each member's type; `None` for the shared variant.
     types: Vec<Option<ChType>>,
+    /// The row whose push added each member; 0 for one of the block read.
+    added: Vec<usize>,
     variant: Variant,
     /// The layout reads take, for the members of the next block too.
     layout: StrLayout,
@@ -74,6 +76,7 @@ impl Dynamic {
         Self {
             max_types,
             types,
+            added: vec![0],
             variant,
             layout: StrLayout::Inline,
         }
@@ -149,6 +152,7 @@ impl Dynamic {
             self.types.remove(d);
             return Err(e);
         }
+        self.added.insert(d, self.len() - 1);
         Ok(())
     }
 
@@ -156,6 +160,7 @@ impl Dynamic {
     pub fn push_null(&mut self) {
         if self.starts_block() {
             (self.types, self.variant) = shared_only();
+            self.added = vec![0];
         }
         self.variant.push_null();
     }
@@ -165,11 +170,6 @@ impl Dynamic {
         self.variant
             .position(name)
             .filter(|&d| self.types[d].is_some())
-    }
-
-    /// Whether a row is not NULL.
-    pub(crate) fn has_values(&self) -> bool {
-        (0..self.types.len()).any(|d| !self.variant.variant(d as u8).is_empty())
     }
 
     /// An empty column starts a block: its types are those pushed from now.
@@ -273,6 +273,7 @@ impl Column for Dynamic {
         // The shared variant's values too.
         variant.set_layout(self.layout);
         variant.read_prefix(r)?;
+        self.added = vec![0; types.len()];
         self.types = types;
         self.variant = variant;
         Ok(())
@@ -315,6 +316,7 @@ impl Column for Dynamic {
     }
 
     fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
+        self.added.fill(0);
         self.variant.take_rows(pick, budget)
     }
 
@@ -326,19 +328,24 @@ impl Column for Dynamic {
         self.variant.clear();
     }
 
-    /// Also drops the types left with no rows.
+    /// Also drops the types the dropped rows added.
     fn truncate(&mut self, rows: usize) {
+        if rows >= self.len() {
+            return;
+        }
         self.variant.truncate(rows);
         let keep: Vec<bool> = self
             .types
             .iter()
-            .enumerate()
-            .map(|(d, t)| t.is_none() || !self.variant.variant(d as u8).is_empty())
+            .zip(&self.added)
+            .map(|(t, &row)| t.is_none() || row < rows)
             .collect();
         if keep.contains(&false) {
             self.variant.retain_members(&keep);
             let mut it = keep.iter();
             self.types.retain(|_| *it.next().unwrap());
+            let mut it = keep.iter();
+            self.added.retain(|_| *it.next().unwrap());
         }
     }
 

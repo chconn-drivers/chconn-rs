@@ -85,8 +85,8 @@ struct DynPath {
     name: String,
     /// The path's bytes when they are not UTF-8; written back as they came.
     raw: Option<Vec<u8>>,
-    /// Added by a push, not listed by the block read.
-    pushed: bool,
+    /// The row whose push added it; 0 for one of the block read.
+    added: usize,
     col: Dynamic,
 }
 
@@ -390,7 +390,7 @@ impl JsonRow<'_> {
                     DynPath {
                         name: path.into(),
                         raw: None,
-                        pushed: true,
+                        added: self.rows,
                         col: d,
                     },
                 );
@@ -504,7 +504,7 @@ impl Column for Json {
             dynamic.push(DynPath {
                 raw: (name.as_bytes() != bytes).then(|| bytes.to_vec()),
                 name: name.into_owned(),
-                pushed: false,
+                added: 0,
                 col,
             });
         }
@@ -590,6 +590,7 @@ impl Column for Json {
             c.take_rows(pick, budget)?;
         }
         for p in &mut self.dynamic {
+            p.added = 0;
             p.col.take_rows(pick, budget)?;
         }
         self.shared.take_rows(pick, budget)
@@ -612,8 +613,7 @@ impl Column for Json {
                 return true;
             }
             p.col.truncate(rows);
-            // A path was pushed with a value, in a row now dropped.
-            !p.pushed || p.col.has_values()
+            p.added < rows
         });
         self.shared.truncate(rows);
     }

@@ -169,10 +169,9 @@ impl Variant {
     /// rows of the members after it keep their values.
     pub(crate) fn insert_member(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
         let d = self.names.partition_point(|n| *n < name);
+        let at = d as u8;
         for x in &mut self.discriminators {
-            if *x != NULL && usize::from(*x) >= d {
-                *x += 1;
-            }
+            *x += u8::from(*x != NULL && *x >= at);
         }
         self.names.insert(d, name);
         self.types.insert(d, Some(ty));
@@ -183,15 +182,10 @@ impl Variant {
     /// Drops the members for which `keep` is false; they must hold no rows.
     pub(crate) fn retain_members(&mut self, keep: &[bool]) {
         debug_assert_eq!(keep.len(), self.variants.len());
-        let mut to = Vec::with_capacity(keep.len());
-        let mut next = 0u8;
-        for &k in keep {
-            to.push(next);
-            next += u8::from(k);
-        }
-        for x in &mut self.discriminators {
-            if *x != NULL {
-                *x = to[usize::from(*x)];
+        // From the last, so that the indexes still to do stay right.
+        for d in (0..keep.len()).rev().filter(|&d| !keep[d]) {
+            for x in &mut self.discriminators {
+                *x -= u8::from(*x != NULL && *x > d as u8);
             }
         }
         let mut it = keep.iter();
@@ -354,16 +348,16 @@ impl Column for Variant {
         }
     }
 
-    // The members even when no row is dropped: one may hold a value whose
-    // row was never appended.
+    // Only the members of the dropped rows: `push_at` rolls back a value
+    // whose row it does not append.
     fn truncate(&mut self, rows: usize) {
-        let rows = rows.min(self.len());
+        for i in (rows..self.len()).rev() {
+            if let Some(d) = self.discriminator(i) {
+                self.variants[usize::from(d)].truncate(self.offsets[i] as usize);
+            }
+        }
         self.discriminators.truncate(rows);
         self.offsets.truncate(rows);
-        let counts = self.counts(rows);
-        for (c, k) in self.variants.iter_mut().zip(counts) {
-            c.truncate(k);
-        }
     }
 
     fn consistent(&self) -> bool {

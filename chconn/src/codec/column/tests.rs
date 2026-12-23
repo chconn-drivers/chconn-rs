@@ -4214,6 +4214,177 @@ fn lowcard_refused_rows_cost_only_themselves() {
     assert!(took < std::time::Duration::from_secs(3), "{took:?}");
 }
 
+/// Pushes a value of `c`'s type made from `seed`, or fails after `fuel`
+/// leaves and leaves the value half filled.
+fn put(c: &mut AnyColumn, seed: usize, fuel: &mut usize) -> Result<(), Error> {
+    let next = seed / 7 + 1;
+    let types = ["Int64", "String", "Array(Int64)", "Tuple(Int64, String)"];
+    match c {
+        AnyColumn::Array(a) => {
+            for i in 0..seed % 3 {
+                put(a.inner_mut(), next + i, fuel)?;
+            }
+            a.end_row();
+        }
+        AnyColumn::Map(m) => {
+            for i in 0..seed % 3 {
+                put(m.keys_mut(), next + i, fuel)?;
+                put(m.values_mut(), next + i, fuel)?;
+            }
+            m.push_row(seed % 3);
+        }
+        AnyColumn::Tuple(t) => {
+            for c in t.columns_mut() {
+                put(c, next, fuel)?;
+            }
+        }
+        AnyColumn::Nullable(n) if seed.is_multiple_of(3) => n.push_null(),
+        AnyColumn::Nullable(n) => n.try_push_with(|c| put(c, next, fuel))?,
+        AnyColumn::Variant(v) => match v.names().get(seed % 4).cloned() {
+            Some(name) => v.push(&name, |c| put(c, next, fuel))?,
+            None => v.push_null(),
+        },
+        AnyColumn::Dynamic(d) => match types.get(seed % 5) {
+            Some(ty) => d.push(ty, |c| put(c, next, fuel))?,
+            None => d.push_null(),
+        },
+        AnyColumn::Json(j) => {
+            let typed: Vec<String> = j.params().typed_paths.iter().map(|p| p.0.clone()).collect();
+            j.push_row(|r| {
+                for path in &typed {
+                    r.typed(path, |c| put(c, next, fuel))?;
+                }
+                r.dynamic(["p", "q", "r"][seed % 3], types[next % 4], |c| {
+                    put(c, next, fuel)
+                })
+            })?;
+        }
+        c => {
+            *fuel = fuel.checked_sub(1).ok_or_else(refused)?;
+            match c {
+                AnyColumn::I64(c) => c.push(seed as i64),
+                AnyColumn::Str(c) => c.push_str(&format!("s{}", seed % 9)),
+                AnyColumn::LowCardinality(c) => {
+                    assert!(c.push_bytes(&[b'a' + (seed % 9) as u8]));
+                }
+                c => panic!("{c:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The types whose rows are kept in more than one column.
+const NESTED: [&str; 9] = [
+    "Variant(Array(Int64), Int64, String)",
+    "Dynamic",
+    "JSON(d Dynamic, v Variant(Array(Int64), Int64, String))",
+    "Array(Variant(Array(Dynamic), Int64, String))",
+    "Array(Dynamic)",
+    "Map(String, Dynamic)",
+    "Tuple(Int64, Dynamic, JSON(a Array(Dynamic)))",
+    "Array(Nullable(Int64))",
+    "Array(Tuple(LowCardinality(String), Variant(Int64, String)))",
+];
+
+/// As `lowcard_truncate_matches_a_column_without_the_dropped_rows`, with
+/// rows refused half way, as the row insert rolls them back.
+#[test]
+fn truncate_matches_a_column_without_the_dropped_rows() {
+    fn bytes(c: &AnyColumn) -> Vec<u8> {
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        w
+    }
+    let mut x = 88_172_645_463_325_252u64;
+    let mut random = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 9) as usize % n
+    };
+    for ty in NESTED {
+        // An empty Dynamic in a container may list the types of a block read.
+        let inner = ["Array", "Map", "Tuple"].iter().any(|t| ty.starts_with(t));
+        for _ in 0..100 {
+            let mut exact = true;
+            let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+            // The rows kept: those of `base`, then one per seed.
+            let mut base = c.clone();
+            let mut seeds = vec![];
+            for _ in 0..40 {
+                let rows = c.len();
+                match random(10) {
+                    0..=3 => {
+                        seeds.push(random(5000));
+                        put(&mut c, seeds[seeds.len() - 1], &mut { usize::MAX }).unwrap();
+                    }
+                    4..=6 => {
+                        for _ in 0..random(3) {
+                            put(&mut c, random(5000), &mut { usize::MAX }).unwrap();
+                        }
+                        let _ = put(&mut c, random(5000), &mut random(4));
+                        c.truncate(rows);
+                    }
+                    7 => {
+                        c.truncate(random(rows + 1));
+                        match c.len().checked_sub(base.len()) {
+                            Some(n) => seeds.truncate(n),
+                            None => (base, seeds) = (c.clone(), vec![]),
+                        }
+                    }
+                    8 => {
+                        let w = bytes(&c);
+                        let mut r = Reader::new(&w);
+                        c.read_prefix(&mut r).unwrap();
+                        c.read(&mut r, rows).unwrap();
+                        (base, seeds, exact) = (c.clone(), vec![], !inner);
+                    }
+                    _ if rows > 0 => {
+                        let at = [random(rows) as u32, random(rows) as u32];
+                        c.take_rows(&Pick::Rows(&at), &mut Budget::default())
+                            .unwrap();
+                        (base, seeds, exact) = (c.clone(), vec![], !inner);
+                    }
+                    _ => {}
+                }
+                let mut kept = base.clone();
+                for &seed in &seeds {
+                    put(&mut kept, seed, &mut { usize::MAX }).unwrap();
+                }
+                assert!(c.consistent(), "{ty}");
+                let cells =
+                    |c: &AnyColumn| (0..c.len()).map(|i| any_cell(c, i)).collect::<Vec<_>>();
+                assert_eq!(cells(&c), cells(&kept), "{ty}");
+                if exact && !c.is_empty() {
+                    assert_eq!(bytes(&c), bytes(&kept), "{ty}");
+                }
+            }
+        }
+    }
+}
+
+/// A refused row costs what it pushed, however many rows the column has.
+#[test]
+fn refused_rows_cost_only_themselves() {
+    for ty in NESTED {
+        let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+        // Every member and path has a row.
+        (0..500).for_each(|i| put(&mut c, i, &mut { usize::MAX }).unwrap());
+        let started = std::time::Instant::now();
+        for i in 500..30_500 {
+            put(&mut c, i % 500, &mut { usize::MAX }).unwrap();
+            put(&mut c, (i + 1) % 500, &mut { usize::MAX }).unwrap();
+            c.truncate(i + 1);
+            // Nothing was pushed.
+            c.truncate(i + 1);
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{ty}: {took:?}");
+    }
+}
+
 /// A shared value whose parts do not agree would lose some of them.
 #[test]
 fn json_refuses_inconsistent_shared_values() {
