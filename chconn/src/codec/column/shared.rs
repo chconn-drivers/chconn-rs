@@ -1036,8 +1036,9 @@ impl SharedWriter {
 /// [`decode`]; `None` when a value may spend more, or nest types deeper than
 /// `t` does.
 fn cells(t: &ChType) -> Option<usize> {
+    // A default past the budget of a value is not made only to be measured.
     let default = |t| {
-        Gather::of(t, 1, &mut { usize::MAX })
+        Gather::of(t, 1, &mut { BASE_CELLS })
             .ok()
             .map(|g| g.width())
     };

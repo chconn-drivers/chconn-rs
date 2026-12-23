@@ -175,11 +175,13 @@ impl Variant {
     /// Drops the members for which `keep` is false; they must hold no rows.
     pub(crate) fn retain_members(&mut self, keep: &[bool]) {
         debug_assert_eq!(keep.len(), self.variants.len());
-        // From the last, so that the indexes still to do stay right.
-        for d in (0..keep.len()).rev().filter(|&d| !keep[d]) {
-            for x in &mut self.discriminators {
-                *x -= u8::from(*x != NULL && *x > d as u8);
-            }
+        // Each member's new index; NULL stays.
+        let mut to = [NULL; 256];
+        for (new, d) in (0..keep.len()).filter(|&d| keep[d]).enumerate() {
+            to[d] = new as u8;
+        }
+        for x in &mut self.discriminators {
+            *x = to[usize::from(*x)];
         }
         let mut it = keep.iter();
         self.names.retain(|_| *it.next().unwrap());

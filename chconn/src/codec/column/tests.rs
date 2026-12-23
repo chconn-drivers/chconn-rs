@@ -4732,3 +4732,49 @@ fn json_shared_values_of_types_in_turn() {
         assert!(row.ends_with(&format!("s: String {i}}}")), "{row}");
     }
 }
+
+/// The size of a type's defaults is found without making those past the budget.
+#[test]
+fn a_shared_type_of_wide_defaults_costs_no_memory() {
+    let lc = "LowCardinality(Nullable(FixedString(16777215)))";
+    let fields = vec![lc; 64].join(", ");
+    let ty = format!("Array(Nullable(Tuple({fields})))");
+    let start = std::time::Instant::now();
+    // Refused as the reader refuses it, or written: either way at once.
+    let _ = super::shared::SharedWriter::new(&ty).and_then(|mut w| {
+        w.write(|c| {
+            c.push_default();
+            Ok(())
+        })
+    });
+    let took = start.elapsed();
+    assert!(took.as_millis() < 500, "{took:?}");
+}
+
+/// The members a refused row added are dropped, and the rows before it keep
+/// theirs, whatever place the names have.
+#[test]
+fn dropped_members_leave_the_others_in_place() {
+    let push = |d: &mut Dynamic, ty: &str| {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+    };
+    let mut d = Dynamic::new(None);
+    push(&mut d, "Int64").unwrap();
+    d.push_null();
+    push(&mut d, "UInt8").unwrap();
+    let encoded = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let want = encoded(&d);
+    for ty in ["Bool", "Int8", "String", "UInt16", "UInt64"] {
+        push(&mut d, ty).unwrap();
+    }
+    d.truncate(3);
+    assert_eq!(encoded(&d), want);
+}
