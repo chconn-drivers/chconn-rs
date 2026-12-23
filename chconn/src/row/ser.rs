@@ -5,6 +5,7 @@
 //! server declared; one it cannot hold fails the row, and every column is
 //! truncated back to its row count.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::Serialize;
@@ -1689,21 +1690,44 @@ fn object(v: Value) -> Result<Vec<(String, Value)>, Value> {
 
 /// Whether object `v` has a value at `path` or below it, or one that is no
 /// object above it.
-fn has_path(v: &Value, path: &str) -> bool {
-    let at = |k: &str, x: &Value| {
-        let above = path.strip_prefix(k).and_then(|p| p.strip_prefix('.'));
+fn has_path(v: &Value, path: &[u8]) -> bool {
+    let at = |k: &[u8], x: &Value| {
+        let above = path.strip_prefix(k).and_then(|p| p.strip_prefix(b"."));
         let below = k.strip_prefix(path);
         *x != Value::Null
             && (above.is_some_and(|p| has_path(x, p))
-                || below.is_some_and(|k| k.is_empty() || k.starts_with('.')))
+                || below.is_some_and(|k| k.is_empty() || k.starts_with(b".")))
     };
     match v {
-        Value::Object(o) => o.iter().any(|(k, x)| at(k, x)),
+        Value::Object(o) => o.iter().any(|(k, x)| at(k.as_bytes(), x)),
         Value::Map(m) => m
             .iter()
-            .any(|(k, x)| matches!(k, Value::String(k) if at(k, x))),
+            .any(|(k, x)| key_text(k).is_some_and(|k| at(&k, x))),
         _ => true,
     }
+}
+
+/// The text of a map's key, for the types that have one in a path.
+fn key_text(k: &Value) -> Option<Cow<'_, [u8]>> {
+    let text = match k {
+        Value::String(s) => return Some(s.as_bytes().into()),
+        Value::Bytes(b) => return Some(b.into()),
+        Value::Bool(x) => x.to_string(),
+        Value::I8(x) => x.to_string(),
+        Value::I16(x) => x.to_string(),
+        Value::I32(x) => x.to_string(),
+        Value::I64(x) => x.to_string(),
+        Value::I128(x) => x.to_string(),
+        Value::I256(x) => x.to_string(),
+        Value::U8(x) => x.to_string(),
+        Value::U16(x) => x.to_string(),
+        Value::U32(x) => x.to_string(),
+        Value::U64(x) => x.to_string(),
+        Value::U128(x) => x.to_string(),
+        Value::U256(x) => x.to_string(),
+        _ => return None,
+    };
+    Some(text.into_bytes().into())
 }
 
 /// The typed paths below `path`. They are sorted, so these are together, but
@@ -1744,7 +1768,9 @@ fn flatten(
             let ty = params.typed_paths[i].1.to_string();
             if matches!(v, Value::Object(_) | Value::Map(_)) {
                 let mut below = below(&params.typed_paths, &path);
-                if let Some((p, _)) = below.find(|(p, _)| has_path(&v, &p[path.len() + 1..])) {
+                if let Some((p, _)) =
+                    below.find(|(p, _)| has_path(&v, &p.as_bytes()[path.len() + 1..]))
+                {
                     return Err(SerError::Value(format!(
                         "JSON path {path} of type {ty}: the object has a value of path {p}, \
                          typed too"
@@ -2691,6 +2717,38 @@ mod tests {
                 assert!(e.contains(&format!("path {path}, typed too")), "{e}");
                 assert_eq!(b.cols[0].len(), 1);
             }
+        }
+    }
+
+    /// So is a map whose key is the path in another form than a string.
+    #[test]
+    fn json_map_keys_at_a_typed_path() {
+        let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
+        for (key, path, good, bad) in [
+            ("String", "a", bytes(b"ab"), bytes(b"a")),
+            ("String", "a", bytes(b"a\xff"), bytes(b"a.x")),
+            ("String", "a.b", bytes(b"\xff"), bytes(b"a")),
+            ("UInt64", "`1`", Value::U64(11), Value::U64(1)),
+            ("Int64", "`-1`", Value::I64(1), Value::I64(-1)),
+            ("Int8", "`-1`", Value::I8(1), Value::I8(-1)),
+            ("UInt128", "`1`", Value::U128(11), Value::U128(1)),
+            (
+                "Int256",
+                "`-1`",
+                Value::I256(1.into()),
+                Value::I256((-1).into()),
+            ),
+            ("Bool", "true", Value::Bool(false), Value::Bool(true)),
+        ] {
+            let ty = format!("JSON(p Map({key}, Int64), p.{path} Int64)");
+            let mut b = Block::new(&[("j", &ty)]);
+            let row = |k| J {
+                j: obj(vec![("p", Value::Map(vec![(k, Value::I64(7))]))]),
+            };
+            b.append(&row(good)).unwrap();
+            let e = b.append(&row(bad)).expect_err(&ty).to_string();
+            assert!(e.contains("typed too"), "{e}");
+            assert_eq!(b.cols[0].len(), 1);
         }
     }
 
