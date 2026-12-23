@@ -2486,7 +2486,9 @@ async fn json_enum_defaults_match_the_server() {
     j.push_row(|_| Ok(())).unwrap();
     ins.write(&vec![col]).await.unwrap();
     ins.finish().await.unwrap();
-    conn.exec(&format!("INSERT INTO {table} VALUES ('{{}}')"))
+    // For an absent j, servers before 26.8 write a 0 for its Enum, which they
+    // cannot read again.
+    conn.exec(&format!("INSERT INTO {table} VALUES ('{{\"j\": {{}}}}')"))
         .await
         .unwrap();
 
