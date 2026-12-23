@@ -5613,6 +5613,79 @@ fn dynamic_push_finds_a_variant_type_read() {
     }
 }
 
+/// A Dynamic block with the types `names`, in the order of the server that
+/// wrote them, and one row: the default value of the first.
+fn dynamic_sent(names: &[&str]) -> Dynamic {
+    use crate::codec::types::parse_sent;
+    let mut w = vec![2, 0, 0, 0, 0, 0, 0, 0, names.len() as u8];
+    names.iter().for_each(|n| w.extend(wire_str(n.as_bytes())));
+    w.extend([0; 8]); // The Variant's mode.
+    let mut row = vec![0];
+    for (i, n) in names.iter().enumerate() {
+        let mut c = AnyColumn::for_type(&parse_sent(n).unwrap()).unwrap();
+        c.write_prefix(&mut w);
+        if i == 0 {
+            c.push_default();
+            c.write(&mut row);
+        }
+    }
+    w.extend(row);
+    read_dynamic("Dynamic", &w, 1).unwrap()
+}
+
+/// 24.8 orders the JSON path skip by its name without quotes, which the block
+/// is written with.
+#[test]
+fn dynamic_block_with_bare_skip_keeps_its_order() {
+    let put = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let types = |d: &Dynamic| -> Vec<String> {
+        let name = |i| match d.get(i) {
+            DynValue::Typed { ty, .. } => ty.to_string(),
+            v => panic!("{v:?}"),
+        };
+        (0..d.len()).map(name).collect()
+    };
+    let (a, n) = ("Array(JSON(a UInt8))", "Array(JSON(n UInt8))");
+    let (z, skip) = ("Array(JSON(z UInt8))", "Array(JSON(`skip` UInt8))");
+    let mut d = dynamic_sent(&[a, "Array(JSON(skip UInt8))"]);
+    let mut want = vec![a];
+    // Read from the server, then twice what was written here.
+    for ty in [n, skip, z] {
+        d.check_write(Some((24, 8))).unwrap();
+        d.push(ty, put).unwrap();
+        want.push(ty);
+        assert_eq!(types(&d), want);
+        d.check_write(Some((24, 8))).unwrap();
+        assert!(d.check_write(Some((25, 8))).is_err());
+        d = dyn_roundtrip(&d, "Dynamic").1;
+        assert_eq!(types(&d), want);
+    }
+}
+
+#[test]
+fn dynamic_push_tells_the_path_skip_from_the_keyword() {
+    let (path, keyword) = ("Array(JSON(skip UInt8))", "Array(JSON(SKIP UInt8))");
+    let mut d = dynamic_sent(&[keyword, path]);
+    for (ty, want) in [
+        (path, "Array(JSON(`skip` UInt8))"),
+        ("Array(JSON(`skip` UInt8))", "Array(JSON(`skip` UInt8))"),
+        (keyword, keyword),
+    ] {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        let DynValue::Typed { ty, .. } = d.get(d.len() - 1) else {
+            panic!()
+        };
+        assert_eq!(ty.to_string(), want);
+    }
+}
+
 /// A shared value is written at once, so its nested columns are checked then.
 #[test]
 fn replaced_columns_in_a_shared_value_are_refused() {

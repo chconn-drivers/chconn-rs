@@ -7,8 +7,6 @@
 //! then the type list, V2 (`2`) only the type list; then the Variant's
 //! prefix. The types are listed per block, so they can change between blocks.
 
-use std::borrow::Cow;
-
 use super::kinds::{Budget, Pick};
 use super::shared::{SHARED, SharedWriters};
 use super::variant::push_one;
@@ -16,8 +14,8 @@ use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
-    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, orders_as, parse, parse_sent,
-    quote_skips,
+    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, oldest_spelling, orders_as, parse,
+    parse_sent, quote_skips,
 };
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
@@ -310,16 +308,24 @@ impl Column for Dynamic {
                 "Dynamic lists {n} types, more than its max_types {max}"
             )));
         }
-        let mut members: Vec<(String, Option<ChType>, AnyColumn)> =
-            vec![(SHARED.into(), None, AnyColumn::Str(Default::default()))];
+        let mut members: Vec<(String, Option<ChType>, AnyColumn)> = Vec::new();
         for _ in 0..n {
             let name = type_name(r)?;
             let ty = parse_sent(name).map_err(wire_error)?;
             let col = AnyColumn::for_type(&ty).map_err(wire_error)?;
             members.push((name.into(), Some(ty), col));
         }
-        // The server's order: by name, the shared variant among them.
-        members.sort_by(|a, b| a.0.cmp(&b.0));
+        // The server's order: by name. A block of 24.8 written again has quotes
+        // that its order is without.
+        if !members.is_sorted_by(|a, b| a.0 < b.0)
+            && !members.is_sorted_by(|a, b| oldest_spelling(&a.0) < oldest_spelling(&b.0))
+        {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        // The shared variant is among them.
+        let shared = members.partition_point(|m| m.0.as_str() < SHARED);
+        let col = AnyColumn::Str(Default::default());
+        members.insert(shared, (SHARED.into(), None, col));
         if let Some(w) = members.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(DecodeError::Corrupt(format!(
                 "Dynamic lists type {} twice",
@@ -327,11 +333,6 @@ impl Column for Dynamic {
             )));
         }
         let mut variant = Variant::from_sorted(members);
-        for name in variant.names_mut() {
-            if let Cow::Owned(quoted) = quote_skips(name) {
-                *name = quoted;
-            }
-        }
         // The shared variant's values too.
         variant.set_layout(self.layout);
         variant.read_prefix(r)?;
@@ -353,7 +354,7 @@ impl Column for Dynamic {
         put_uvarint(w, n);
         for (name, t) in self.variant.names().iter().zip(self.variant.types()) {
             if t.is_some() {
-                put_string(w, name.as_bytes());
+                put_string(w, quote_skips(name).as_bytes());
             }
         }
         self.variant.write_prefix(w);

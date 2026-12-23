@@ -944,11 +944,14 @@ pub(crate) fn orders_as(server: (u64, u64), names: &[String]) -> bool {
         n.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .any(|w| BARE[0].1.iter().any(|b| w.eq_ignore_ascii_case(b)))
     };
-    !names.iter().any(words)
-        || bare_words(server).all(|bare| {
-            names.iter().map(|n| spelled(n, bare)).is_sorted()
-                && names.iter().all(|n| parsed(n, Some(bare)).ordered)
-        })
+    if !names.iter().any(words) {
+        return true;
+    }
+    let names: Vec<_> = names.iter().map(|n| quote_skips(n)).collect();
+    bare_words(server).all(|bare| {
+        names.iter().map(|n| spelled(n, bare)).is_sorted()
+            && names.iter().all(|n| parsed(n, Some(bare)).ordered)
+    })
 }
 
 /// The parser after `name`, or the part of it that parses: the shared variant
@@ -971,7 +974,7 @@ fn parsed<'a>(name: &'a str, bare: Option<&'static [&'static str]>) -> Parser<'a
 /// keyword.
 pub(crate) fn quote_skips(name: &str) -> Cow<'_, str> {
     let skip = |w: &[u8]| w.eq_ignore_ascii_case(b"skip");
-    if !name.contains("JSON(") || !name.as_bytes().windows(4).any(skip) {
+    if !name.contains("JSON") || !name.as_bytes().windows(4).any(skip) {
         return name.into();
     }
     let mut quoted = name.to_string();
@@ -980,6 +983,11 @@ pub(crate) fn quote_skips(name: &str) -> Cow<'_, str> {
         quoted.insert(at, '`');
     }
     quoted.into()
+}
+
+/// The type name `name` of a server as the oldest one writes it.
+pub(crate) fn oldest_spelling(name: &str) -> String {
+    spelled(&quote_skips(name), BARE[0].1)
 }
 
 /// The type name `name`, written by a server or `Display`, as one that has
@@ -1786,6 +1794,7 @@ mod tests {
         ] {
             assert_eq!(parse_sent(sent).unwrap().to_string(), want, "{sent}");
         }
+        assert_eq!(quote_skips("JSON (skip UInt8)"), "JSON (`skip` UInt8)");
         // By hand it is the keyword, in any case.
         assert_eq!(parse("JSON(skip a)").unwrap().to_string(), "JSON(SKIP a)");
     }

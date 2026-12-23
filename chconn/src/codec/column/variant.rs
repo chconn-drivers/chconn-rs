@@ -6,7 +6,7 @@
 use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, parse};
+use crate::codec::types::{ChType, oldest_spelling, parse};
 use crate::error::{DecodeError, Error};
 
 /// The discriminator of a NULL row.
@@ -110,7 +110,11 @@ impl Variant {
     /// alone. The member is added at its place by name; the rows of the
     /// members after it keep their values. Returns its index.
     pub(crate) fn push_new(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
-        let d = self.names.partition_point(|n| *n < name);
+        let sorted = self.names.is_sorted();
+        let d = self.names.partition_point(|n| match sorted {
+            true => *n < name,
+            false => oldest_spelling(n) < name,
+        });
         let at = d as u8;
         for x in &mut self.discriminators {
             *x += u8::from(*x != NULL && *x >= at);
@@ -142,11 +146,10 @@ impl Variant {
         self.offsets = offsets;
     }
 
-    /// A Variant of `members` already sorted by name, each `(name, type,
-    /// column)`; for Dynamic, whose shared variant is a member named
+    /// A Variant of `members` already in the server's order, each `(name,
+    /// type, column)`; for Dynamic, whose shared variant is a member named
     /// `SharedVariant` with no type.
     pub(crate) fn from_sorted(members: Vec<(String, Option<ChType>, AnyColumn)>) -> Self {
-        debug_assert!(members.windows(2).all(|w| w[0].0 < w[1].0));
         let mut names = Vec::with_capacity(members.len());
         let mut types = Vec::with_capacity(members.len());
         let mut variants = Vec::with_capacity(members.len());
@@ -171,11 +174,6 @@ impl Variant {
 
     pub(crate) fn names(&self) -> &[String] {
         &self.names
-    }
-
-    /// To write a name in another way; the members keep their order.
-    pub(crate) fn names_mut(&mut self) -> &mut [String] {
-        &mut self.names
     }
 
     /// Each member's type, as [`names`](Self::names); `None` for a
