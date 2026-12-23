@@ -2533,6 +2533,48 @@ async fn json_path_with_value_and_nested_paths_is_an_error() {
     assert!(e.contains("`j`") && e.contains("`a`"), "{e}");
 }
 
+/// The check of typed paths below a Map compares only String keys: no server
+/// has another key type there.
+#[tokio::test]
+async fn json_typed_maps_have_string_keys() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    for (key, ok) in [
+        ("String", true),
+        ("LowCardinality(String)", true),
+        ("FixedString(1)", false),
+        ("LowCardinality(FixedString(1))", false),
+        ("Int64", false),
+        ("Bool", false),
+        ("UUID", false),
+        ("IPv4", false),
+        ("IPv6", false),
+        ("Date", false),
+        ("DateTime", false),
+        ("Enum8('a' = 1)", false),
+        ("Float64", false),
+    ] {
+        for ty in [
+            "Map(K, Int64)",
+            "Array(Map(K, Int64))",
+            "JSON(q Map(K, Int64))",
+        ] {
+            let ty = ty.replace('K', key);
+            let r = conn
+                .query(&format!("CREATE TEMPORARY TABLE t (j JSON(p {ty}))"))
+                .setting("allow_experimental_json_type", 1)
+                .setting("allow_suspicious_low_cardinality_types", 1)
+                .exec()
+                .await;
+            assert_eq!(r.is_ok(), ok, "{ty}: {r:?}");
+            if ok {
+                conn.exec("DROP TEMPORARY TABLE t").await.unwrap();
+            }
+        }
+    }
+}
+
 /// A nested struct and a map at a typed path, against the server's own text of
 /// the row; a type that takes no object is refused by its path.
 #[tokio::test]

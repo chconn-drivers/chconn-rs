@@ -5,7 +5,6 @@
 //! server declared; one it cannot hold fails the row, and every column is
 //! truncated back to its row count.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use serde::Serialize;
@@ -1700,34 +1699,14 @@ fn has_path(v: &Value, path: &[u8]) -> bool {
     };
     match v {
         Value::Object(o) => o.iter().any(|(k, x)| at(k.as_bytes(), x)),
-        Value::Map(m) => m
-            .iter()
-            .any(|(k, x)| key_text(k).is_some_and(|k| at(&k, x))),
+        // A Map in a typed path has String keys: the server has no other.
+        Value::Map(m) => m.iter().any(|(k, x)| match k {
+            Value::String(k) => at(k.as_bytes(), x),
+            Value::Bytes(k) => at(k, x),
+            _ => false,
+        }),
         _ => true,
     }
-}
-
-/// The text of a map's key, for the types that have one in a path.
-fn key_text(k: &Value) -> Option<Cow<'_, [u8]>> {
-    let text = match k {
-        Value::String(s) => return Some(s.as_bytes().into()),
-        Value::Bytes(b) => return Some(b.into()),
-        Value::Bool(x) => x.to_string(),
-        Value::I8(x) => x.to_string(),
-        Value::I16(x) => x.to_string(),
-        Value::I32(x) => x.to_string(),
-        Value::I64(x) => x.to_string(),
-        Value::I128(x) => x.to_string(),
-        Value::I256(x) => x.to_string(),
-        Value::U8(x) => x.to_string(),
-        Value::U16(x) => x.to_string(),
-        Value::U32(x) => x.to_string(),
-        Value::U64(x) => x.to_string(),
-        Value::U128(x) => x.to_string(),
-        Value::U256(x) => x.to_string(),
-        _ => return None,
-    };
-    Some(text.into_bytes().into())
 }
 
 /// The typed paths below `path`. They are sorted, so these are together, but
@@ -2720,35 +2699,28 @@ mod tests {
         }
     }
 
-    /// So is a map whose key is the path in another form than a string.
+    /// So is a map whose key is the path as bytes.
     #[test]
-    fn json_map_keys_at_a_typed_path() {
-        let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
-        for (key, path, good, bad) in [
-            ("String", "a", bytes(b"ab"), bytes(b"a")),
-            ("String", "a", bytes(b"a\xff"), bytes(b"a.x")),
-            ("String", "a.b", bytes(b"\xff"), bytes(b"a")),
-            ("UInt64", "`1`", Value::U64(11), Value::U64(1)),
-            ("Int64", "`-1`", Value::I64(1), Value::I64(-1)),
-            ("Int8", "`-1`", Value::I8(1), Value::I8(-1)),
-            ("UInt128", "`1`", Value::U128(11), Value::U128(1)),
-            (
-                "Int256",
-                "`-1`",
-                Value::I256(1.into()),
-                Value::I256((-1).into()),
-            ),
-            ("Bool", "true", Value::Bool(false), Value::Bool(true)),
-        ] {
-            let ty = format!("JSON(p Map({key}, Int64), p.{path} Int64)");
-            let mut b = Block::new(&[("j", &ty)]);
-            let row = |k| J {
-                j: obj(vec![("p", Value::Map(vec![(k, Value::I64(7))]))]),
-            };
-            b.append(&row(good)).unwrap();
-            let e = b.append(&row(bad)).expect_err(&ty).to_string();
-            assert!(e.contains("typed too"), "{e}");
-            assert_eq!(b.cols[0].len(), 1);
+    fn json_map_byte_keys_at_a_typed_path() {
+        for key in ["String", "LowCardinality(String)"] {
+            for (path, good, bad) in [
+                ("a", &b"ab"[..], &b"a"[..]),
+                ("a", b"a\xff", b"a.x"),
+                ("a.b", b"\xff", b"a"),
+            ] {
+                let ty = format!("JSON(p Map({key}, Int64), p.{path} Int64)");
+                let mut b = Block::new(&[("j", &ty)]);
+                let row = |k: &[u8]| J {
+                    j: obj(vec![(
+                        "p",
+                        Value::Map(vec![(Value::Bytes(k.to_vec()), Value::I64(7))]),
+                    )]),
+                };
+                b.append(&row(good)).unwrap();
+                let e = b.append(&row(bad)).expect_err(&ty).to_string();
+                assert!(e.contains("typed too"), "{e}");
+                assert_eq!(b.cols[0].len(), 1);
+            }
         }
     }
 
