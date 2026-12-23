@@ -770,6 +770,7 @@ async fn shared_types_are_those_of_the_server() {
         "Map(BFloat16, Int8)",
         "Array(Time)",
         "Array(Time64(3))",
+        "Tuple(null Int8)",
     ];
     let mut types: Vec<String> = [
         "DateTime('')",
@@ -806,6 +807,21 @@ async fn shared_types_are_those_of_the_server() {
         "JSON(a Int8, SKIP a.b)",
         "JSON(a Array(Nullable(Array(Int8))))",
         "JSON(a JSON)",
+        "JSON(a BFloat16)",
+        "JSON(a IntervalDay)",
+        "JSON(a Nothing)",
+        "JSON(a Array(IntervalDay))",
+        "JSON(a Tuple(b Int8, c Nothing))",
+        "JSON(a Variant(IntervalDay, String))",
+        "JSON(a LowCardinality(UInt64))",
+        "JSON(a Dynamic, b Point)",
+        "JSON(a Map(String, IntervalDay))",
+        "JSON(a Map(String, Int8))",
+        "JSON(a Map(LowCardinality(String), Int8))",
+        "JSON(a Map(LowCardinality(UInt64), Int8))",
+        "JSON(a Map(FixedString(2), Int8))",
+        "JSON(a Map(Int8, Int8))",
+        "JSON(a JSON(b IntervalDay))",
         "LineString",
         "MultiLineString",
     ]
@@ -850,8 +866,14 @@ async fn shared_types_are_those_of_the_server() {
         .await
         .unwrap();
     for ty in &types {
+        // A JSON the server can name may still have a type it cannot read.
+        let f = if ty.starts_with("JSON") {
+            "toJSONString"
+        } else {
+            "toTypeName"
+        };
         let sql = format!(
-            "SELECT toTypeName(defaultValueOfTypeName('{}'))",
+            "SELECT {f}(defaultValueOfTypeName('{}'))",
             ty.replace('\'', "\\'")
         );
         let known = match with(conn.query(&sql), &exp).select_any().await {

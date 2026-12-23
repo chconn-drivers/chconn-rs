@@ -345,13 +345,17 @@ impl JsonRow<'_> {
     /// fails on every read of a value whose type it does not know. So for a
     /// value bound for the shared data it is also [`Error::Usage`] when no
     /// server has the type (`Array(Nullable(Array(Int8)))`, a Tuple with an
-    /// element name twice), or when [`decode_shared`](super::decode_shared)
-    /// would refuse the value, and [`Error::Unsupported`] when the type has
-    /// no binary encoding (`SimpleAggregateFunction`). Not checked, so for
-    /// the caller to get right: that a time zone exists, that a
-    /// `SKIP REGEXP` compiles and matches no typed path, and that the
-    /// server's version has the type (`Nullable(Tuple(..))` is not in 25.8,
-    /// `BFloat16` not in 24.8).
+    /// element name twice, `JSON(a IntervalDay)`), or when
+    /// [`decode_shared`](super::decode_shared) would refuse the value, and
+    /// [`Error::Unsupported`] when the type has no binary encoding
+    /// (`SimpleAggregateFunction`). Not checked, so for the caller to get
+    /// right: that a time zone exists, that a `SKIP REGEXP` compiles and
+    /// matches no typed path, and that the server's version has the type:
+    /// `BFloat16`, `Time` and `Time64` are not in 24.8, `Nullable(Tuple(..))`
+    /// not in 25.8, a `JSON` of more than 1,000 typed paths not in 26.3 and
+    /// 26.8, a Tuple element named `null` not in 26.8. And 26.3 reads a type
+    /// of more than 1,000 parts, such as a `JSON` of 1,000 typed paths, only
+    /// with a higher `input_format_binary_max_type_complexity`.
     pub fn dynamic(
         &mut self,
         path: &str,

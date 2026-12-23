@@ -4265,6 +4265,17 @@ fn json_refuses_shared_types_the_server_has_not() {
         "JSON(a.b Int8, SKIP a)",
         "JSON(`` Int8)",
         "JSON(SKIP ``)",
+        "JSON(a BFloat16)",
+        "JSON(a IntervalDay)",
+        "JSON(a Nothing)",
+        "JSON(a Array(Nullable(BFloat16)))",
+        "JSON(a Tuple(b Int8, c IntervalDay))",
+        "JSON(a LowCardinality(BFloat16))",
+        "JSON(a Variant(Array(Nothing), String))",
+        "JSON(a Map(String, Nothing))",
+        "JSON(a Map(Int8, Int8))",
+        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
+        "Array(JSON(a JSON(b BFloat16)))",
     ];
     for ty in bad {
         let mut j = json_of("JSON(max_dynamic_paths=0)");

@@ -1088,6 +1088,24 @@ fn refused(t: &ChType) -> Option<&'static str> {
             None
         }
     }
+    /// The server reads a typed path from JSON text, which not every type
+    /// has. A JSON inside is refused for itself.
+    fn no_text(t: &ChType) -> bool {
+        match t {
+            T::BFloat16 | T::Interval(_) | T::Nothing => true,
+            T::Array(i) | T::Nullable(i) | T::LowCardinality(i) => no_text(i),
+            T::Tuple(v) => v.iter().any(|(_, t)| no_text(t)),
+            T::Variant(v) => v.iter().any(no_text),
+            T::Map(k, v) => {
+                let k = match &**k {
+                    T::LowCardinality(i) => i,
+                    k => k,
+                };
+                !matches!(k, T::String) || no_text(v)
+            }
+            _ => false,
+        }
+    }
     let no = |bad: bool, why| bad.then_some(why);
     match t {
         T::DateTime(Some(tz)) | T::DateTime64(_, Some(tz)) => no(!zone(tz), "no such time zone"),
@@ -1145,6 +1163,10 @@ fn refused(t: &ChType) -> Option<&'static str> {
             .or(no(
                 skip.any(|s| paths().any(|n| n.starts_with(s.as_str()))),
                 "a typed path is skipped",
+            ))
+            .or(no(
+                p.typed_paths.iter().any(|(_, t)| no_text(t)),
+                "JSON text cannot hold the type of a typed path",
             ))
         }
         _ => None,
