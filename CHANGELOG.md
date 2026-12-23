@@ -9,6 +9,13 @@
   `Tuple` without names, or with other names, is still read by position, but it is an error when a
   name of both is at another position (`Tuple(b T, x T)` into `struct { a, b }`). Rust tuples are
   always read by position.
+- **Breaking:** a `Tuple` with names is a map to what takes any value: an enum that is `untagged` or
+  has a `tag`, a field with `#[serde(flatten)]`, a `serde_json::Value`. It was a sequence, which a
+  struct in such an enum reads by position. A Rust tuple there no longer reads a `Tuple` with names.
+  A `chconn::Value` still reads any `Tuple` as an `Array`.
+- **Breaking:** a struct for a `Variant` with both a `Map` and a `Tuple` that take it goes to the
+  `Tuple` with its field names; it went to the `Map`. When only a `Tuple` without names takes it as
+  well, it is an error.
 - Values that a server would store and then fail to read are refused when they are pushed: types that
   no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
   (#4, #5).
@@ -24,7 +31,7 @@
   `Nullable::into_parts`, which give the buffers of a column without a copy (#2).
 - A struct can be inserted into a `Tuple`; before, only a Rust tuple could. Its fields go to the
   elements by name, in any order, and other names than the `Tuple`'s are an error. To a `Tuple`
-  without names they go by position.
+  without names they go by position, and a field left out by `skip_serializing_if` is an error.
 - `LowCardinality::push_value` appends a value of any type; `push_bytes` takes only strings (#4).
 
 ### Fixed

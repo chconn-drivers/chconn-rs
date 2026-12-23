@@ -148,6 +148,10 @@ renames), they match by name, in any order. A `Tuple` without names matches by p
 tuples always do. With other names, a `Tuple` is read by position, unless a name of both is then at
 another position, which is an error; an insert of such a struct is always an error.
 
+In an enum that is `untagged` or has a `tag`, and in a field with `#[serde(flatten)]`, serde itself
+takes a `Tuple` with names as a map: a struct there reads it only by name, and a Rust tuple does not
+read it.
+
 ## Queries
 
 Every way of running a query starts from `conn.query(sql)`, which also takes:

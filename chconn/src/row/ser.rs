@@ -581,7 +581,9 @@ impl<'a> Serializer for Cell<'a> {
             })),
             col if captures(col) => Ok(MapSer::Value(Captured::new(col, self.scratch, false))),
             AnyColumn::Tuple(_) => Err(SerError::Value(
-                "a Tuple does not take a map or a struct with `#[serde(flatten)]`".into(),
+                "a Tuple does not take a map or a struct with `#[serde(flatten)]`, nor, in a \
+                 Variant or JSON, one with a skipped field"
+                    .into(),
             )),
             _ => Err(SerError::Mismatch),
         }
@@ -1192,6 +1194,10 @@ impl SerializeStruct for Captured<'_> {
         SerializeStruct::serialize_field(&mut self.map, key, v)
     }
 
+    fn skip_field(&mut self, key: &'static str) -> Result<(), SerError> {
+        self.map.skip_field(key)
+    }
+
     fn end(self) -> Result<(), SerError> {
         write_value(self.col, self.scratch, SerializeStruct::end(self.map)?)
     }
@@ -1238,6 +1244,17 @@ impl SerializeStruct for StructSer<'_> {
                 Ok(())
             }
             StructSer::Value(c) => c.serialize_field(key, v),
+        }
+    }
+
+    /// By position, the fields after it would go to other elements.
+    fn skip_field(&mut self, key: &'static str) -> Result<(), SerError> {
+        match self {
+            StructSer::Tuple { col, .. } if col.names().is_empty() => Err(SerError::Value(
+                format!("field `{key}` skipped, of a struct for a Tuple without names"),
+            )),
+            StructSer::Tuple { .. } => Ok(()),
+            StructSer::Value(c) => c.skip_field(key),
         }
     }
 
@@ -1550,7 +1567,8 @@ impl SerializeTupleStruct for ValueSeq {
     }
 }
 
-/// A map [`Value`] being collected; an object for a struct.
+/// A map [`Value`] being collected; an object for a struct with all its
+/// fields.
 struct ValueMap {
     entries: Vec<(Value, Value)>,
     key: Option<Value>,
@@ -1610,6 +1628,13 @@ impl SerializeStruct for ValueMap {
         Ok(())
     }
 
+    /// A struct that lacks a field is a map, which goes wherever an object
+    /// does but to a `Tuple`: that may take its fields by position.
+    fn skip_field(&mut self, _: &'static str) -> Result<(), SerError> {
+        self.object = false;
+        Ok(())
+    }
+
     fn end(self) -> Result<Value, SerError> {
         SerializeMap::end(self)
     }
@@ -1650,7 +1675,7 @@ fn kept(r: Result<(), Error>, err: Option<SerError>) -> Result<(), SerError> {
 /// A `Variant` row: NULL, or a value of the member whose type is the
 /// value's own ([`fits`] exactly: a `u64` a `UInt64`, 16 bytes a `UUID`;
 /// an error when several members are, as an empty array is of every
-/// `Array` member), else of the member of the type [`infer`] gives it, else
+/// `Array` member, unless one of them alone takes its structs by name), else of the member of the type [`infer`] gives it, else
 /// of the first plain integer member that holds it. No other member takes
 /// it: a `Date`, `Decimal` or `String` member does not take an integer.
 fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(), SerError> {
@@ -1659,17 +1684,22 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
         return Ok(());
     }
     let value = &v;
-    let fitting = |widen: bool| {
+    let fitting = |by: Fit| {
         c.types()
             .iter()
             .enumerate()
-            .filter(move |(_, t)| t.as_ref().is_some_and(|t| fits(value, t, widen)))
+            .filter(move |(_, t)| t.as_ref().is_some_and(|t| fits(value, t, by)))
             .map(|(d, _)| d)
     };
     // A value may be one of several member types as it is (16 bytes a UUID
     // or a FixedString(16), and so in an Array or Tuple): which one is not
     // for this to guess.
-    let exact: Vec<usize> = fitting(false).collect();
+    let mut exact: Vec<usize> = fitting(Fit::Exact).collect();
+    if exact.len() > 1
+        && let [d] = fitting(Fit::Named).collect::<Vec<_>>()[..]
+    {
+        exact = vec![d];
+    }
     if exact.len() > 1 {
         let names: Vec<&str> = exact.iter().map(|&d| c.names()[d].as_str()).collect();
         return Err(SerError::Value(format!(
@@ -1684,7 +1714,7 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
         .and_then(|(ty, x)| Some((c.position(&ty)?, x)))
     {
         (d, x)
-    } else if let Some(d) = fitting(true).next() {
+    } else if let Some(d) = fitting(Fit::Widen).next() {
         (d, v)
     } else {
         return Err(SerError::Mismatch);
@@ -1694,17 +1724,27 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
     kept(r, err)
 }
 
+/// How [`fits`] matches a value to a type.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    Exact,
+    /// As `Exact`, with a struct only a `Tuple` that has its field names.
+    Named,
+    /// An integer also of any plain integer type that holds it.
+    Widen,
+}
+
 /// Whether `v` is a value of type `t` as it is: of the type its serde call
 /// names (a `String` or `LowCardinality(String)` for a string; a `UUID`,
 /// `Int256`, `UInt256` or `FixedString(n)` for bytes of their width), or,
-/// when `widen`, an integer that a plain integer type `t` holds.
-fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
+/// as `by` says.
+fn fits(v: &Value, t: &ChType, by: Fit) -> bool {
     use ChType as T;
     use Value as V;
     match (v, t) {
-        (_, T::LowCardinality(t)) => fits(v, t, widen),
+        (_, T::LowCardinality(t)) => fits(v, t, by),
         (V::Null, T::Nullable(_)) => true,
-        (v, T::Nullable(t)) => fits(v, t, widen),
+        (v, T::Nullable(t)) => fits(v, t, by),
         (V::Bool(_), T::Bool)
         | (V::F32(_), T::Float32)
         | (V::F64(_), T::Float64)
@@ -1714,15 +1754,16 @@ fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
         (V::Bytes(b), T::Uuid) => b.len() == 16,
         (V::Bytes(b), T::Int256 | T::UInt256) => b.len() == 32,
         (V::Bytes(b), T::FixedString(n)) => b.len() == *n,
-        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, widen)),
+        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, by)),
         (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
-            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, widen))
+            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, by))
         }
         // By name, or by position to a Tuple without names.
         (V::Object(o), T::Tuple(ts)) => {
             let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
-            let names: Vec<&str> = ts.iter().map_while(|(n, _)| n.as_deref()).collect();
-            let order = if names.is_empty() && o.len() == ts.len() {
+            let names = ts.iter().map(|(n, _)| n.as_deref());
+            let names: Vec<&str> = names.collect::<Option<_>>().unwrap_or_default();
+            let order = if names.is_empty() && by != Fit::Named && o.len() == ts.len() {
                 (0..o.len()).collect()
             } else if let Some(order) = by_name(&names, &keys) {
                 order
@@ -1730,21 +1771,19 @@ fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
                 return false;
             };
             let mut fields = o.iter().zip(order);
-            fields.all(|((_, x), i)| fits(x, &ts[i].1, widen))
+            fields.all(|((_, x), i)| fits(x, &ts[i].1, by))
         }
-        (V::Map(m), T::Map(kt, vt)) => m
-            .iter()
-            .all(|(k, x)| fits(k, kt, widen) && fits(x, vt, widen)),
-        (V::Object(o), T::Map(kt, vt)) => {
-            fits(&V::String(String::new()), kt, widen) && o.iter().all(|(_, x)| fits(x, vt, widen))
+        (V::Map(m), T::Map(kt, vt)) => m.iter().all(|(k, x)| fits(k, kt, by) && fits(x, vt, by)),
+        (V::Object(o), T::Map(kt, vt)) if by != Fit::Named => {
+            fits(&V::String(String::new()), kt, by) && o.iter().all(|(_, x)| fits(x, vt, by))
         }
-        (v, t) => fits_int(v, t, widen),
+        (v, t) => fits_int(v, t, by),
     }
 }
 
 /// Whether integer `v` is of plain integer type `t` (exactly its width and
-/// sign unless `widen`, then any that holds it).
-fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
+/// sign unless `by` is `Widen`, then any that holds it).
+fn fits_int(v: &Value, t: &ChType, by: Fit) -> bool {
     use ChType as T;
     use Value as V;
     let exact = matches!(
@@ -1760,7 +1799,7 @@ fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
             | (V::U64(_), T::UInt64)
             | (V::U128(_), T::UInt128)
     );
-    if exact || !widen {
+    if exact || by != Fit::Widen {
         return exact;
     }
     // The value, or past `i128` a `u128`.
@@ -3288,6 +3327,188 @@ mod tests {
             e.contains("3 elements (a, b, bee), got invalid length 2"),
             "{e}"
         );
+    }
+
+    /// serde reads the structs of these through its own copy of the value.
+    #[test]
+    fn structs_in_enums_and_flattened_match_tuples_by_name() {
+        use std::collections::BTreeMap;
+        type M<T> = BTreeMap<String, T>;
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        #[serde(untagged)]
+        enum Untagged {
+            New(Ab),
+            Fields { a: i64, c: i64 },
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        #[serde(tag = "t")]
+        enum Tagged {
+            New(Ab),
+            Fields { a: i64, b: i64 },
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "t", content = "c")]
+        enum Adjacent {
+            Fields { a: i64, b: i64 },
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Flat<T> {
+            #[serde(flatten)]
+            rest: T,
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct P<T> {
+            p: T,
+        }
+        const T: &str = "Tuple(b Int64, a Int64)";
+
+        let b = write(T, Untagged::New(AB)).unwrap();
+        assert_eq!(get::<(i64, i64)>(&b), (2, 1));
+        assert_eq!(get::<Untagged>(&b), Untagged::New(AB));
+        let fields = || Untagged::Fields { a: 1, c: 2 };
+        let b = write("Tuple(c Int64, a Int64)", fields()).unwrap();
+        assert_eq!(get::<Untagged>(&b), fields());
+        let b = write(&format!("Array({T})"), vec![Untagged::New(AB)]).unwrap();
+        assert_eq!(get::<Vec<Untagged>>(&b), [Untagged::New(AB)]);
+        let b = write("Tuple(Int64, Int64)", Untagged::New(AB)).unwrap();
+        assert_eq!(get::<Untagged>(&b), Untagged::New(AB));
+
+        for ty in [
+            "Tuple(t String, b Int64, a Int64)",
+            "Tuple(b Int64, a Int64, t LowCardinality(String))",
+            "Tuple(String, Int64, Int64)",
+        ] {
+            for v in [Tagged::New(AB), Tagged::Fields { a: 1, b: 2 }] {
+                assert_eq!(get::<Tagged>(&write(ty, &v).unwrap()), v, "{ty}");
+            }
+        }
+        let b = write(&format!("Tuple(c {T}, t String)"), ((2, 1), "Fields")).unwrap();
+        assert_eq!(get::<Adjacent>(&b), Adjacent::Fields { a: 1, b: 2 });
+
+        let b = write(&format!("JSON(p {T})"), M::from([("p".to_string(), AB)])).unwrap();
+        assert_eq!(get::<Flat<P<Ab>>>(&b).rest.p, AB);
+
+        // As a Dynamic, also in its shared data.
+        for max in ["max_types=8", "max_types=0"] {
+            let mut b = Block::new(&[("f", &format!("Dynamic({max})"))]);
+            let AnyColumn::Dynamic(c) = &mut b.cols[0] else {
+                panic!()
+            };
+            c.push(T, |c| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                for (c, n) in t.columns_mut().iter_mut().zip([2, 1]) {
+                    let AnyColumn::I64(c) = c else { panic!() };
+                    c.push(n);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(get::<Untagged>(&b), Untagged::New(AB), "{max}");
+        }
+    }
+
+    /// What reads a Tuple as a sequence does so with names too, but not from
+    /// serde's copy of it, which is a map then.
+    #[test]
+    fn a_named_tuple_is_a_sequence_to_what_asks_for_one() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(untagged)]
+        enum Untagged {
+            T(i64, i64),
+        }
+        let named = write("Tuple(b Int64, a Int64)", (2, 1)).unwrap();
+        let unnamed = write("Tuple(Int64, Int64)", (2, 1)).unwrap();
+        for b in [&named, &unnamed] {
+            assert_eq!(get::<(i64, i64)>(b), (2, 1));
+            assert_eq!(get::<Vec<i64>>(b), [2, 1]);
+            assert_eq!(
+                get::<Value>(b),
+                Value::Array(vec![Value::I64(2), Value::I64(1)])
+            );
+            let e = read::<std::collections::BTreeMap<String, i64>>(b, 0).unwrap_err();
+            assert!(e.to_string().contains("a Tuple, which a map or"), "{e}");
+        }
+        assert_eq!(get::<Untagged>(&unnamed), Untagged::T(2, 1));
+        assert!(read::<Untagged>(&named, 0).is_err());
+    }
+
+    /// A field left out for its value would shift the ones after it.
+    #[test]
+    fn a_skipped_field_of_a_tuple_without_names_is_refused() {
+        #[derive(Serialize)]
+        struct S {
+            a: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            b: Option<i64>,
+            c: i64,
+        }
+        #[derive(Serialize)]
+        struct P<T> {
+            p: T,
+        }
+        let s = |b| S { a: 1, b, c: 3 };
+        for ty in ["Tuple(Int64, Int64)", "Tuple(Int64, Int64, Int64)"] {
+            let e = write(ty, s(None)).err().unwrap().to_string();
+            assert!(e.contains("field `b` skipped"), "{ty}: {e}");
+            let variant = format!("Variant({ty})");
+            let array = format!("Variant(Array({ty}))");
+            let json = format!("JSON(p {ty})");
+            assert!(write(&variant, s(None)).is_err(), "{variant}");
+            assert!(write(&array, vec![s(None)]).is_err(), "{array}");
+            assert!(write(&json, P { p: s(None) }).is_err(), "{json}");
+            if ty.matches("Int64").count() == 3 {
+                assert_eq!(
+                    get::<(i64, i64, i64)>(&write(ty, s(Some(2))).unwrap()),
+                    (1, 2, 3)
+                );
+                assert_eq!(
+                    get::<(i64, i64, i64)>(&write(&variant, s(Some(2))).unwrap()),
+                    (1, 2, 3)
+                );
+            }
+        }
+        // Where the fields go by name, one less is no matter.
+        type M = std::collections::BTreeMap<String, i64>;
+        let want = M::from([("a".into(), 1), ("c".into(), 3)]);
+        for ty in ["Variant(Map(String, Int64))", "JSON"] {
+            assert_eq!(get::<M>(&write(ty, s(None)).unwrap()), want, "{ty}");
+        }
+    }
+
+    /// Of the members of a Variant that take a struct, the Tuple with its
+    /// names is its own.
+    #[test]
+    fn a_struct_goes_to_the_variants_tuple_with_its_names() {
+        let member = |b: &Block| {
+            let AnyColumn::Variant(v) = &b.cols[0] else {
+                panic!()
+            };
+            v.names()[v.discriminator(0).unwrap() as usize].clone()
+        };
+        const T: &str = "Tuple(b Int64, a Int64)";
+        for other in [
+            "Map(String, Int64)",
+            "Map(String, Int32)",
+            "Tuple(Int64, Int64)",
+        ] {
+            let b = write(&format!("Variant({other}, {T})"), AB).unwrap();
+            assert_eq!((member(&b).as_str(), get::<Ab>(&b)), (T, AB), "{other}");
+            let ty = format!("Variant(Array({other}), Array({T}))");
+            let b = write(&ty, vec![AB]).unwrap();
+            assert_eq!(member(&b), format!("Array({T})"), "{other}");
+        }
+        for other in ["Tuple(x Int64, y Int64)", "Tuple(b Int64)"] {
+            let b = write(&format!("Variant(Map(String, Int64), {other})"), AB).unwrap();
+            assert_eq!(member(&b), "Map(String, Int64)", "{other}");
+        }
+        // Names for some of the elements only are none.
+        for ty in ["Tuple(b Int64, Int64)", "Tuple(Int64, a Int64)"] {
+            assert_eq!(get::<Ab>(&write(ty, AB).unwrap()), AB, "{ty}");
+            let b = write(&format!("Variant({ty})"), AB).unwrap();
+            assert_eq!(get::<Ab>(&b), AB, "{ty}");
+        }
+        let e = write(&format!("Variant({T}, Tuple(a Int64, b Int64))"), AB).err();
+        assert!(e.unwrap().to_string().contains("all take"));
     }
 
     /// Zeros and empty values are values: only a NULL, and an empty object,

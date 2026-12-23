@@ -20,6 +20,10 @@ use fast::BlockRead;
 /// other names is read by position too, unless a name of both is then at
 /// another position, and is not written.
 ///
+/// Within an enum that is `untagged` or has a `tag`, or a field with
+/// `#[serde(flatten)]`, a `Tuple` with names is a map: a struct reads it
+/// only by name, and a Rust tuple does not read it.
+///
 /// `Row` must be derived: its hidden items are not a stable API and may
 /// change in any release, so a hand-written impl can break without notice.
 ///

@@ -232,13 +232,12 @@ impl Cell<'_> {
     }
 }
 
-impl<'de> Deserializer<'de> for Cell<'de> {
-    type Error = DeError;
-
+impl<'de> Cell<'de> {
+    /// The value as it is, a `Tuple` as a sequence.
     #[inline]
-    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+    fn visit<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         let i = self.row;
-        inner_first!(self, v, deserialize_any());
+        inner_first!(self, v, visit());
         match self.col {
             AnyColumn::I8(c) => v.visit_i8(c.values()[i]),
             AnyColumn::U8(c) => v.visit_u8(c.values()[i]),
@@ -278,13 +277,34 @@ impl<'de> Deserializer<'de> for Cell<'de> {
                 col: c.dict(),
                 row: c.key(i),
             }
-            .deserialize_any(v),
+            .visit(v),
             AnyColumn::Array(c) => v.visit_seq(Elems {
                 col: c.inner(),
                 rows: c.range(i),
             }),
             AnyColumn::Json(c) => v.visit_map(Object::new(json_object(c, i)?)),
             AnyColumn::Variant(_) | AnyColumn::Dynamic(_) => unreachable!("read by inner_first"),
+        }
+    }
+}
+
+impl<'de> Deserializer<'de> for Cell<'de> {
+    type Error = DeError;
+
+    /// A `Tuple` with names is a map: serde keeps a copy of what an
+    /// untagged or internally tagged enum, or a flattened field, reads, and
+    /// takes a struct from it by position if it is a sequence.
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+        inner_first!(self, v, deserialize_any());
+        match self.col {
+            AnyColumn::Tuple(c) if !c.names().is_empty() => {
+                let row = self.row;
+                let cells = c.columns().iter().map(|col| Cell { col, row });
+                v.visit_map(MapDeserializer::new(
+                    c.names().iter().map(|n| Name(n)).zip(cells),
+                ))
+            }
+            _ => self.visit(v),
         }
     }
 
@@ -302,7 +322,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
                 row: c.key(self.row),
             }
             .deserialize_bytes(v),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -327,7 +347,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
                 row: c.key(self.row),
             }
             .deserialize_seq(v),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -357,14 +377,14 @@ impl<'de> Deserializer<'de> for Cell<'de> {
                 }
                 .deserialize_tuple(len, v);
             }
-            _ => return self.deserialize_any(v),
+            _ => return self.visit(v),
         };
         if got != len {
             return Err(de::Error::invalid_length(got, &v));
         }
         match self.col {
             AnyColumn::FixedStr(c) => v.visit_seq(Bytes(c.get(self.row).iter())),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -386,7 +406,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
                 de::Unexpected::Other("UInt256"),
                 &v,
             )),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -438,7 +458,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
     fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         inner_first!(self, v, deserialize_option());
         if self.is_nullable() {
-            self.deserialize_any(v)
+            self.visit(v)
         } else {
             v.visit_some(self)
         }
@@ -448,7 +468,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
         inner_first!(self, v, deserialize_bool());
         match self.col {
             AnyColumn::U8(c) | AnyColumn::Bool(c) => v.visit_bool(c.values()[self.row] != 0),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -469,13 +489,13 @@ impl<'de> Deserializer<'de> for Cell<'de> {
         v: V,
     ) -> Result<V::Value, DeError> {
         if name != VALUE_NAME {
-            return self.deserialize_any(v);
+            return self.visit(v);
         }
         inner_first!(self, v, deserialize_newtype_struct(name));
         match self.col {
             AnyColumn::I256(c) => v.visit_enum(Wide(I256_NAME, c.values()[self.row].0)),
             AnyColumn::U256(c) => v.visit_enum(Wide(U256_NAME, c.values()[self.row].0)),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 
@@ -494,13 +514,13 @@ impl<'de> Deserializer<'de> for Cell<'de> {
         let got = match self.col {
             AnyColumn::Tuple(c) => c.columns().len(),
             AnyColumn::Array(c) => c.range(self.row).len(),
-            _ => return self.deserialize_any(v),
+            _ => return self.visit(v),
         };
         if got != fields.len() {
             return Err(struct_length(name, got, fields));
         }
         let AnyColumn::Tuple(c) = self.col else {
-            return self.deserialize_any(v);
+            return self.visit(v);
         };
         let (cols, row) = (c.columns(), self.row);
         match c.order(fields) {
@@ -519,7 +539,7 @@ impl<'de> Deserializer<'de> for Cell<'de> {
     fn deserialize_map<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         inner_first!(self, v, deserialize_map());
         let tuple = matches!(self.col, AnyColumn::Tuple(_));
-        let r = self.deserialize_any(v);
+        let r = self.visit(v);
         if tuple { r.map_err(tuple_as_map) } else { r }
     }
 
@@ -607,7 +627,7 @@ impl<'de> Cell<'de> {
                     Err(_) => v.visit_u128(n),
                 }
             }
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 }
@@ -624,7 +644,7 @@ impl<'de> Cell<'de> {
         }
         match self.col {
             AnyColumn::Bool(c) => v.visit_u8(c.values()[self.row]),
-            _ => self.deserialize_any(v),
+            _ => self.visit(v),
         }
     }
 }
@@ -775,6 +795,25 @@ impl<'de, I: ExactSizeIterator<Item = &'de AnyColumn>> SeqAccess<'de> for Elemen
 
     fn size_hint(&self) -> Option<usize> {
         Some(self.cols.len())
+    }
+}
+
+/// The name of a `Tuple`'s element, borrowed as a map's key.
+struct Name<'a>(&'a str);
+
+impl<'de> IntoDeserializer<'de, DeError> for Name<'de> {
+    type Deserializer = de::value::BorrowedStrDeserializer<'de, DeError>;
+
+    fn into_deserializer(self) -> Self::Deserializer {
+        de::value::BorrowedStrDeserializer::new(self.0)
+    }
+}
+
+impl<'de> IntoDeserializer<'de, DeError> for Cell<'de> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
     }
 }
 
@@ -1158,10 +1197,9 @@ fn sequence(items: Vec<Value>) -> SeqDeserializer<impl Iterator<Item = ValueDe>,
     SeqDeserializer::new(items.into_iter().map(ValueDe))
 }
 
-impl<'de> Deserializer<'de> for ValueDe {
-    type Error = DeError;
-
-    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+impl ValueDe {
+    /// As [`Cell::visit`].
+    fn visit<'de, V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
             Value::Null => v.visit_none(),
             Value::Bool(x) => v.visit_bool(x),
@@ -1194,6 +1232,22 @@ impl<'de> Deserializer<'de> for ValueDe {
             },
         }
     }
+}
+
+impl<'de> Deserializer<'de> for ValueDe {
+    type Error = DeError;
+
+    /// As [`Cell`] reads it: a `Tuple` with names is a map.
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+        match self.0 {
+            Value::Tuple(mut t) => ValueDe(t.pop().expect("one object")).visit(v),
+            x => ValueDe(x).visit(v),
+        }
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+        self.visit(v)
+    }
 
     fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
@@ -1205,7 +1259,7 @@ impl<'de> Deserializer<'de> for ValueDe {
     fn deserialize_bool<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
             Value::U8(x) => v.visit_bool(x != 0),
-            x => ValueDe(x).deserialize_any(v),
+            x => ValueDe(x).visit(v),
         }
     }
 
@@ -1213,7 +1267,7 @@ impl<'de> Deserializer<'de> for ValueDe {
     fn deserialize_u8<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
             Value::Bool(x) => v.visit_u8(x.into()),
-            x => ValueDe(x).deserialize_any(v),
+            x => ValueDe(x).visit(v),
         }
     }
 
@@ -1226,7 +1280,7 @@ impl<'de> Deserializer<'de> for ValueDe {
     fn deserialize_bytes<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
             Value::String(x) => v.visit_byte_buf(x.into_bytes()),
-            x => ValueDe(x).deserialize_any(v),
+            x => ValueDe(x).visit(v),
         }
     }
 
@@ -1246,7 +1300,7 @@ impl<'de> Deserializer<'de> for ValueDe {
                 o.into_iter()
                     .map(|(k, x)| ValueDe(Value::Array(vec![Value::String(k), x]))),
             )),
-            x => ValueDe(x).deserialize_any(v),
+            x => ValueDe(x).visit(v),
         }
     }
 
@@ -1254,7 +1308,7 @@ impl<'de> Deserializer<'de> for ValueDe {
         let (got, x) = match elements(self.0) {
             Ok((items, _)) => (items.len(), Value::Array(items)),
             Err(Value::Bytes(x)) => (x.len(), Value::Bytes(x)),
-            Err(x) => return ValueDe(x).deserialize_any(v),
+            Err(x) => return ValueDe(x).visit(v),
         };
         if got != len {
             return Err(de::Error::invalid_length(got, &v));
@@ -1284,7 +1338,7 @@ impl<'de> Deserializer<'de> for ValueDe {
         match self.0 {
             Value::I256(x) if name == VALUE_NAME => v.visit_enum(Wide(I256_NAME, x.0)),
             Value::U256(x) if name == VALUE_NAME => v.visit_enum(Wide(U256_NAME, x.0)),
-            x => ValueDe(x).deserialize_any(v),
+            x => ValueDe(x).visit(v),
         }
     }
 
@@ -1298,7 +1352,7 @@ impl<'de> Deserializer<'de> for ValueDe {
     ) -> Result<V::Value, DeError> {
         let (mut items, names) = match elements(self.0) {
             Ok(x) => x,
-            Err(x) => return ValueDe(x).deserialize_any(v),
+            Err(x) => return ValueDe(x).visit(v),
         };
         if items.len() != fields.len() {
             return Err(struct_length(name, items.len(), fields));
@@ -1318,7 +1372,7 @@ impl<'de> Deserializer<'de> for ValueDe {
     }
 
     forward_to_deserialize_any! {
-        char str string unit unit_struct map enum identifier ignored_any
+        char str string unit unit_struct enum identifier ignored_any
     }
 }
 
