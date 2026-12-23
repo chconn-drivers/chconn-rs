@@ -758,7 +758,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn enum_body<T: std::str::FromStr>(&mut self) -> Result<Vec<(String, T)>> {
+    /// By value, as the server sorts them: a Variant orders its members by their names.
+    fn enum_body<T: std::str::FromStr + Ord + Copy>(&mut self) -> Result<Vec<(String, T)>> {
         self.expect(b'(')?;
         let mut out = Vec::new();
         if self.eat(b')') {
@@ -769,6 +770,7 @@ impl<'a> Parser<'a> {
             self.expect(b'=')?;
             out.push((name, self.int()?));
             if self.eat(b')') {
+                out.sort_by_key(|&(_, value)| value);
                 return Ok(out);
             }
             self.expect(b',')?;
@@ -1350,6 +1352,16 @@ mod tests {
     fn decimal_aliases_normalize() {
         assert_eq!(parse("Decimal64(4)").unwrap(), ChType::Decimal(18, 4));
         assert_eq!(parse("Decimal256(1)").unwrap(), ChType::Decimal(76, 1));
+    }
+
+    #[test]
+    fn enum_values_are_in_the_server_order() {
+        assert_eq!(
+            parse("Variant(Enum8('a' = 1, 'b' = -2), Enum8('b' = 1, 'a' = -2))")
+                .unwrap()
+                .to_string(),
+            "Variant(Enum8('a' = -2, 'b' = 1), Enum8('b' = -2, 'a' = 1))"
+        );
     }
 
     #[test]

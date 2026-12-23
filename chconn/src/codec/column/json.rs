@@ -9,10 +9,11 @@
 //! the typed paths' prefixes, the dynamic paths' prefixes and the shared
 //! data's. The data follows in the same order.
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
+use super::shared::{SharedWriter, write_type, write_value};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
+use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -21,6 +22,9 @@ const STRING: u64 = 1;
 const V2: u64 = 2;
 const FLATTENED: u64 = 3;
 const V3: u64 = 4;
+
+/// How many types of shared values a column keeps ready.
+const MAX_WRITERS: usize = 32;
 
 /// The value of a path in a row of a [`Json`] column.
 #[derive(Debug, Clone, Copy)]
@@ -54,10 +58,12 @@ impl<'a> From<DynValue<'a>> for JsonValue<'a> {
 ///
 /// Values read from the server are in typed paths, dynamic paths (listed per
 /// block) or shared data. [`push_row`](Self::push_row) adds a dynamic path
-/// for each new path name and puts nothing in the shared data; the first
-/// push after [`clear`](Column::clear) starts the dynamic paths over. A block
-/// may hold more dynamic paths than `max_dynamic_paths`: the server moves
-/// the rest to the shared data as it takes the block.
+/// for each new path name until the block has the type's
+/// `max_dynamic_paths`, or any shared data; the paths first pushed are the
+/// dynamic ones, and any other path goes to each row's shared data, as the
+/// server keeps it.
+/// The first push after [`clear`](Column::clear) starts the dynamic paths
+/// over.
 #[derive(Debug, Clone)]
 pub struct Json {
     params: JsonParams,
@@ -68,6 +74,8 @@ pub struct Json {
     shared: Map<Str, Str>,
     /// The layout reads take, for the dynamic paths of the next block too.
     layout: StrLayout,
+    /// The types of values given for the shared data, by the name given.
+    writers: Vec<(String, SharedWriter)>,
 }
 
 /// A dynamic path and its column.
@@ -77,6 +85,8 @@ struct DynPath {
     name: String,
     /// The path's bytes when they are not UTF-8; written back as they came.
     raw: Option<Vec<u8>>,
+    /// The row whose push added it; 0 for one of the block read.
+    added: usize,
     col: Dynamic,
 }
 
@@ -104,6 +114,7 @@ impl Json {
                 shared
             },
             layout: StrLayout::Inline,
+            writers: Vec::new(),
         })
     }
 
@@ -148,31 +159,33 @@ impl Json {
 
     /// Appends a row: `f` gives the row's values through [`JsonRow`]. Typed
     /// paths it leaves out get their type's default, other paths are
-    /// absent. On error the column is unchanged.
+    /// absent. On error the column is unchanged; a [`JsonRow`] call that
+    /// fails leaves the row as it was before it.
     pub fn push_row(
         &mut self,
         f: impl FnOnce(&mut JsonRow<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // An empty column starts a block: its paths are those pushed from now.
-        if self.is_empty() {
-            self.dynamic.clear();
-        }
+        let old = self.is_empty().then(|| std::mem::take(&mut self.dynamic));
         let rows = self.len();
         let mut row = JsonRow {
             rows,
             typed_seen: vec![false; self.typed.len()],
-            added: Vec::new(),
+            shared: Vec::new(),
             json: self,
+            old,
+            whole: false,
         };
-        let res = f(&mut row);
-        let JsonRow {
-            typed_seen, added, ..
-        } = row;
-        if let Err(e) = res {
-            self.dynamic.retain(|p| !added.contains(&p.name));
-            self.truncate(rows);
-            return Err(e);
+        f(&mut row)?;
+        // The server keeps a row's shared data sorted by path.
+        row.shared.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if let Some(w) = row.shared.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(Error::Usage(format!("JSON path {} is given twice", w[0].0)));
         }
+        row.whole = true;
+        let typed_seen = std::mem::take(&mut row.typed_seen);
+        let shared = std::mem::take(&mut row.shared);
+        drop(row);
         for (c, seen) in self.typed.iter_mut().zip(typed_seen) {
             if !seen {
                 c.push_default();
@@ -183,7 +196,54 @@ impl Json {
                 p.col.push_null();
             }
         }
-        self.shared.push_default();
+        for (path, value) in &shared {
+            self.shared.keys_mut().push(path.as_bytes());
+            self.shared.values_mut().push(value);
+        }
+        self.shared.push_row(shared.len());
+        Ok(())
+    }
+
+    /// The dynamic paths past which a push adds no more: the type's
+    /// `max_dynamic_paths`. A block read may have more, which stay.
+    fn max_paths(&self) -> usize {
+        self.params
+            .max_dynamic_paths
+            .unwrap_or(DEFAULT_DYNAMIC_PATHS)
+            .min(MAX_DYNAMIC_PATHS) as usize
+    }
+
+    /// Writes row `i` in binary (RowBinary) encoding: the number of paths,
+    /// then each path and its value; a typed path's value in its type, any
+    /// other as a binary type and a value of it. The server's order: typed
+    /// paths, dynamic paths that are not NULL, then the shared data.
+    pub(crate) fn write_binary(&self, i: usize, w: &mut Vec<u8>) -> Result<(), Error> {
+        let set: Vec<&DynPath> = self
+            .dynamic
+            .iter()
+            .filter(|p| !matches!(p.col.get(i), DynValue::Null))
+            .collect();
+        let shared = self.shared.range(i);
+        put_uvarint(w, (self.typed.len() + set.len() + shared.len()) as u64);
+        for ((path, ty), col) in self.params.typed_paths.iter().zip(&self.typed) {
+            put_string(w, path.as_bytes());
+            write_value(ty, col, i, w)?;
+        }
+        for p in set {
+            put_string(w, p.bytes());
+            match p.col.get(i) {
+                DynValue::Typed { ty, col, row } => {
+                    write_type(ty, w)?;
+                    write_value(ty, col, row, w)?;
+                }
+                DynValue::Shared(b) => w.extend_from_slice(b),
+                DynValue::Null => unreachable!("NULL paths are left out"),
+            }
+        }
+        for j in shared {
+            put_string(w, self.shared.keys().get(j));
+            w.extend_from_slice(self.shared.values().get(j));
+        }
         Ok(())
     }
 
@@ -218,8 +278,25 @@ pub struct JsonRow<'a> {
     json: &'a mut Json,
     rows: usize,
     typed_seen: Vec<bool>,
-    /// The dynamic paths this row added.
-    added: Vec<String>,
+    /// The row's paths past the dynamic ones, each with its binary type
+    /// and value.
+    shared: Vec<(String, Vec<u8>)>,
+    /// The dynamic paths of the block before, when this row starts one.
+    old: Option<Vec<DynPath>>,
+    /// Whether the column keeps the row.
+    whole: bool,
+}
+
+/// Rolls back a row that failed, or whose push panicked.
+impl Drop for JsonRow<'_> {
+    fn drop(&mut self) {
+        if !self.whole {
+            self.json.truncate(self.rows);
+            if let Some(old) = self.old.take() {
+                self.json.dynamic = old;
+            }
+        }
+    }
 }
 
 impl JsonRow<'_> {
@@ -248,25 +325,47 @@ impl JsonRow<'_> {
         if self.typed_seen[k] {
             return Err(Error::Usage(format!("JSON path {path} is given twice")));
         }
-        let col = &mut self.json.typed[k];
-        f(col)?;
-        if col.len() != self.rows + 1 {
+        let rows = self.rows;
+        let value = Rollback {
+            col: &mut self.json.typed[k],
+            rows,
+        };
+        f(value.col)?;
+        let n = value.col.len();
+        if n != rows + 1 {
             return Err(Error::Usage(format!(
-                "a JSON row must push 1 value to path {path}; it went from {} to {}",
-                self.rows,
-                col.len()
+                "a JSON row must push 1 value to path {path}; it went from {rows} to {n}"
             )));
         }
+        std::mem::forget(value);
         self.typed_seen[k] = true;
         Ok(())
     }
 
     /// Sets dynamic path `path` to a value of type `type_name`, as
-    /// [`Dynamic::push`] does.
+    /// [`Dynamic::push`] does. A path new to a block that already has
+    /// `max_dynamic_paths` dynamic paths, or shared data, goes to the row's
+    /// shared data.
     ///
-    /// [`Error::Usage`] when `path` is a typed path or is given twice, when
-    /// a new path would be one more than the 10000 a block can list, or as
-    /// `Dynamic::push`.
+    /// [`Error::Usage`] when `path` is a typed path or is given twice (for a
+    /// path of the shared data, from [`Json::push_row`] once the row is
+    /// whole), or as `Dynamic::push`.
+    ///
+    /// The server takes shared data without a look at its types, and then
+    /// fails on every read of a value whose type it does not know. So for a
+    /// value bound for the shared data it is also [`Error::Usage`] when no
+    /// server has the type (`Array(Nullable(Array(Int8)))`, a Tuple with an
+    /// element name twice, `JSON(a IntervalDay)`), or when
+    /// [`decode_shared`](super::decode_shared) would refuse the value, and
+    /// [`Error::Unsupported`] when the type has no binary encoding
+    /// (`SimpleAggregateFunction`). Not checked, so for the caller to get
+    /// right: that a time zone exists, that a `SKIP REGEXP` compiles and
+    /// matches no typed path, and that the server's version has the type:
+    /// `BFloat16`, `Time` and `Time64` are not in 24.8, `Nullable(Tuple(..))`
+    /// not in 25.8, a `JSON` of more than 1,000 typed paths not in 26.3 and
+    /// 26.8, a Tuple element named `null` not in 26.8. And 26.3 reads a type
+    /// of more than 1,000 parts, such as a `JSON` of 1,000 typed paths, only
+    /// with a higher `input_format_binary_max_type_complexity`.
     pub fn dynamic(
         &mut self,
         path: &str,
@@ -284,29 +383,58 @@ impl JsonRow<'_> {
                 return Err(Error::Usage(format!("JSON path {path} is given twice")));
             }
             Ok(k) => k,
+            // The rows the column has may hold the path in their shared data.
+            Err(_)
+                if self.json.dynamic.len() >= self.json.max_paths()
+                    || !self.json.shared.keys().is_empty() =>
+            {
+                return self.shared(path, type_name, f);
+            }
             Err(k) => {
-                if self.json.dynamic.len() >= MAX_DYNAMIC_PATHS as usize {
-                    return Err(Error::Usage(format!(
-                        "a JSON block holds at most {MAX_DYNAMIC_PATHS} dynamic paths; \
-                         {path} would be one more"
-                    )));
-                }
                 let mut d = Dynamic::new(self.json.params.max_dynamic_types);
                 d.set_layout(self.json.layout);
                 (0..self.rows).for_each(|_| d.push_null());
+                d.push(type_name, f)?;
                 self.json.dynamic.insert(
                     k,
                     DynPath {
                         name: path.into(),
                         raw: None,
+                        added: self.rows,
                         col: d,
                     },
                 );
-                self.added.push(path.into());
-                k
+                return Ok(());
             }
         };
         self.json.dynamic[k].col.push(type_name, f)
+    }
+
+    /// Puts `path` in the row's shared data: the value `f` pushes, as a
+    /// binary type and a value of it.
+    fn shared(
+        &mut self,
+        path: &str,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let writers = &mut self.json.writers;
+        let k = match writers.iter().position(|(n, _)| n == type_name) {
+            Some(k) => k,
+            None => {
+                let w = SharedWriter::new(type_name)?;
+                if writers.len() == MAX_WRITERS {
+                    writers.clear();
+                }
+                writers.push((type_name.into(), w));
+                writers.len() - 1
+            }
+        };
+        let value = writers[k].1.write(f).inspect_err(|_| {
+            writers.remove(k);
+        })?;
+        self.shared.push((path.into(), value));
+        Ok(())
     }
 }
 
@@ -386,6 +514,7 @@ impl Column for Json {
             dynamic.push(DynPath {
                 raw: (name.as_bytes() != bytes).then(|| bytes.to_vec()),
                 name: name.into_owned(),
+                added: 0,
                 col,
             });
         }
@@ -471,6 +600,7 @@ impl Column for Json {
             c.take_rows(pick, budget)?;
         }
         for p in &mut self.dynamic {
+            p.added = 0;
             p.col.take_rows(pick, budget)?;
         }
         self.shared.take_rows(pick, budget)
@@ -483,17 +613,18 @@ impl Column for Json {
         self.shared.clear();
     }
 
+    // The typed paths even when no row is dropped: one may hold part of a
+    // value. A Dynamic rolls its own back.
     fn truncate(&mut self, rows: usize) {
-        for c in &mut self.typed {
-            if c.len() > rows {
-                c.truncate(rows);
+        let rows = rows.min(self.len());
+        self.typed.iter_mut().for_each(|c| c.truncate(rows));
+        self.dynamic.retain_mut(|p| {
+            if p.col.len() <= rows {
+                return true;
             }
-        }
-        for p in &mut self.dynamic {
-            if p.col.len() > rows {
-                p.col.truncate(rows);
-            }
-        }
+            p.col.truncate(rows);
+            p.added < rows
+        });
         self.shared.truncate(rows);
     }
 

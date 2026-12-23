@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use foldhash::fast::RandomState;
 
-use super::kinds::{Budget, Pick};
+use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, Str, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::codec::write::put_u64;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 
 const KEYS_VERSION: u64 = 1;
 const NEED_GLOBAL_DICTIONARY: u64 = 1 << 8;
@@ -29,6 +29,9 @@ pub struct LowCardinality<C: Column> {
     index_valid: bool,
     /// Dictionary key of the default value pushed by `push_default`, if any.
     default_key: Option<u32>,
+    /// The rows that added the last `added.len()` dictionary entries, which
+    /// `truncate` drops with them.
+    added: Vec<usize>,
 }
 
 impl<C: Column> LowCardinality<C> {
@@ -41,10 +44,12 @@ impl<C: Column> LowCardinality<C> {
             index: HashMap::default(),
             index_valid: false,
             default_key: None,
+            added: Vec::new(),
         }
     }
 
-    /// The distinct values.
+    /// The dictionary: distinct values, except those
+    /// [`push_value`](LowCardinality::push_value) added, one per row.
     pub fn dict(&self) -> &C {
         &self.dict
     }
@@ -67,6 +72,19 @@ impl<C: Column> LowCardinality<C> {
         }
         self.push_default();
         true
+    }
+
+    /// Records the last dictionary entry as added by the row being pushed,
+    /// and returns its key. A valid index stays valid.
+    fn add_last(&mut self) -> u32 {
+        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        if self.index_valid
+            && let Some(v) = self.dict.dict_bytes(k as usize)
+        {
+            self.index.entry(v.to_vec()).or_insert(k);
+        }
+        self.added.push(self.keys.len());
+        k
     }
 
     /// The dictionary and the keys, for the row read to swap out a block's
@@ -98,6 +116,7 @@ impl LowCardinality<Str> {
         let k = u32::try_from(self.dict.len()).expect("dictionary exceeds u32 keys");
         self.dict.push(v);
         self.index.insert(v.to_vec(), k);
+        self.added.push(self.keys.len());
         self.keys.push(k);
     }
 }
@@ -158,8 +177,60 @@ impl LowCardinality<AnyColumn> {
         }
         let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
         self.index.insert(v.to_vec(), k);
+        self.added.push(self.keys.len());
         self.keys.push(k);
         true
+    }
+}
+
+impl LowCardinality<AnyColumn> {
+    /// Appends a row whose value `f` pushes, as exactly one value, to the
+    /// dictionary, of any type: for a `Nullable` dictionary, to its inner
+    /// column. Each row so pushed adds a dictionary entry; [`push_bytes`]
+    /// adds a `String` once. On an error nothing is appended.
+    ///
+    /// [`push_bytes`]: Self::push_bytes
+    pub fn push_value(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let before = self.dict.len();
+        let dict = Rollback {
+            col: &mut self.dict,
+            rows: before,
+        };
+        match &mut *dict.col {
+            AnyColumn::Nullable(n) => {
+                // Key 0 of a Nullable dictionary is NULL.
+                if n.is_empty() {
+                    n.push_null();
+                }
+                let inner = n.inner().len();
+                n.try_push_with(|c| {
+                    f(c)?;
+                    if c.len() == inner + 1 {
+                        Ok(())
+                    } else {
+                        Err(Error::Usage(
+                            "push_value must push exactly one value".into(),
+                        ))
+                    }
+                })
+            }
+            d => f(d).and_then(|()| {
+                if d.len() == before + 1 {
+                    Ok(())
+                } else {
+                    Err(Error::Usage(
+                        "push_value must push exactly one value".into(),
+                    ))
+                }
+            }),
+        }?;
+        std::mem::forget(dict);
+        let k = self.add_last();
+        self.keys.push(k);
+        Ok(())
     }
 }
 
@@ -183,6 +254,7 @@ impl<C: Column> LowCardinality<C> {
     ) -> Result<(), DecodeError> {
         self.index_valid = false;
         self.default_key = None;
+        self.added.clear();
         if rows == 0 {
             self.keys.clear();
             self.dict.clear();
@@ -337,6 +409,7 @@ impl<C: Column> Column for LowCardinality<C> {
     fn take_rows(&mut self, pick: &Pick<'_>, budget: &mut Budget) -> Result<(), DecodeError> {
         budget.charge(pick.len().saturating_mul(size_of::<u32>()))?;
         self.keys = pick.gather(&self.keys);
+        self.added.clear();
         Ok(())
     }
 
@@ -355,8 +428,7 @@ impl<C: Column> Column for LowCardinality<C> {
             Some(k) => k,
             None => {
                 self.dict.push_default();
-                self.index_valid = false;
-                let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+                let k = self.add_last();
                 self.default_key = Some(k);
                 k
             }
@@ -374,6 +446,7 @@ impl<C: Column> Column for LowCardinality<C> {
         self.index.clear();
         self.index_valid = false;
         self.default_key = None;
+        self.added.clear();
     }
 
     fn clear_for_more(&mut self) {
@@ -381,9 +454,30 @@ impl<C: Column> Column for LowCardinality<C> {
         self.clear();
     }
 
-    // Only the keys: a dictionary entry the dropped rows added stays, unused,
-    // and still matches the index.
+    // With the dictionary entries the dropped rows added.
     fn truncate(&mut self, rows: usize) {
+        if rows >= self.keys.len() {
+            return;
+        }
+        let mut end = self.dict.len();
+        while self.added.pop_if(|row| *row >= rows).is_some() {
+            end -= 1;
+            // A value pushed twice is indexed by its first entry.
+            if self.index_valid
+                && let Some(v) = self.dict.dict_bytes(end)
+                && self.index.get(v) == Some(&(end as u32))
+            {
+                self.index.remove(v);
+            }
+        }
+        if rows == 0 {
+            self.clear();
+            return;
+        }
+        if end < self.dict.len() {
+            self.dict.truncate(end);
+            self.default_key = self.default_key.filter(|&k| (k as usize) < end);
+        }
         self.keys.truncate(rows);
     }
 

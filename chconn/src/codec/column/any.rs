@@ -186,6 +186,10 @@ impl Column for AnyColumn {
         each!(self, c => c.write_dict(w))
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        each!(self, c => c.dict_bytes(k))
+    }
+
     fn is_nullable(&self) -> bool {
         each!(self, c => c.is_nullable())
     }

@@ -1903,20 +1903,25 @@ pub(crate) fn append_row<T: ?Sized + Serialize>(
     scratch: &mut Vec<u8>,
     rows: usize,
 ) -> Result<(), Error> {
+    /// Truncates the columns when dropped, also when the row panics.
+    struct Rollback<'a>(&'a mut [AnyColumn], usize);
+    impl Drop for Rollback<'_> {
+        fn drop(&mut self) {
+            self.0.iter_mut().for_each(|c| c.truncate(self.1));
+        }
+    }
     let mut pos = 0;
-    let r = row.serialize(RowSer {
-        cols,
+    let cols = Rollback(cols, rows);
+    row.serialize(RowSer {
+        cols: &mut *cols.0,
         map,
         schema,
         scratch,
         pos: &mut pos,
-    });
-    r.map_err(|e| {
-        for c in cols.iter_mut() {
-            c.truncate(rows);
-        }
-        e.into_error(pos, map, schema)
     })
+    .map_err(|e| e.into_error(pos, map, schema))?;
+    std::mem::forget(cols);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2299,6 +2304,37 @@ mod tests {
         assert_eq!(b.cols[0].len(), 1);
     }
 
+    /// A row whose `Serialize` panics leaves nothing, as one that fails.
+    #[test]
+    fn a_row_that_panics_is_rolled_back() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        struct Panics;
+        impl Serialize for Panics {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("refused")
+            }
+        }
+        #[derive(Serialize)]
+        struct R<T> {
+            s: &'static str,
+            a: (u32, T),
+        }
+        let cols = [("s", "String"), ("a", "Array(UInt32)")];
+        let (mut got, mut want) = (Block::new(&cols), Block::new(&cols));
+        for b in [&mut got, &mut want] {
+            b.append(&R { s: "x", a: (1, 2) }).unwrap();
+        }
+        let bad = R {
+            s: "bad",
+            a: (66, Panics),
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| got.append(&bad))).is_err());
+        for b in [&mut got, &mut want] {
+            b.append(&R { s: "y", a: (3, 4) }).unwrap();
+        }
+        assert_eq!(got.encoded(), want.encoded());
+    }
+
     #[test]
     fn truncate_drops_nested_rows() {
         let mut got = Block::new(&NESTED);
@@ -2579,6 +2615,54 @@ mod tests {
             matches!(&e, Error::Schema { column, .. } if column == "j"),
             "{e:?}"
         );
+    }
+
+    /// Paths past `max_dynamic_paths` go to the shared data and read back,
+    /// in a JSON and in an Array of JSON.
+    #[test]
+    fn json_rows_past_max_dynamic_paths() {
+        #[derive(Serialize)]
+        struct R {
+            j: Value,
+            a: Vec<Value>,
+        }
+        let mut b = Block::new(&[
+            ("j", "JSON(max_dynamic_paths=1)"),
+            ("a", "Array(JSON(max_dynamic_paths=0))"),
+        ]);
+        let row = obj(vec![
+            (
+                "a",
+                obj(vec![("b", Value::U8(1)), ("c", Value::String("x".into()))]),
+            ),
+            ("d", Value::Array(vec![Value::I64(-1), Value::I64(2)])),
+        ]);
+        let other = obj(vec![("e", Value::Bool(true))]);
+        b.append(&R {
+            j: row.clone(),
+            a: vec![row, other.clone()],
+        })
+        .unwrap();
+        b.append(&R {
+            j: other.clone(),
+            a: vec![],
+        })
+        .unwrap();
+        let AnyColumn::Json(j) = &b.cols[0] else {
+            panic!()
+        };
+        assert_eq!(j.paths().count(), 1);
+        assert_eq!(j.shared(0).count(), 2);
+        let want = serde_json::json!({"a": {"b": 1, "c": "x"}, "d": [-1, 2]});
+        fn cell<T: for<'a> serde::Deserialize<'a>>(b: &Block, c: usize, row: usize) -> T {
+            crate::row::fast::cell(&b.cols[c], row, "j").unwrap()
+        }
+        let got: serde_json::Value = cell(&b, 0, 0);
+        assert_eq!(got, want);
+        let got: serde_json::Value = cell(&b, 0, 1);
+        assert_eq!(got, serde_json::json!({"e": true}));
+        let got: Vec<serde_json::Value> = cell(&b, 1, 0);
+        assert_eq!(got, [want, serde_json::json!({"e": true})]);
     }
 
     #[test]

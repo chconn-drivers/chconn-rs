@@ -636,6 +636,10 @@ impl Column for Str {
         }
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        Some(self.get(k))
+    }
+
     /// Keeps the form, empty.
     fn clear(&mut self) {
         if let Wire::Masked(s, prefixes) = &mut self.data {

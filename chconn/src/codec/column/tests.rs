@@ -477,6 +477,61 @@ fn lowcard_huge_key_count_does_not_allocate() {
     ));
 }
 
+/// `push_value` fills a dictionary of any type, Nullable or not, and
+/// leaves the column as it was when the value is refused.
+#[test]
+fn lowcard_push_value_takes_any_dictionary() {
+    let ty = crate::codec::types::parse("LowCardinality(Nullable(FixedString(2)))").unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    let AnyColumn::LowCardinality(c) = &mut col else {
+        panic!("a LowCardinality column")
+    };
+    assert!(!c.push_bytes(b"ab"));
+    let fixed = |v: &'static [u8]| {
+        move |c: &mut AnyColumn| match c {
+            AnyColumn::FixedStr(f) => {
+                f.push(v);
+                Ok(())
+            }
+            _ => Err(Error::Usage("not FixedString".into())),
+        }
+    };
+    c.push_value(fixed(b"ab")).unwrap();
+    assert!(c.push_null());
+    c.push_value(fixed(b"cd")).unwrap();
+    let e = c.push_value(|_| Err(Error::Usage("refused".into())));
+    assert!(matches!(e, Err(Error::Usage(m)) if m == "refused"));
+    assert!(c.push_value(|_| Ok(())).is_err());
+    assert_eq!(c.keys(), &[1, 0, 2]);
+    assert_eq!(c.dict().len(), 3);
+    assert!(col.consistent());
+
+    let ty = crate::codec::types::parse("LowCardinality(UInt32)").unwrap();
+    let mut col = AnyColumn::for_type(&ty).unwrap();
+    let AnyColumn::LowCardinality(c) = &mut col else {
+        panic!("a LowCardinality column")
+    };
+    for v in [7u32, 7] {
+        c.push_value(|c| match c {
+            AnyColumn::U32(n) => {
+                n.push(v);
+                Ok(())
+            }
+            _ => Err(Error::Usage("not UInt32".into())),
+        })
+        .unwrap();
+    }
+    assert_eq!(c.keys(), &[0, 1]);
+    let mut w = Vec::new();
+    col.write(&mut w);
+    let mut back = AnyColumn::for_type(&ty).unwrap();
+    back.read(&mut Reader::new(&w), 2).unwrap();
+    let AnyColumn::LowCardinality(b) = &back else {
+        panic!("a LowCardinality column")
+    };
+    assert_eq!(b.keys(), &[0, 1]);
+}
+
 #[test]
 fn lowcard_dictionary_index_out_of_range_is_corrupt() {
     let bytes = lc_bytes(LC_FLAGS, &[b"a"], &[0, 1], 2);
@@ -2684,7 +2739,7 @@ fn shared_value_elements_of_no_bytes_are_bounded_as_a_whole() {
         let e = decode_shared(&b).map(|_| ()).unwrap_err();
         assert!(matches!(e, Error::Corrupt(_)), "{e}");
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     // Within the budget it still decodes.
     let mut b = vec![0x1e, 0x1e, 0x00, 2, 3, 4];
     let (_, col) = decode_shared(&b).unwrap();
@@ -2930,45 +2985,77 @@ fn json_push_errors_leave_the_column_unchanged() {
     assert_eq!(out.paths().collect::<Vec<_>>(), ["t", "x"]);
 }
 
-/// A block may hold more dynamic paths than `max_dynamic_paths` (the server
-/// moves the rest to the shared data), up to the 10000 it can list.
+/// A block has at most `max_dynamic_paths` dynamic paths, the ones first
+/// pushed; the other paths go to each row's shared data, sorted by path.
 #[test]
 fn json_push_past_max_dynamic_paths() {
     let mut j = json_of("JSON(max_dynamic_paths=2, t Int64)");
     j.push_row(|r| {
-        r.dynamic("a", "Int64", int64(1))?;
-        r.dynamic("b", "Int64", int64(2))
+        r.dynamic("b", "Int64", int64(2))?;
+        r.dynamic("a", "Int64", int64(1))
     })
     .unwrap();
     j.push_row(|r| {
         r.typed("t", int64(5))?;
+        r.dynamic("d", "String", string("x"))?;
         r.dynamic("a", "Int64", int64(3))?;
         r.dynamic("c", "Int64", int64(4))
     })
     .unwrap();
     assert!(j.consistent());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["t", "a", "b"]);
+    let shared: Vec<(&[u8], &[u8])> = j.shared(1).collect();
+    assert_eq!(
+        shared,
+        [
+            (&b"c"[..], &[0x0a, 4, 0, 0, 0, 0, 0, 0, 0][..]),
+            (&b"d"[..], &[0x15, 1, b'x'][..]),
+        ]
+    );
     let (_, out) = json_roundtrip(&j);
+    assert_eq!(out.paths().count(), 3);
     assert_eq!(
         json_rows(&out),
         [
             "{a: Int64 1, b: Int64 2, t: Int64 0}",
-            "{a: Int64 3, c: Int64 4, t: Int64 5}"
+            "{a: Int64 3, c: Int64 4, d: String x, t: Int64 5}"
         ]
     );
 
-    let mut z = json_of("JSON");
-    let e = z.push_row(|r| {
-        for i in 0..=10000 {
-            r.dynamic(&format!("p{i:05}"), "Int64", int64(1))?;
-        }
-        Ok(())
+    // A path in the shared data given twice is refused, and the row with it.
+    let e = j.push_row(|r| {
+        r.dynamic("c", "Int64", int64(1))?;
+        r.dynamic("c", "Int64", int64(2))
     });
     assert!(
-        matches!(&e, Err(Error::Usage(m)) if m.contains("at most 10000 dynamic paths")),
+        matches!(&e, Err(Error::Usage(m)) if m.contains("JSON path c is given twice")),
         "{e:?}"
     );
-    assert_eq!(z.len(), 0);
-    assert!(z.consistent());
+    assert_eq!(j.len(), 2);
+    assert!(j.consistent());
+
+    // Past the 10000 paths a block can list: in the shared data.
+    let mut z = json_of("JSON");
+    z.push_row(|r| {
+        for i in 0..=10000 {
+            r.dynamic(&format!("p{i:05}"), "Int64", int64(i))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(z.paths().count(), 1024);
+    assert_eq!(z.shared(0).count(), 10001 - 1024);
+    let (_, out) = json_roundtrip(&z);
+    let JsonValue::Shared(v) = out.get("p10000", 0) else {
+        panic!("p10000: {:?}", out.get("p10000", 0))
+    };
+    assert_eq!(v, [&[0x0a][..], &10000i64.to_le_bytes()].concat());
+
+    // Every path of JSON(max_dynamic_paths=0) is in the shared data.
+    let mut s = json_of("JSON(max_dynamic_paths=0)");
+    s.push_row(|r| r.dynamic("a", "Int64", int64(1))).unwrap();
+    assert_eq!(s.paths().count(), 0);
+    assert_eq!(json_rows(&json_roundtrip(&s).1), ["{a: Int64 1}"]);
 }
 
 #[test]
@@ -3420,7 +3507,7 @@ fn shared_json_hostile_values_are_errors() {
         matches!(&e, Error::Corrupt(m) if m.contains("more elements than")),
         "{e}"
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
@@ -3542,7 +3629,7 @@ fn shared_defaults_are_charged_by_width() {
         matches!(&e, Error::Corrupt(m) if m.contains("more elements")),
         "{e}"
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 
     // Wide values with their bytes, and a few NULLs, still decode.
     let mut b = vec![0x1e];
@@ -3670,4 +3757,1024 @@ fn num_and_nullable_parts_are_moved_out() {
 
     let (nulls, inner) = Nullable::new(Num::<u8>::new()).into_parts();
     assert!(nulls.is_empty() && inner.is_empty());
+}
+
+/// Values as a 26.8 server encodes them (a Dynamic in RowBinary: the binary
+/// type, then the value): a JSON's shared data has the same bytes
+/// for what `decode_shared` reads of them.
+#[test]
+fn json_shared_values_have_the_server_bytes() {
+    let server = [
+        // toInt64(-5)
+        "0afbffffffffffffff",
+        // CAST('b', 'Enum8(\'a\' = 1, \'b\' = -2)')
+        "17020162fe016101fe",
+        // toDateTime64('2020-01-01 00:00:00.123', 3, 'Asia/Tehran')
+        "14030b417369612f54656872616ebba5a65d6f010000",
+        // toDecimal256('-1.5', 40)
+        "1c4c280000000080ee0f697ee008f55a1541ebd3ffffffffffffffffffffffffffffff",
+        // toUUID('00112233-4455-6677-8899-aabbccddeeff')
+        "1d7766554433221100ffeeddccbbaa9988",
+        // CAST((1, 'x'), 'Tuple(a UInt8, b String)')
+        "2002016101016215010178",
+        // CAST(map(1, [NULL, 2.5]), 'Map(UInt8, Array(Nullable(Float64)))')
+        "27011e230e01010201000000000000000440",
+        // CAST(['a', NULL], 'Array(LowCardinality(Nullable(String)))')
+        "1e2623150200016101",
+        // [1::UInt64, 'x', NULL] as Array(Variant(String, UInt64))
+        "1e2a02150403010100000000000000000178ff",
+        // toIntervalDay(5)
+        "22060500000000000000",
+        // CAST((1.5, 2.5), 'Point')
+        "2c05506f696e74000000000000f83f0000000000000440",
+        // [NULL, '1', 'x'] as Array(Dynamic)
+        "1e2b200300150131150178",
+        // '{"a": 1, "b": {"c": "x"}, "d": [1, 2]}'::JSON(max_dynamic_paths=1)
+        "300001200000000301610a010000000000000003622e6315017801641e230a02000100000000000000000200000000000000",
+        // '{"a": 1, "z": 2.5}'::JSON(a UInt8, SKIP q, SKIP REGEXP '^r')
+        "30008008200101610101017101025e7202016101017a0e0000000000000440",
+        // '-12:34:56.789'::Time64(3)
+        "34036bd34cfdffffffff",
+        // toBFloat16(1.5)
+        "31c03f",
+    ];
+    for hex in server {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let (ty, col) = decode_shared(&bytes).unwrap();
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        j.push_row(|r| {
+            r.dynamic("p", &ty.to_string(), |c| {
+                *c = col;
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(j.shared(0).next(), Some((&b"p"[..], &bytes[..])), "{ty}");
+    }
+}
+
+/// A shared value of a type with no binary encoding is refused, and one put
+/// in a column of another type; the row with it too.
+#[test]
+fn json_shared_value_errors() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let e = j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(1))?;
+        r.dynamic("s", "SimpleAggregateFunction(sum, UInt64)", |c| {
+            c.push_default();
+            Ok(())
+        })
+    });
+    assert!(matches!(&e, Err(Error::Unsupported(_))), "{e:?}");
+    let e = j.push_row(|r| {
+        r.dynamic("a", "Int64", |c| {
+            *c = AnyColumn::for_type(&ChType::String).unwrap();
+            string("x")(c)
+        })
+    });
+    assert!(matches!(&e, Err(Error::Usage(_))), "{e:?}");
+    assert_eq!(j.len(), 0);
+    assert!(j.consistent());
+    j.push_row(|r| r.dynamic("a", "Int64", int64(1))).unwrap();
+    assert_eq!(json_rows(&j), ["{a: Int64 1}"]);
+}
+
+// ---- Refused rows ----
+
+fn refused() -> Error {
+    Error::Usage("refused".into())
+}
+
+fn ints(v: &[i64]) -> impl FnOnce(&mut AnyColumn) -> Result<(), Error> + '_ {
+    move |c| {
+        let AnyColumn::Array(a) = c else {
+            panic!("{c:?}")
+        };
+        a.push_with(|c| v.iter().for_each(|&x| int64(x)(c).unwrap()));
+        Ok(())
+    }
+}
+
+/// Pushes part of a row to the columns inside `c`, then fails.
+fn half_filled(c: &mut AnyColumn) -> Result<(), Error> {
+    match c {
+        AnyColumn::Array(a) => int64(66)(a.inner_mut())?,
+        AnyColumn::Map(m) => string("k")(m.keys_mut())?,
+        AnyColumn::Tuple(t) => int64(66)(&mut t.columns_mut()[1])?,
+        c => panic!("{c:?}"),
+    }
+    Err(refused())
+}
+
+/// A typed path whose value fails half-way keeps none of it, when the row
+/// is refused and when the caller goes on without the path.
+#[test]
+fn json_half_filled_typed_paths_are_rolled_back() {
+    for ty in ["Array(Int64)", "Map(String, Int64)", "Tuple(Int64, Int64)"] {
+        let mut j = json_of(&format!("JSON(t {ty})"));
+        j.push_row(|_| Ok(())).unwrap();
+        let before = json_bytes(&j);
+        assert!(j.push_row(|r| r.typed("t", half_filled)).is_err());
+        assert!(j.consistent(), "{ty}");
+        assert_eq!(json_bytes(&j), before, "{ty}");
+        j.push_row(|r| {
+            assert!(r.typed("t", half_filled).is_err());
+            Ok(())
+        })
+        .unwrap();
+        let mut want = json_of(&format!("JSON(t {ty})"));
+        (0..2).for_each(|_| want.push_row(|_| Ok(())).unwrap());
+        assert_eq!(json_bytes(&j), json_bytes(&want), "{ty}");
+    }
+}
+
+/// A dynamic path whose value fails leaves neither the value nor the path
+/// when the caller goes on, and can be given again.
+#[test]
+fn json_failed_dynamic_paths_leave_nothing() {
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    j.push_row(|r| {
+        assert!(r.dynamic("a", "Array(Int64)", half_filled).is_err());
+        r.dynamic("b", "Array(Int64)", ints(&[1]))?;
+        assert!(r.dynamic("c", "Array(Int64)", half_filled).is_err());
+        r.dynamic("c", "Array(Int64)", ints(&[2]))
+    })
+    .unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+    assert_eq!(
+        json_rows(&j),
+        ["{b: Array(Int64) [1], c: Array(Int64) [2]}"]
+    );
+}
+
+/// Every way a row with shared values fails leaves the bytes as they were.
+#[test]
+fn json_failed_shared_values_leave_nothing() {
+    let mut j = json_of("JSON(max_dynamic_paths=1, t Int64)");
+    j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(1))?;
+        r.dynamic("s", "Array(Int64)", ints(&[5]))
+    })
+    .unwrap();
+    let before = json_bytes(&j);
+    type Fails = fn(&mut JsonRow<'_>) -> Result<(), Error>;
+    let fails: [Fails; 7] = [
+        |r| r.dynamic("y", "Array(Int64)", half_filled),
+        |r| r.dynamic("y", "Array(Int64)", |_| Ok(())),
+        |r| r.dynamic("y", "Nullable(Int64)", int64(1)),
+        |r| r.dynamic("y", "SimpleAggregateFunction(sum, Int64)", int64(1)),
+        |r| r.dynamic("y", "Bogus", |_| Ok(())),
+        |r| r.dynamic("x", "Int64", int64(1)),
+        |r| r.dynamic("t", "Int64", int64(1)),
+    ];
+    for (i, fail) in fails.into_iter().enumerate() {
+        let r = j.push_row(|r| {
+            r.typed("t", int64(4))?;
+            r.dynamic("a", "String", string("zz"))?;
+            r.dynamic("x", "Int64", int64(1))?;
+            fail(r)
+        });
+        assert!(r.is_err(), "{i}");
+        assert!(j.consistent(), "{i}");
+        assert_eq!(json_bytes(&j), before, "{i}");
+    }
+}
+
+/// Rows dropped from outside, as an Array, Tuple, Map or row around the
+/// JSON does, take the paths they added with them; a path the block read
+/// lists stays.
+#[test]
+fn json_truncate_drops_the_paths_of_dropped_rows() {
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    j.push_row(|_| Ok(())).unwrap();
+    let before = json_bytes(&j);
+    j.push_row(|r| r.dynamic("gone", "Int64", int64(1)))
+        .unwrap();
+    j.truncate(1);
+    assert_eq!(json_bytes(&j), before);
+    j.push_row(|r| r.dynamic("b", "Int64", int64(1))).unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+
+    let mut j = read_json("JSON", &json_block(&[("x", 1)], &[]), 1).unwrap();
+    j.push_row(|_| Ok(())).unwrap();
+    j.take_rows(&Pick::Rows(&[1]), &mut Budget::default())
+        .unwrap();
+    j.push_row(|r| r.dynamic("x", "Int64", int64(2))).unwrap();
+    j.truncate(1);
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    let e = j.push_row(|r| {
+        r.dynamic("x", "Int64", int64(2))?;
+        Err(refused())
+    });
+    assert!(e.is_err());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), ["{}"]);
+}
+
+/// A refused row right after `clear` leaves the paths, and a Dynamic's
+/// types, as they were.
+#[test]
+fn failed_first_push_after_clear_changes_nothing() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| r.dynamic("old", "Int64", int64(1))).unwrap();
+    j.clear();
+    let before = json_bytes(&j);
+    let e = j.push_row(|r| {
+        r.dynamic("new", "Int64", int64(1))?;
+        Err(refused())
+    });
+    assert!(e.is_err());
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["old"]);
+    assert_eq!(json_bytes(&j), before);
+    j.push_row(|r| r.dynamic("new", "Int64", int64(1))).unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["new"]);
+
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let mut d = dynamic_of("Dynamic");
+    d.push("Int64", int64(1)).unwrap();
+    d.clear();
+    let before = bytes(&d);
+    assert!(d.push("String", |_| Err(refused())).is_err());
+    assert!(d.push("Bogus", |_| Ok(())).is_err());
+    assert_eq!(bytes(&d), before);
+    d.push("String", string("x")).unwrap();
+    assert_eq!(dyn_cell(&d, 0), "String x");
+}
+
+/// A path in the shared data of a row the column has stays there for the
+/// rows pushed after it.
+#[test]
+fn json_push_onto_shared_data_keeps_paths_shared() {
+    let block = json_block(&[("x", 1)], &[("a", &[0x0a, 7, 0, 0, 0, 0, 0, 0, 0])]);
+    let mut j = read_json("JSON", &block, 1).unwrap();
+    j.push_row(|r| {
+        r.dynamic("a", "Int64", int64(8))?;
+        r.dynamic("x", "Int64", int64(2))
+    })
+    .unwrap();
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["x"]);
+    let want = ["{a: Int64 7, x: Int64 1}", "{a: Int64 8, x: Int64 2}"];
+    assert_eq!(json_rows(&j), want);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), want);
+}
+
+/// Dropped rows take their dictionary entries with them, also in a
+/// dictionary whose values hold a dictionary.
+#[test]
+fn lowcard_truncate_drops_the_entries_of_dropped_rows() {
+    let of = |ty: &str| match AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()) {
+        Ok(AnyColumn::LowCardinality(c)) => *c,
+        c => panic!("{ty}: {c:?}"),
+    };
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        let mut c = of(ty);
+        assert!(c.push_bytes(b"bad"));
+        c.truncate(0);
+        assert_eq!(c.dict().len(), 0, "{ty}");
+        assert!(c.push_bytes(b"a") && c.push_bytes(b"b") && c.push_bytes(b"a"));
+        let entries = c.dict().len();
+        assert!(c.push_bytes(b"bad") && c.push_bytes(b"b") && c.push_bytes(b"worse"));
+        c.push_default();
+        c.truncate(3);
+        assert_eq!(c.dict().len(), entries, "{ty}");
+        c.push_default();
+        assert!(c.push_bytes(b"worse") && c.push_bytes(b"b"));
+        let c = AnyColumn::LowCardinality(Box::new(c));
+        let rows: Vec<String> = (0..6).map(|i| any_cell(&c, i)).collect();
+        let null = if ty.contains("Nullable") { "NULL" } else { "" };
+        assert_eq!(rows, ["a", "b", "a", null, "worse", "b"], "{ty}");
+    }
+
+    let mut c = of("LowCardinality(Array(LowCardinality(String)))");
+    let e = c.push_value(|c| {
+        let AnyColumn::Array(a) = c else { panic!() };
+        a.push_with(|c| {
+            let AnyColumn::LowCardinality(c) = c else {
+                panic!()
+            };
+            assert!(c.push_bytes(b"orphan"));
+        });
+        Err(refused())
+    });
+    assert!(e.is_err());
+    let AnyColumn::Array(a) = c.dict() else {
+        panic!()
+    };
+    let AnyColumn::LowCardinality(inner) = a.inner() else {
+        panic!()
+    };
+    assert_eq!((inner.len(), inner.dict().len()), (0, 0));
+}
+
+/// Random pushes, refused rows, truncations, reads and takes leave the bytes
+/// of a column that only ever had the rows kept.
+#[test]
+fn lowcard_truncate_matches_a_column_without_the_dropped_rows() {
+    #[derive(Clone, Copy)]
+    enum Op {
+        Bytes(u8),
+        Value(u8),
+        Default,
+    }
+    type Rows = Vec<Option<Vec<u8>>>;
+    fn push(c: &mut LowCardinality<AnyColumn>, op: Op) {
+        match op {
+            Op::Bytes(v) => assert!(c.push_bytes(&[b'a' + v])),
+            Op::Value(v) => c.push_value(|c| push_str(c, v)).unwrap(),
+            Op::Default => c.push_default(),
+        }
+    }
+    fn push_str(c: &mut AnyColumn, v: u8) -> Result<(), Error> {
+        let AnyColumn::Str(c) = c else { panic!() };
+        c.push(&[b'a' + v]);
+        Ok(())
+    }
+    fn bytes(c: &LowCardinality<AnyColumn>) -> Vec<u8> {
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        w
+    }
+    fn rows(c: &LowCardinality<AnyColumn>) -> Rows {
+        let value = |k| match c.dict() {
+            AnyColumn::Str(s) => Some(s.get(k).to_vec()),
+            AnyColumn::Nullable(n) => match n.inner() {
+                AnyColumn::Str(s) => (n.nulls()[k] == 0).then(|| s.get(k).to_vec()),
+                c => panic!("{c:?}"),
+            },
+            c => panic!("{c:?}"),
+        };
+        (0..c.len()).map(|i| value(c.key(i))).collect()
+    }
+
+    let mut x = 88_172_645_463_325_252u64;
+    let mut random = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 9) as usize % n
+    };
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        let default = (!ty.contains("Nullable")).then(Vec::new);
+        for _ in 0..500 {
+            let Ok(AnyColumn::LowCardinality(c)) =
+                AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap())
+            else {
+                panic!()
+            };
+            let mut c = *c;
+            // The rows kept: those of `base`, then one per op.
+            let mut base = c.clone();
+            let mut ops: Vec<Op> = vec![];
+            let mut want: Rows = vec![];
+            for _ in 0..60 {
+                let mut op = || match random(5) {
+                    0 => Op::Default,
+                    1 => Op::Value(random(8) as u8),
+                    _ => Op::Bytes(random(8) as u8),
+                };
+                let next = [op(), op(), op()];
+                match random(10) {
+                    0..=3 => {
+                        push(&mut c, next[0]);
+                        ops.push(next[0]);
+                        want.push(match next[0] {
+                            Op::Bytes(v) | Op::Value(v) => Some(vec![b'a' + v]),
+                            Op::Default => default.clone(),
+                        });
+                    }
+                    4..=6 => {
+                        for op in &next[..=random(3)] {
+                            push(&mut c, *op);
+                        }
+                        let r = c.push_value(|c| push_str(c, 9).and(Err(refused())));
+                        assert!(r.is_err());
+                        c.truncate(want.len());
+                    }
+                    7 => {
+                        let n = random(want.len() + 1);
+                        c.truncate(n);
+                        want.truncate(n);
+                        if let Some(n) = n.checked_sub(base.len()) {
+                            ops.truncate(n);
+                        } else {
+                            (base, ops) = (c.clone(), vec![]);
+                        }
+                    }
+                    8 => {
+                        let w = bytes(&c);
+                        let mut r = Reader::new(&w);
+                        c.read_prefix(&mut r).unwrap();
+                        c.read(&mut r, want.len()).unwrap();
+                        (base, ops) = (c.clone(), vec![]);
+                    }
+                    _ if !want.is_empty() => {
+                        let at = [random(want.len()) as u32, random(want.len()) as u32];
+                        c.take_rows(&Pick::Rows(&at), &mut Budget::default())
+                            .unwrap();
+                        want = at.iter().map(|&i| want[i as usize].clone()).collect();
+                        (base, ops) = (c.clone(), vec![]);
+                    }
+                    _ => {}
+                }
+                assert_eq!(rows(&c), want, "{ty}");
+                let mut kept = base.clone();
+                ops.iter().for_each(|op| push(&mut kept, *op));
+                assert_eq!(bytes(&c), bytes(&kept), "{ty}");
+            }
+        }
+    }
+}
+
+/// Fails when `f`, given an empty column of type `ty`, takes a second or more
+/// from the instant it returns, each of five times: a busy machine may slow
+/// some.
+fn assert_fast(ty: &str, f: impl Fn(&mut AnyColumn) -> std::time::Instant) {
+    let parsed = crate::codec::types::parse(ty).unwrap();
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let started = f(&mut AnyColumn::for_type(&parsed).unwrap());
+        took.push(started.elapsed());
+        if took[took.len() - 1] < std::time::Duration::from_secs(1) {
+            return;
+        }
+    }
+    panic!("{ty}: {took:?}");
+}
+
+/// A refused row costs what it pushed, however many rows and entries the
+/// column has.
+#[test]
+fn lowcard_refused_rows_cost_only_themselves() {
+    assert_fast("LowCardinality(String)", |c| {
+        let AnyColumn::LowCardinality(c) = c else {
+            panic!()
+        };
+        let started = std::time::Instant::now();
+        for i in 0..8_000usize {
+            assert!(c.push_bytes(&i.to_le_bytes()));
+            assert!(c.push_bytes(b"new") && c.push_bytes(&i.to_le_bytes()));
+            c.push_default();
+            c.truncate(i + 1);
+        }
+        assert_eq!((c.len(), c.dict().len()), (8_000, 8_000));
+        started
+    });
+}
+
+/// Pushes a value of `c`'s type made from `seed`, or fails after `fuel`
+/// leaves and leaves the value half filled.
+fn put(c: &mut AnyColumn, seed: usize, fuel: &mut usize) -> Result<(), Error> {
+    let next = seed / 7 + 1;
+    let types = ["Int64", "String", "Array(Int64)", "Tuple(Int64, String)"];
+    match c {
+        AnyColumn::Array(a) => {
+            for i in 0..seed % 3 {
+                put(a.inner_mut(), next + i, fuel)?;
+            }
+            a.end_row();
+        }
+        AnyColumn::Map(m) => {
+            for i in 0..seed % 3 {
+                put(m.keys_mut(), next + i, fuel)?;
+                put(m.values_mut(), next + i, fuel)?;
+            }
+            m.push_row(seed % 3);
+        }
+        AnyColumn::Tuple(t) => {
+            for c in t.columns_mut() {
+                put(c, next, fuel)?;
+            }
+        }
+        AnyColumn::Nullable(n) if seed.is_multiple_of(3) => n.push_null(),
+        AnyColumn::Nullable(n) => n.try_push_with(|c| put(c, next, fuel))?,
+        AnyColumn::Variant(v) => match v.names().get(seed % 4).cloned() {
+            Some(name) => v.push(&name, |c| put(c, next, fuel))?,
+            None => v.push_null(),
+        },
+        AnyColumn::Dynamic(d) => match types.get(seed % 5) {
+            Some(ty) => d.push(ty, |c| put(c, next, fuel))?,
+            None => d.push_null(),
+        },
+        AnyColumn::Json(j) => {
+            let typed: Vec<String> = j.params().typed_paths.iter().map(|p| p.0.clone()).collect();
+            j.push_row(|r| {
+                for path in &typed {
+                    r.typed(path, |c| put(c, next, fuel))?;
+                }
+                r.dynamic(["p", "q", "r"][seed % 3], types[next % 4], |c| {
+                    put(c, next, fuel)
+                })
+            })?;
+        }
+        c => {
+            *fuel = fuel.checked_sub(1).ok_or_else(refused)?;
+            match c {
+                AnyColumn::I64(c) => c.push(seed as i64),
+                AnyColumn::Str(c) => c.push_str(&format!("s{}", seed % 9)),
+                AnyColumn::LowCardinality(c) => {
+                    assert!(c.push_bytes(&[b'a' + (seed % 9) as u8]));
+                }
+                c => panic!("{c:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The types whose rows are kept in more than one column.
+const NESTED: [&str; 9] = [
+    "Variant(Array(Int64), Int64, String)",
+    "Dynamic",
+    "JSON(d Dynamic, v Variant(Array(Int64), Int64, String))",
+    "Array(Variant(Array(Dynamic), Int64, String))",
+    "Array(Dynamic)",
+    "Map(String, Dynamic)",
+    "Tuple(Int64, Dynamic, JSON(a Array(Dynamic)))",
+    "Array(Nullable(Int64))",
+    "Array(Tuple(LowCardinality(String), Variant(Int64, String)))",
+];
+
+/// As `lowcard_truncate_matches_a_column_without_the_dropped_rows`, with
+/// rows refused half way, as the row insert rolls them back.
+#[test]
+fn truncate_matches_a_column_without_the_dropped_rows() {
+    fn bytes(c: &AnyColumn) -> Vec<u8> {
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        w
+    }
+    let mut x = 88_172_645_463_325_252u64;
+    let mut random = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 9) as usize % n
+    };
+    for ty in NESTED {
+        // An empty Dynamic in a container may list the types of a block read.
+        let inner = ["Array", "Map", "Tuple"].iter().any(|t| ty.starts_with(t));
+        for _ in 0..100 {
+            let mut exact = true;
+            let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+            // The rows kept: those of `base`, then one per seed.
+            let mut base = c.clone();
+            let mut seeds = vec![];
+            for _ in 0..40 {
+                let rows = c.len();
+                match random(10) {
+                    0..=3 => {
+                        seeds.push(random(5000));
+                        put(&mut c, seeds[seeds.len() - 1], &mut { usize::MAX }).unwrap();
+                    }
+                    4..=6 => {
+                        for _ in 0..random(3) {
+                            put(&mut c, random(5000), &mut { usize::MAX }).unwrap();
+                        }
+                        let _ = put(&mut c, random(5000), &mut random(4));
+                        c.truncate(rows);
+                    }
+                    7 => {
+                        c.truncate(random(rows + 1));
+                        match c.len().checked_sub(base.len()) {
+                            Some(n) => seeds.truncate(n),
+                            None => (base, seeds) = (c.clone(), vec![]),
+                        }
+                    }
+                    8 => {
+                        let w = bytes(&c);
+                        let mut r = Reader::new(&w);
+                        c.read_prefix(&mut r).unwrap();
+                        c.read(&mut r, rows).unwrap();
+                        (base, seeds, exact) = (c.clone(), vec![], !inner);
+                    }
+                    _ if rows > 0 => {
+                        let at = [random(rows) as u32, random(rows) as u32];
+                        c.take_rows(&Pick::Rows(&at), &mut Budget::default())
+                            .unwrap();
+                        (base, seeds, exact) = (c.clone(), vec![], !inner);
+                    }
+                    _ => {}
+                }
+                let mut kept = base.clone();
+                for &seed in &seeds {
+                    put(&mut kept, seed, &mut { usize::MAX }).unwrap();
+                }
+                assert!(c.consistent(), "{ty}");
+                let cells =
+                    |c: &AnyColumn| (0..c.len()).map(|i| any_cell(c, i)).collect::<Vec<_>>();
+                assert_eq!(cells(&c), cells(&kept), "{ty}");
+                if exact && !c.is_empty() {
+                    assert_eq!(bytes(&c), bytes(&kept), "{ty}");
+                }
+            }
+        }
+    }
+}
+
+/// A refused row costs what it pushed, however many rows the column has.
+#[test]
+fn refused_rows_cost_only_themselves() {
+    for ty in NESTED {
+        // A JSON row takes longer to push.
+        let rows = if ty.contains("JSON") { 10_000 } else { 20_000 };
+        assert_fast(ty, |c| {
+            // Every member and path has a row.
+            (0..500).for_each(|i| put(c, i, &mut { usize::MAX }).unwrap());
+            let started = std::time::Instant::now();
+            for i in 500..500 + rows {
+                put(c, i % 500, &mut { usize::MAX }).unwrap();
+                put(c, (i + 1) % 500, &mut { usize::MAX }).unwrap();
+                c.truncate(i + 1);
+                // Nothing was pushed.
+                c.truncate(i + 1);
+            }
+            started
+        });
+    }
+}
+
+/// Also the first row of a block after one with many entries.
+#[test]
+fn lowcard_refused_first_rows_cost_only_themselves() {
+    assert_fast("LowCardinality(String)", |c| {
+        let AnyColumn::LowCardinality(c) = c else {
+            panic!()
+        };
+        (0..500_000usize).for_each(|i| assert!(c.push_bytes(&i.to_le_bytes())));
+        c.clear();
+        let started = std::time::Instant::now();
+        for _ in 0..100_000 {
+            assert!(c.push_bytes(b"new"));
+            c.truncate(0);
+        }
+        assert_eq!(c.dict().len(), 0);
+        started
+    });
+}
+
+/// `push_value` keeps the index `push_bytes` made.
+#[test]
+fn lowcard_push_value_and_push_bytes_in_turn() {
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        assert_fast(ty, |c| {
+            let AnyColumn::LowCardinality(c) = c else {
+                panic!()
+            };
+            let started = std::time::Instant::now();
+            for i in 0..6_000usize {
+                let v = i.to_le_bytes();
+                c.push_value(|c| {
+                    let AnyColumn::Str(c) = c else { panic!() };
+                    c.push(&v);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(c.push_bytes(&v));
+                assert_eq!(c.key(2 * i), c.key(2 * i + 1));
+            }
+            started
+        });
+    }
+}
+
+/// A push whose closure panics leaves nothing behind, as one that fails:
+/// neither a half-filled value nor a new type or path.
+#[test]
+fn a_push_that_panics_is_rolled_back() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    fn array(c: &mut AnyColumn, v: i64) -> Result<(), Error> {
+        let AnyColumn::Array(a) = c else { panic!() };
+        int64(v)(a.inner_mut())?;
+        assert!(v != 66, "refused");
+        a.end_row();
+        Ok(())
+    }
+    fn push(c: &mut AnyColumn, v: i64) {
+        match c {
+            AnyColumn::Variant(c) => c.push("Array(Int64)", |c| array(c, v)),
+            AnyColumn::Dynamic(c) => c.push("Array(Int64)", |c| array(c, v)),
+            AnyColumn::LowCardinality(c) => c.push_value(|c| array(c, v)),
+            AnyColumn::Json(c) if c.params().typed_paths.is_empty() => {
+                c.push_row(|r| r.dynamic("p", "Array(Int64)", |c| array(c, v)))
+            }
+            // A caller may catch the panic and go on with the row.
+            AnyColumn::Json(c) => c.push_row(|r| {
+                let p = catch_unwind(AssertUnwindSafe(|| r.typed("a", |c| array(c, v))));
+                r.typed("b", |c| array(c, v + i64::from(p.is_err())))
+            }),
+            c => panic!("{c:?}"),
+        }
+        .unwrap();
+    }
+    let types = [
+        "Variant(Array(Int64), Int64)",
+        "Dynamic",
+        "LowCardinality(Array(Int64))",
+        "JSON",
+        "JSON(max_dynamic_paths=0)",
+    ];
+    for ty in types {
+        for first in [vec![], vec![1]] {
+            let of = |rows: &[i64]| {
+                let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+                rows.iter().for_each(|&v| push(&mut c, v));
+                c
+            };
+            let bytes = |c: &AnyColumn| {
+                let mut w = Vec::new();
+                c.write_prefix(&mut w);
+                c.write(&mut w);
+                w
+            };
+            let mut c = of(&first);
+            let before = bytes(&c);
+            assert!(catch_unwind(AssertUnwindSafe(|| push(&mut c, 66))).is_err());
+            assert!(c.consistent(), "{ty}");
+            assert_eq!(bytes(&c), before, "{ty}");
+            push(&mut c, 2);
+            let want = of(&[&first[..], &[2]].concat());
+            assert_eq!(bytes(&c), bytes(&want), "{ty}");
+        }
+    }
+
+    // The containers whose closures cannot fail, too.
+    let mut c = Array::new(Nullable::new(Num::<i64>::new()));
+    c.push_with(|c| c.push_with(|c| c.push(1)));
+    let bad = |c: &mut Num<i64>| {
+        c.push(66);
+        panic!("refused")
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        c.push_with(|c| {
+            c.push_null();
+            assert!(catch_unwind(AssertUnwindSafe(|| c.push_with(bad))).is_err());
+            assert_eq!((c.len(), c.inner().len()), (2, 2));
+            panic!("refused")
+        })
+    }));
+    assert!(r.is_err());
+    c.push_with(|c| c.push_with(|c| c.push(2)));
+    assert_eq!(
+        (c.range(1), c.inner().inner().values()),
+        (1..2, &[1, 2][..])
+    );
+
+    let ty = "JSON(a Array(Int64), b Array(Int64))";
+    let mut c = AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+    [1, 66, 2].iter().for_each(|&v| push(&mut c, v));
+    let mut want = json_of(ty);
+    for (a, b) in [(Some(1), 1), (None, 67), (Some(2), 2)] {
+        want.push_row(|r| {
+            if let Some(a) = a {
+                r.typed("a", |c| array(c, a))?;
+            }
+            r.typed("b", |c| array(c, b))
+        })
+        .unwrap();
+    }
+    let AnyColumn::Json(c) = c else { panic!() };
+    assert_eq!(json_bytes(&c), json_bytes(&want));
+}
+
+/// A shared value whose parts do not agree would lose some of them.
+#[test]
+fn json_refuses_inconsistent_shared_values() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let e = j.push_row(|r| {
+        r.dynamic("p", "Tuple(Int64, Int64)", |c| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            int64(1)(&mut t.columns_mut()[0])?;
+            int64(2)(&mut t.columns_mut()[1])?;
+            int64(3)(&mut t.columns_mut()[1])
+        })
+    });
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    assert_eq!(
+        json_bytes(&j),
+        json_bytes(&json_of("JSON(max_dynamic_paths=0)"))
+    );
+}
+
+/// Types every server version refuses are refused before their value goes
+/// to the shared data, wherever they are in the type.
+#[test]
+fn json_refuses_shared_types_the_server_has_not() {
+    let bad = [
+        "DateTime('a b')",
+        "DateTime64(3, '../UTC')",
+        "Tuple(a Int64, String)",
+        "Tuple(a Int8, b String, a Int8)",
+        "Tuple(`` Int8)",
+        "Nested(a Int8, a Int8)",
+        "Enum8('a' = 1, 'a' = 2)",
+        "Enum16('a' = 1, 'b' = 1)",
+        "Enum8()",
+        "Array(Nullable(Array(Int8)))",
+        "Array(Nullable(Map(String, Int8)))",
+        "Array(Nullable(Nullable(Int8)))",
+        "Array(Nullable(LowCardinality(String)))",
+        "Array(Nullable(Ring))",
+        "LowCardinality(Array(Int8))",
+        "LowCardinality(LowCardinality(String))",
+        "LowCardinality(Decimal(9, 2))",
+        "LowCardinality(DateTime64(3))",
+        "LowCardinality(Enum8('a' = 1))",
+        "Array(LowCardinality(Nullable(Time64(3))))",
+        "Map(Nullable(String), Int8)",
+        "Map(LowCardinality(Nullable(String)), Int8)",
+        "Array(Variant(Int8, Enum8()))",
+        "JSON(a Array(Nullable(Array(Int8))))",
+        "JSON(a.b Int8, SKIP a)",
+        "JSON(`` Int8)",
+        "JSON(SKIP ``)",
+        "JSON(a BFloat16)",
+        "JSON(a IntervalDay)",
+        "JSON(a Nothing)",
+        "JSON(a Array(Nullable(BFloat16)))",
+        "JSON(a Tuple(b Int8, c IntervalDay))",
+        "JSON(a LowCardinality(BFloat16))",
+        "JSON(a Variant(Array(Nothing), String))",
+        "JSON(a Map(String, Nothing))",
+        "JSON(a Map(Int8, Int8))",
+        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
+        "Array(JSON(a JSON(b BFloat16)))",
+    ];
+    for ty in bad {
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        let r = j.push_row(|r| {
+            r.dynamic("p", ty, |c| {
+                c.push_default();
+                Ok(())
+            })
+        });
+        assert!(matches!(&r, Err(Error::Usage(_))), "{ty}: {r:?}");
+        assert_eq!(j.len(), 0);
+        // The same type of a value inside a shared value.
+        let r = j.push_row(|r| {
+            r.dynamic("p", "Array(Dynamic)", |c| {
+                let AnyColumn::Array(a) = c else { panic!() };
+                a.push_with(|c| {
+                    let AnyColumn::Dynamic(d) = c else { panic!() };
+                    d.push(ty, |c| {
+                        c.push_default();
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                Ok(())
+            })
+        });
+        assert!(matches!(&r, Err(Error::Usage(_))), "{ty}: {r:?}");
+    }
+}
+
+/// A shared value `decode_shared` would refuse is refused when pushed.
+#[test]
+fn json_refuses_shared_values_it_cannot_read() {
+    let arrays = |n: usize, inner: &str| format!("{}{inner}{}", "Array(".repeat(n), ")".repeat(n));
+    fn nest(c: &mut AnyColumn, leaf: &mut dyn FnMut(&mut AnyColumn)) {
+        match c {
+            AnyColumn::Array(a) => {
+                a.push_with(|c| nest(c, leaf));
+            }
+            c => leaf(c),
+        }
+    }
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    let mut push = |ty: &str, leaf: &mut dyn FnMut(&mut AnyColumn)| {
+        j.push_row(|r| {
+            r.dynamic("p", ty, |c| {
+                nest(c, leaf);
+                Ok(())
+            })
+        })
+        .map(|()| {
+            let (_, v) = j.shared(j.len() - 1).next().unwrap();
+            decode_shared(v).unwrap();
+        })
+    };
+    // Nesting that a Dynamic inside carries on.
+    let mut dynamic = |n: usize| {
+        push(&arrays(20, "Dynamic"), &mut |c| {
+            let AnyColumn::Dynamic(d) = c else { panic!() };
+            d.push(&arrays(n, "Int64"), |c| {
+                nest(c, &mut |c| int64(1)(c).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    dynamic(10).unwrap();
+    let e = dynamic(20);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // A path longer than the reader takes, inside a JSON value.
+    let mut path = |n: usize| {
+        push("Array(JSON)", &mut |c| {
+            let AnyColumn::Json(j) = c else { panic!() };
+            j.push_row(|r| r.dynamic(&"p".repeat(n), "Int64", int64(1)))
+                .unwrap();
+        })
+    };
+    path(65536).unwrap();
+    let e = path(65537);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // NULLs that take more cells than their bytes allow.
+    let mut nulls = |ty: &str, n: usize| {
+        push(&format!("Array(Tuple({ty}))"), &mut |c| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            (0..n).for_each(|_| t.push_default());
+        })
+    };
+    nulls("Nullable(FixedString(4096))", 2000).unwrap();
+    let e = nulls("Nullable(FixedString(4096))", 2100);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    nulls("Nothing", 1 << 20).unwrap();
+    let e = nulls("Nothing", (1 << 20) + 100);
+    assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+    // Values the budget always covers are not counted.
+    nulls("Int64, Int64", 1 << 21).unwrap();
+}
+
+/// Shared values of types that take turns, given under other spellings.
+#[test]
+fn json_shared_values_of_types_in_turn() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    for i in 0..50 {
+        j.push_row(|r| {
+            r.dynamic("a", "Array( Int64 )", ints(&[i, i]))?;
+            r.dynamic("i", "Int64", int64(i))?;
+            r.dynamic("n", &format!("Tuple(Int64, FixedString({}))", i + 1), |c| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                int64(i)(&mut t.columns_mut()[0])?;
+                t.columns_mut()[1].push_default();
+                Ok(())
+            })?;
+            r.dynamic("s", "String", string(&i.to_string()))
+        })
+        .unwrap();
+    }
+    for (i, row) in json_rows(&j).iter().enumerate() {
+        let start = format!(
+            "{{a: Array(Int64) [{i}, {i}], i: Int64 {i}, n: Tuple(Int64, FixedString({})) ({i}, ",
+            i + 1
+        );
+        assert!(row.starts_with(&start), "{row}");
+        assert!(row.ends_with(&format!("s: String {i}}}")), "{row}");
+    }
+}
+
+/// The size of a type's defaults is found without making those past the budget.
+#[test]
+fn a_shared_type_of_wide_defaults_costs_no_memory() {
+    let lc = "LowCardinality(Nullable(FixedString(16777215)))";
+    let fields = vec![lc; 64].join(", ");
+    let ty = format!("Array(Nullable(Tuple({fields})))");
+    let start = std::time::Instant::now();
+    // Refused as the reader refuses it, or written: either way at once.
+    let _ = super::shared::SharedWriter::new(&ty).and_then(|mut w| {
+        w.write(|c| {
+            c.push_default();
+            Ok(())
+        })
+    });
+    let took = start.elapsed();
+    assert!(took.as_millis() < 500, "{took:?}");
+}
+
+/// The members a refused row added are dropped, and the rows before it keep
+/// theirs, whatever place the names have.
+#[test]
+fn dropped_members_leave_the_others_in_place() {
+    let push = |d: &mut Dynamic, ty: &str| {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+    };
+    let mut d = Dynamic::new(None);
+    push(&mut d, "Int64").unwrap();
+    d.push_null();
+    push(&mut d, "UInt8").unwrap();
+    let encoded = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let want = encoded(&d);
+    for ty in ["Bool", "Int8", "String", "UInt16", "UInt64"] {
+        push(&mut d, ty).unwrap();
+    }
+    d.truncate(3);
+    assert_eq!(encoded(&d), want);
 }

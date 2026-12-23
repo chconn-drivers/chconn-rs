@@ -51,6 +51,19 @@ impl Budget {
     }
 }
 
+/// Truncates its column to `rows` when dropped, so also when the push that
+/// holds it panics; `mem::forget` keeps what was pushed.
+pub(crate) struct Rollback<'a, C: Column> {
+    pub(crate) col: &'a mut C,
+    pub(crate) rows: usize,
+}
+
+impl<C: Column> Drop for Rollback<'_, C> {
+    fn drop(&mut self) {
+        self.col.truncate(self.rows);
+    }
+}
+
 /// Rows `s..e` of a column, as `(s, e)`.
 pub(crate) type Run = (usize, usize);
 

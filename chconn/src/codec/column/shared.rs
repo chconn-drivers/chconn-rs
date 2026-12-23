@@ -7,12 +7,13 @@
 //! and reading that with the type's [`AnyColumn`], so it holds exactly what a
 //! column of that type read from the server would.
 
+use super::dynamic::value_type;
 use super::{AnyColumn, Column};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
-    ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, IntervalKind, JsonParams, MAX_DEPTH,
-    MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
+    ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, GeoKind, IntervalKind, JsonParams,
+    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
 };
 use crate::error::{DecodeError, Error};
 
@@ -972,4 +973,465 @@ impl JsonGather {
             crate::codec::write::put_string(w, value);
         }
     }
+}
+
+/// Encodes values of one type for a JSON's shared data, as
+/// [`decode_shared`] reads them: the type, then the value.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedWriter {
+    ty: ChType,
+    /// `ty`'s binary encoding.
+    head: Vec<u8>,
+    /// The [`cells`] of `ty`.
+    cells: Option<usize>,
+    /// Holds a value while it is encoded.
+    col: AnyColumn,
+}
+
+impl SharedWriter {
+    /// Errors as [`JsonRow::dynamic`](super::JsonRow::dynamic) for its type.
+    pub(crate) fn new(type_name: &str) -> Result<Self, Error> {
+        let ty = value_type(type_name)?;
+        let col = AnyColumn::for_type(&ty)?;
+        let mut head = Vec::new();
+        write_type(&ty, &mut head)?;
+        Ok(Self {
+            cells: cells(&ty),
+            ty,
+            head,
+            col,
+        })
+    }
+
+    /// The value `f` pushes, as exactly one, encoded.
+    pub(crate) fn write(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let Self {
+            ty,
+            head,
+            cells,
+            col,
+        } = self;
+        col.clear();
+        f(col)?;
+        if col.len() != 1 || !col.consistent() || !col.accepts(ty) {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} must push 1 value"
+            )));
+        }
+        let mut w = head.clone();
+        write_value(ty, col, 0, &mut w)?;
+        if cells.is_none_or(|n| n.saturating_mul(w.len()) > BASE_CELLS) {
+            decode_shared(&w).map_err(|e| {
+                Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
+            })?;
+        }
+        Ok(w)
+    }
+}
+
+/// The most cells of the budget that a byte of a value of `t` spends in
+/// [`decode`]; `None` when a value may spend more, or nest types deeper than
+/// `t` does.
+fn cells(t: &ChType) -> Option<usize> {
+    // A default past the budget of a value is not made only to be measured.
+    let default = |t| {
+        Gather::of(t, 1, &mut { BASE_CELLS })
+            .ok()
+            .map(|g| g.width())
+    };
+    match &*t.resolved() {
+        ChType::Nothing | ChType::Dynamic { .. } | ChType::Json(_) => None,
+        ChType::Nullable(i) => cells(i)?.checked_add(default(i)?),
+        ChType::LowCardinality(i) => cells(i),
+        ChType::Array(el) => cells(el)?.checked_add(slots(el)),
+        ChType::Map(k, v) => cells(k)?
+            .checked_add(cells(v)?)?
+            .checked_add(slots(k))?
+            .checked_add(slots(v)),
+        ChType::Tuple(v) => v
+            .iter()
+            .try_fold(0usize, |n, (_, t)| n.checked_add(cells(t)?)),
+        ChType::Variant(v) => v.iter().try_fold(0usize, |n, t| n.checked_add(cells(t)?)),
+        _ => Some(0),
+    }
+}
+
+fn unsupported(t: &ChType) -> Error {
+    Error::Unsupported(format!("the binary encoding of {t}"))
+}
+
+fn repeats<T: Ord>(items: impl Iterator<Item = T>) -> bool {
+    let mut v: Vec<T> = items.collect();
+    v.sort_unstable();
+    v.windows(2).any(|w| w[0] == w[1])
+}
+
+/// Why every server version refuses `t`, its parts aside, where the parser
+/// does not. The server reads a type in shared data only with its value.
+fn refused(t: &ChType) -> Option<&'static str> {
+    use ChType as T;
+    /// An empty zone is none.
+    fn zone(tz: &str) -> bool {
+        tz.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_+-:".contains(&c))
+            && !tz.starts_with('/')
+            && !tz.ends_with('/')
+    }
+    fn values<N: Ord>(v: &[(String, N)]) -> Option<&'static str> {
+        if v.is_empty() {
+            Some("it has no values")
+        } else if repeats(v.iter().map(|(n, _)| n)) || repeats(v.iter().map(|(_, x)| x)) {
+            Some("a name or value is given twice")
+        } else {
+            None
+        }
+    }
+    /// The server reads a typed path from JSON text, which not every type
+    /// has. A JSON inside is refused for itself.
+    fn no_text(t: &ChType) -> bool {
+        match t {
+            T::BFloat16 | T::Interval(_) | T::Nothing => true,
+            T::Array(i) | T::Nullable(i) | T::LowCardinality(i) => no_text(i),
+            T::Tuple(v) => v.iter().any(|(_, t)| no_text(t)),
+            T::Variant(v) => v.iter().any(no_text),
+            T::Map(k, v) => {
+                let k = match &**k {
+                    T::LowCardinality(i) => i,
+                    k => k,
+                };
+                !matches!(k, T::String) || no_text(v)
+            }
+            _ => false,
+        }
+    }
+    let no = |bad: bool, why| bad.then_some(why);
+    match t {
+        T::DateTime(Some(tz)) | T::DateTime64(_, Some(tz)) => no(!zone(tz), "no such time zone"),
+        T::Enum8(v) => values(v),
+        T::Enum16(v) => values(v),
+        T::Tuple(v) => {
+            let names = || v.iter().filter_map(|(n, _)| n.as_deref());
+            let n = names().count();
+            no(n != 0 && n != v.len(), "only some elements have a name")
+                .or(no(names().any(str::is_empty), "an element name is empty"))
+                .or(no(repeats(names()), "an element name is given twice"))
+        }
+        T::Nullable(i) => no(
+            matches!(
+                **i,
+                T::Array(_) | T::Map(..) | T::Nullable(_) | T::LowCardinality(_)
+            ) || matches!(**i, T::Geo(k) if k != GeoKind::Point),
+            "Nullable cannot hold it",
+        ),
+        T::LowCardinality(i) => {
+            let i = match &**i {
+                T::Nullable(i) => i,
+                i => i,
+            };
+            let bad = matches!(
+                i,
+                T::Array(_)
+                    | T::Map(..)
+                    | T::Tuple(_)
+                    | T::Geo(_)
+                    | T::LowCardinality(_)
+                    | T::Nothing
+                    | T::Decimal(..)
+                    | T::DateTime64(..)
+                    | T::Time64(_)
+                    | T::Enum8(_)
+                    | T::Enum16(_)
+            );
+            no(bad, "LowCardinality cannot hold it")
+        }
+        T::Map(k, _) => {
+            let k = match &**k {
+                T::LowCardinality(i) => i,
+                k => k,
+            };
+            no(matches!(k, T::Nullable(_)), "a Map key cannot be Nullable")
+        }
+        T::Json(p) => {
+            let paths = || p.typed_paths.iter().map(|(n, _)| n);
+            let mut skip = p.skip.iter();
+            no(
+                paths().chain(&p.skip).any(|n| n.is_empty()),
+                "a path is empty",
+            )
+            .or(no(
+                skip.any(|s| paths().any(|n| n.starts_with(s.as_str()))),
+                "a typed path is skipped",
+            ))
+            .or(no(
+                p.typed_paths.iter().any(|(_, t)| no_text(t)),
+                "JSON text cannot hold the type of a typed path",
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Writes the server's binary encoding of `t` (`BinaryTypeEncoding`), as
+/// [`read_type`] reads it. [`Error::Usage`] when the server has no such type,
+/// [`Error::Unsupported`] when it has no binary encoding here.
+pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
+    use crate::codec::write::{put_string, put_uvarint};
+    if let Some(why) = refused(t) {
+        return Err(Error::Usage(format!("the server has no type {t}: {why}")));
+    }
+    let tag = |w: &mut Vec<u8>, b: u8| w.push(b);
+    match t {
+        ChType::Nothing => tag(w, 0x00),
+        ChType::UInt8 => tag(w, 0x01),
+        ChType::UInt16 => tag(w, 0x02),
+        ChType::UInt32 => tag(w, 0x03),
+        ChType::UInt64 => tag(w, 0x04),
+        ChType::UInt128 => tag(w, 0x05),
+        ChType::UInt256 => tag(w, 0x06),
+        ChType::Int8 => tag(w, 0x07),
+        ChType::Int16 => tag(w, 0x08),
+        ChType::Int32 => tag(w, 0x09),
+        ChType::Int64 => tag(w, 0x0a),
+        ChType::Int128 => tag(w, 0x0b),
+        ChType::Int256 => tag(w, 0x0c),
+        ChType::Float32 => tag(w, 0x0d),
+        ChType::Float64 => tag(w, 0x0e),
+        ChType::Date => tag(w, 0x0f),
+        ChType::Date32 => tag(w, 0x10),
+        ChType::DateTime(None) => tag(w, 0x11),
+        ChType::DateTime(Some(tz)) => {
+            tag(w, 0x12);
+            put_string(w, tz.as_bytes());
+        }
+        ChType::DateTime64(p, None) => w.extend_from_slice(&[0x13, *p]),
+        ChType::DateTime64(p, Some(tz)) => {
+            w.extend_from_slice(&[0x14, *p]);
+            put_string(w, tz.as_bytes());
+        }
+        ChType::String => tag(w, 0x15),
+        ChType::FixedString(n) => {
+            tag(w, 0x16);
+            put_uvarint(w, *n as u64);
+        }
+        ChType::Enum8(v) => {
+            tag(w, 0x17);
+            put_uvarint(w, v.len() as u64);
+            for (name, x) in v {
+                put_string(w, name.as_bytes());
+                w.push(*x as u8);
+            }
+        }
+        ChType::Enum16(v) => {
+            tag(w, 0x18);
+            put_uvarint(w, v.len() as u64);
+            for (name, x) in v {
+                put_string(w, name.as_bytes());
+                w.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        ChType::Decimal(p, s) => {
+            let width = match p {
+                ..=9 => 0x19,
+                10..=18 => 0x1a,
+                19..=38 => 0x1b,
+                _ => 0x1c,
+            };
+            w.extend_from_slice(&[width, *p, *s]);
+        }
+        ChType::Uuid => tag(w, 0x1d),
+        ChType::Array(el) => {
+            tag(w, 0x1e);
+            write_type(el, w)?;
+        }
+        ChType::Tuple(v) if v.iter().any(|(n, _)| n.is_some()) => {
+            tag(w, 0x20);
+            put_uvarint(w, v.len() as u64);
+            for (n, t) in v {
+                put_string(w, n.as_deref().unwrap_or_default().as_bytes());
+                write_type(t, w)?;
+            }
+        }
+        ChType::Tuple(v) => {
+            tag(w, 0x1f);
+            put_uvarint(w, v.len() as u64);
+            for (_, t) in v {
+                write_type(t, w)?;
+            }
+        }
+        ChType::Interval(k) => {
+            let at = INTERVALS
+                .iter()
+                .position(|i| i == k)
+                .ok_or_else(|| unsupported(t))?;
+            w.extend_from_slice(&[0x22, at as u8]);
+        }
+        ChType::Nullable(i) => {
+            tag(w, 0x23);
+            write_type(i, w)?;
+        }
+        ChType::LowCardinality(i) => {
+            tag(w, 0x26);
+            write_type(i, w)?;
+        }
+        ChType::Map(k, v) => {
+            tag(w, 0x27);
+            write_type(k, w)?;
+            write_type(v, w)?;
+        }
+        ChType::Ipv4 => tag(w, 0x28),
+        ChType::Ipv6 => tag(w, 0x29),
+        ChType::Variant(members) => {
+            // In the server's order, by name, as the column's discriminators.
+            let mut sorted: Vec<(String, &ChType)> =
+                members.iter().map(|m| (m.to_string(), m)).collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            tag(w, 0x2a);
+            put_uvarint(w, sorted.len() as u64);
+            for (_, m) in sorted {
+                write_type(m, w)?;
+            }
+        }
+        ChType::Dynamic { max_types } => {
+            let n = max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES);
+            w.extend_from_slice(&[0x2b, n as u8]);
+        }
+        ChType::Geo(_) => {
+            tag(w, 0x2c);
+            put_string(w, t.to_string().as_bytes());
+        }
+        ChType::Bool => tag(w, 0x2d),
+        ChType::Json(p) => {
+            w.extend_from_slice(&[0x30, 0]); // serialization version
+            put_uvarint(
+                w,
+                u64::from(p.max_dynamic_paths.unwrap_or(DEFAULT_DYNAMIC_PATHS)),
+            );
+            w.push(p.max_dynamic_types.unwrap_or(DEFAULT_DYNAMIC_TYPES) as u8);
+            put_uvarint(w, p.typed_paths.len() as u64);
+            for (path, t) in &p.typed_paths {
+                put_string(w, path.as_bytes());
+                write_type(t, w)?;
+            }
+            for v in [&p.skip, &p.skip_regexp] {
+                put_uvarint(w, v.len() as u64);
+                for s in v {
+                    put_string(w, s.as_bytes());
+                }
+            }
+        }
+        ChType::BFloat16 => tag(w, 0x31),
+        ChType::Time => tag(w, 0x32),
+        ChType::Time64(p) => w.extend_from_slice(&[0x34, *p]),
+        ChType::SimpleAggregateFunction(..) | ChType::Other(_) => return Err(unsupported(t)),
+    }
+    Ok(())
+}
+
+/// The little-endian bytes of row `i` of `c`.
+fn put_fixed<T: super::FixedWidth>(c: &super::Num<T>, i: usize, w: &mut Vec<u8>) {
+    let start = w.len();
+    w.extend_from_slice(bytemuck::bytes_of(&c.v[i]));
+    if cfg!(target_endian = "big") {
+        w[start..].reverse();
+    }
+}
+
+/// Writes row `i` of `col`, a column of type `t`, in binary (RowBinary)
+/// encoding, as [`Gather::add`] reads it.
+pub(crate) fn write_value(
+    t: &ChType,
+    col: &AnyColumn,
+    i: usize,
+    w: &mut Vec<u8>,
+) -> Result<(), Error> {
+    use crate::codec::write::{put_string, put_uvarint};
+    let t = t.resolved();
+    let mismatch = || {
+        Error::Usage(format!(
+            "a {} column is not a column of {t}",
+            col.type_name()
+        ))
+    };
+    match (&*t, col) {
+        (_, AnyColumn::I8(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U8(c) | AnyColumn::Bool(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I16(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U16(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I32(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U32(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I64(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U64(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I128(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U128(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I256(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::U256(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::Bf16(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::F32(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::F64(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::Str(c)) => put_string(w, c.get(i)),
+        (_, AnyColumn::FixedStr(c)) => w.extend_from_slice(c.get(i)),
+        // As the column writes it: each half little-endian.
+        (_, AnyColumn::Uuid(c)) => w.extend_from_slice(&c.v[i]),
+        (_, AnyColumn::Nothing(_)) => {}
+        (ChType::Nullable(inner), AnyColumn::Nullable(c)) => {
+            if c.is_null(i) {
+                w.push(1);
+            } else {
+                w.push(0);
+                write_value(inner, c.inner(), i, w)?;
+            }
+        }
+        (ChType::LowCardinality(inner), AnyColumn::LowCardinality(c)) => {
+            // As the dictionary's type writes it: a Nullable's NULL is key 0.
+            write_value(inner, c.dict(), c.key(i), w)?;
+        }
+        (ChType::Array(el), AnyColumn::Array(c)) => {
+            let r = c.range(i);
+            put_uvarint(w, r.len() as u64);
+            for j in r {
+                write_value(el, c.inner(), j, w)?;
+            }
+        }
+        (ChType::Map(kt, vt), AnyColumn::Map(c)) => {
+            let r = c.range(i);
+            put_uvarint(w, r.len() as u64);
+            for j in r {
+                write_value(kt, c.keys(), j, w)?;
+                write_value(vt, c.values(), j, w)?;
+            }
+        }
+        (ChType::Tuple(elems), AnyColumn::Tuple(c)) => {
+            let cols = c.columns();
+            if cols.len() != elems.len() {
+                return Err(mismatch());
+            }
+            for ((_, et), ec) in elems.iter().zip(cols) {
+                write_value(et, ec, i, w)?;
+            }
+        }
+        (ChType::Variant(_), AnyColumn::Variant(c)) => match c.discriminator(i) {
+            None => w.push(255),
+            Some(d) => {
+                w.push(d);
+                let Some(Some(mt)) = c.types().get(usize::from(d)) else {
+                    return Err(mismatch());
+                };
+                write_value(mt, c.variant(d), c.offset(i), w)?;
+            }
+        },
+        (ChType::Dynamic { .. }, AnyColumn::Dynamic(c)) => match c.get(i) {
+            super::DynValue::Null => w.push(0x00),
+            super::DynValue::Typed { ty, col, row } => {
+                write_type(ty, w)?;
+                write_value(ty, col, row, w)?;
+            }
+            super::DynValue::Shared(b) => w.extend_from_slice(b),
+        },
+        (ChType::Json(_), AnyColumn::Json(c)) => c.write_binary(i, w)?,
+        _ => return Err(mismatch()),
+    }
+    Ok(())
 }
