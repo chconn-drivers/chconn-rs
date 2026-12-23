@@ -9,6 +9,7 @@ use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
 use crate::types::{Bf16, I256, U256};
+use crate::value::Unit;
 
 /// Any supported column. Build one with [`AnyColumn::for_type`].
 #[derive(Debug, Clone)]
@@ -58,15 +59,17 @@ impl AnyColumn {
             T::Bool => Self::Bool(Num::new()),
             T::Int16 => Self::I16(Num::new()),
             T::Enum16(v) => Self::I16(Num::with_default(lowest(v))),
-            T::UInt16 | T::Date => Self::U16(Num::new()),
-            T::Int32 | T::Date32 | T::Decimal(..=9, _) | T::Time => Self::I32(Num::new()),
-            T::UInt32 | T::DateTime(_) | T::Ipv4 => Self::U32(Num::new()),
+            T::UInt16 => Self::U16(Num::new()),
+            T::Date => Self::U16(Num::with_unit(Unit::Days)),
+            T::Int32 | T::Decimal(..=9, _) => Self::I32(Num::new()),
+            T::Date32 => Self::I32(Num::with_unit(Unit::Days)),
+            T::Time => Self::I32(Num::with_unit(Unit::Time(0))),
+            T::UInt32 | T::Ipv4 => Self::U32(Num::new()),
+            T::DateTime(_) => Self::U32(Num::with_unit(Unit::DateTime(0))),
             T::Time64(p) if *p > 9 => return Err(Error::Unsupported(t.to_string())),
-            T::Int64
-            | T::DateTime64(..)
-            | T::Decimal(10..=18, _)
-            | T::Time64(_)
-            | T::Interval(_) => Self::I64(Num::new()),
+            T::DateTime64(p, _) => Self::I64(Num::with_unit(Unit::DateTime(*p))),
+            T::Time64(p) => Self::I64(Num::with_unit(Unit::Time(*p))),
+            T::Int64 | T::Decimal(10..=18, _) | T::Interval(_) => Self::I64(Num::new()),
             T::UInt64 => Self::U64(Num::new()),
             T::Int128 | T::Decimal(19..=38, _) => Self::I128(Num::new()),
             T::UInt128 => Self::U128(Num::new()),
@@ -99,6 +102,20 @@ impl AnyColumn {
             T::Json(p) => Self::Json(Box::new(Json::new(p)?)),
             other => return Err(Error::Unsupported(other.to_string())),
         })
+    }
+
+    /// The unit of a time column, or of the times in a `Nullable` or
+    /// `LowCardinality` one.
+    pub(crate) fn unit(&self) -> Option<Unit> {
+        match self {
+            Self::U16(c) => c.unit,
+            Self::I32(c) => c.unit,
+            Self::U32(c) => c.unit,
+            Self::I64(c) => c.unit,
+            Self::Nullable(c) => c.inner().unit(),
+            Self::LowCardinality(c) => c.dict().unit(),
+            _ => None,
+        }
     }
 }
 

@@ -19,7 +19,7 @@ use crate::Value;
 use crate::codec::column::{AnyColumn, DynValue, Json, JsonValue, Order, Str, decode_shared};
 use crate::codec::types::ChType;
 use crate::error::Error;
-use crate::value::{I256_NAME, U256_NAME, VALUE_NAME};
+use crate::value::{I256_NAME, U256_NAME, Unit, VALUE_NAME};
 
 /// A deserialize error; becomes the crate [`Error`] it holds.
 #[derive(Debug)]
@@ -74,6 +74,32 @@ impl DeError {
             };
         }
         self
+    }
+}
+
+/// A newtype struct reads as the value in it.
+macro_rules! newtype {
+    () => {
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            v: V,
+        ) -> Result<V::Value, DeError> {
+            v.visit_newtype_struct(self)
+        }
+    };
+}
+
+/// Checks the unit of a time helper against its column's; plain integers have
+/// none.
+fn same_unit(helper: Unit, column: Option<Unit>) -> Result<(), DeError> {
+    match column {
+        Some(own) if own != helper => Err(DeError(Error::Schema {
+            column: String::new(),
+            expected: format!("the {helper} of the serde helper"),
+            got: format!("a value of {own}"),
+        })),
+        _ => Ok(()),
     }
 }
 
@@ -377,7 +403,8 @@ impl<'de> Deserializer<'de> for Cell<'de> {
             let id = c.get(self.row);
             let word = |b: &[u8]| u64::from_be_bytes(b.try_into().expect("8 bytes"));
             let words = [word(&id[..8]), word(&id[8..])];
-            return v.visit_seq(de::value::SeqDeserializer::new(words.into_iter()));
+            let words = words.into_iter().map(|w| ValueDe(Value::U64(w)));
+            return v.visit_seq(SeqDeserializer::new(words));
         }
         let got = match self.col {
             AnyColumn::FixedStr(c) => c.get(self.row).len(),
@@ -495,14 +522,19 @@ impl<'de> Deserializer<'de> for Cell<'de> {
     }
 
     /// A [`Value`] reads an `Int256` or `UInt256` as such (see
-    /// [`VALUE_NAME`]); any other newtype struct reads the value inside.
+    /// [`VALUE_NAME`]); any other newtype struct reads the value inside, a
+    /// time helper's only from a column of its unit.
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
         v: V,
     ) -> Result<V::Value, DeError> {
+        if let Some(unit) = Unit::named(name) {
+            inner_first!(self, v, deserialize_newtype_struct(name));
+            same_unit(unit, self.col.unit())?;
+        }
         if name != VALUE_NAME {
-            return self.visit(v);
+            return v.visit_newtype_struct(self);
         }
         inner_first!(self, v, deserialize_newtype_struct(name));
         match self.col {
@@ -756,9 +788,11 @@ impl<'de> Deserializer<'de> for Byte {
         deserialize_f32 deserialize_f64
     }
 
+    newtype!();
+
     forward_to_deserialize_any! {
         bool u8 char str string bytes byte_buf option unit unit_struct
-        newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        seq tuple tuple_struct map struct enum identifier ignored_any
     }
 }
 
@@ -922,9 +956,11 @@ impl<'de> Deserializer<'de> for Pair<'de> {
         false
     }
 
+    newtype!();
+
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        bytes byte_buf option unit unit_struct seq tuple
         tuple_struct map struct enum identifier ignored_any
     }
 }
@@ -1056,13 +1092,9 @@ impl<'de> MapAccess<'de> for Object<'de> {
     ) -> Result<Option<K::Value>, DeError> {
         self.entry = self.entries.next();
         match &self.entry {
-            None => return Ok(None),
-            Some((Cow::Borrowed(k), _)) => {
-                seed.deserialize(de::value::BorrowedStrDeserializer::new(k))
-            }
-            Some((Cow::Owned(k), _)) => seed.deserialize(k.as_str().into_deserializer()),
+            Some((k, _)) => seed.deserialize(Key(k.clone())).map(Some),
+            None => Ok(None),
         }
-        .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeError> {
@@ -1078,6 +1110,39 @@ impl<'de> MapAccess<'de> for Object<'de> {
 
     fn size_hint(&self) -> Option<usize> {
         Some(self.entries.len())
+    }
+}
+
+/// A key of a JSON object.
+struct Key<'a>(Cow<'a, str>);
+
+impl<'de> Deserializer<'de> for Key<'de> {
+    type Error = DeError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+        match self.0 {
+            Cow::Borrowed(k) => v.visit_borrowed_str(k),
+            Cow::Owned(k) => v.visit_string(k),
+        }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, DeError> {
+        self.0
+            .into_deserializer()
+            .deserialize_enum(name, variants, v)
+    }
+
+    newtype!();
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct seq tuple
+        tuple_struct map struct identifier ignored_any
     }
 }
 
@@ -1099,9 +1164,11 @@ impl<'de> Deserializer<'de> for ObjectDe<'de> {
         false
     }
 
+    newtype!();
+
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        bytes byte_buf unit unit_struct seq tuple
         tuple_struct map struct enum identifier ignored_any
     }
 }
@@ -1189,7 +1256,10 @@ fn shared_value(cell: Cell<'_>) -> Result<Value, DeError> {
             Value::Tuple(vec![Value::Object(named.collect::<Result<_, _>>()?)])
         }
         AnyColumn::Json(c) => object(json_object(c, row)?)?,
-        _ => Value::deserialize(cell)?,
+        col => match (col.unit(), Value::deserialize(cell)?) {
+            (Some(unit), v) if v != Value::Null => Value::Ticks(unit, Box::new(v)),
+            (_, v) => v,
+        },
     })
 }
 
@@ -1232,6 +1302,7 @@ impl ValueDe {
             Value::U128(x) => v.visit_u128(x),
             Value::I256(x) => v.visit_bytes(&x.0),
             Value::U256(x) => v.visit_bytes(&x.0),
+            Value::Ticks(_, x) => ValueDe(*x).visit(v),
             Value::F32(x) => v.visit_f32(x),
             Value::F64(x) => v.visit_f64(x),
             Value::String(x) => v.visit_string(x),
@@ -1307,8 +1378,10 @@ impl<'de> Deserializer<'de> for ValueDe {
 
     fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         match self.0 {
-            Value::String(x) => v.visit_seq(SeqDeserializer::new(x.into_bytes().into_iter())),
-            Value::Bytes(x) => v.visit_seq(SeqDeserializer::new(x.into_iter())),
+            Value::String(x) => ValueDe(Value::Bytes(x.into_bytes())).deserialize_seq(v),
+            Value::Bytes(x) => v.visit_seq(SeqDeserializer::new(
+                x.into_iter().map(|b| ValueDe(Value::U8(b))),
+            )),
             Value::Map(m) => v.visit_seq(SeqDeserializer::new(
                 m.into_iter()
                     .map(|(k, x)| ValueDe(Value::Array(vec![k, x]))),
@@ -1346,7 +1419,7 @@ impl<'de> Deserializer<'de> for ValueDe {
         false
     }
 
-    /// As [`Cell`] reads it for a [`Value`].
+    /// As [`Cell`] reads it.
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
@@ -1355,7 +1428,14 @@ impl<'de> Deserializer<'de> for ValueDe {
         match self.0 {
             Value::I256(x) if name == VALUE_NAME => v.visit_enum(Wide(I256_NAME, x.0)),
             Value::U256(x) if name == VALUE_NAME => v.visit_enum(Wide(U256_NAME, x.0)),
-            x => ValueDe(x).visit(v),
+            x if name == VALUE_NAME => ValueDe(x).visit(v),
+            Value::Ticks(own, x) => {
+                if let Some(unit) = Unit::named(name) {
+                    same_unit(unit, Some(own))?;
+                }
+                v.visit_newtype_struct(ValueDe(Value::Ticks(own, x)))
+            }
+            x => v.visit_newtype_struct(ValueDe(x)),
         }
     }
 

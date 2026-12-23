@@ -28,6 +28,59 @@ pub(crate) const STRUCT_NAME: &str = "\0chconn::Struct";
 /// As [`STRUCT_NAME`], for a struct with a skipped field.
 pub(crate) const PARTIAL_NAME: &str = "\0chconn::Partial";
 
+/// What a time column counts, since 1970 or midnight.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// Days: `Date` and `Date32`.
+    Days,
+    /// Ticks of `DateTime64` with this precision; `DateTime` is 0.
+    DateTime(u8),
+    /// Ticks of `Time64` with this precision; `Time` is 0.
+    Time(u8),
+}
+
+/// The newtype struct each time helper of [`crate::serde`] writes and reads
+/// its integer as, so that a column of another unit refuses it.
+const UNITS: [(&str, Unit); 9] = [
+    ("\0chconn::Date", Unit::Days),
+    ("\0chconn::DateTime64(0)", Unit::DateTime(0)),
+    ("\0chconn::DateTime64(3)", Unit::DateTime(3)),
+    ("\0chconn::DateTime64(6)", Unit::DateTime(6)),
+    ("\0chconn::DateTime64(9)", Unit::DateTime(9)),
+    ("\0chconn::Time64(0)", Unit::Time(0)),
+    ("\0chconn::Time64(3)", Unit::Time(3)),
+    ("\0chconn::Time64(6)", Unit::Time(6)),
+    ("\0chconn::Time64(9)", Unit::Time(9)),
+];
+
+impl Unit {
+    /// The unit of a helper, by the name of its newtype struct.
+    pub(crate) fn named(name: &str) -> Option<Unit> {
+        if !name.starts_with('\0') {
+            return None;
+        }
+        UNITS.iter().find(|(n, _)| *n == name).map(|&(_, u)| u)
+    }
+
+    fn name(self) -> &'static str {
+        let unit = UNITS.iter().find(|&&(_, u)| u == self);
+        unit.expect("the unit of a helper").0
+    }
+}
+
+impl fmt::Display for Unit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unit::Days => f.write_str("Date or Date32"),
+            Unit::DateTime(0) => f.write_str("DateTime or DateTime64(0)"),
+            Unit::DateTime(p) => write!(f, "DateTime64({p})"),
+            Unit::Time(0) => f.write_str("Time or Time64(0)"),
+            Unit::Time(p) => write!(f, "Time64({p})"),
+        }
+    }
+}
+
 /// What a collected object was ([`OBJECT_NAME`] for a [`Value`]), and its own
 /// entries: one more, the last, has that as its name, but may be left out for
 /// a [`Value`] whose own last entry has no such name.
@@ -109,6 +162,9 @@ pub enum Value {
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
     Object(Vec<(String, Value)>),
+    /// Only inside this crate: the integer of a time, with its unit.
+    #[doc(hidden)]
+    Ticks(Unit, Box<Value>),
 }
 
 impl Serialize for Value {
@@ -151,6 +207,7 @@ impl Serialize for NotNull<'_> {
             Value::U128(v) => s.serialize_u128(*v),
             Value::I256(v) => s.serialize_newtype_struct(I256_NAME, &Raw(&v.0)),
             Value::U256(v) => s.serialize_newtype_struct(U256_NAME, &Raw(&v.0)),
+            Value::Ticks(unit, v) => s.serialize_newtype_struct(unit.name(), &NotNull(v, self.1)),
             Value::F32(v) => s.serialize_f32(*v),
             Value::F64(v) => s.serialize_f64(*v),
             Value::String(v) => s.serialize_str(v),

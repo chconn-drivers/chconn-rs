@@ -10,6 +10,13 @@
 //! `chrono` helpers and truncated toward zero by the `time` ones, as in the
 //! `clickhouse` crate.
 //!
+//! A date or time helper is for the columns of its unit: `datetime64::millis`
+//! for `DateTime64(3)`, and it is an error on a `DateTime64(6)`, a `DateTime`
+//! or a `Time64(3)`. A column of plain integers takes and gives the ticks of
+//! any helper. The unit is not checked when serde keeps a copy of the value
+//! first: reading an enum that is `untagged` or has a `tag`, or a field with
+//! `#[serde(flatten)]`.
+//!
 //! ```
 //! # #[cfg(all(feature = "uuid", feature = "derive"))] {
 //! # use uuid_crate as uuid;
@@ -69,6 +76,42 @@ macro_rules! option {
             }
         }
     };
+}
+
+/// Reads the integer of a time helper; `name` is the newtype struct it was
+/// written as (see `UNITS` in `value.rs`).
+#[cfg(any(feature = "chrono", feature = "time"))]
+fn read<'de, T, D>(name: &'static str, d: D) -> Result<T, D::Error>
+where
+    T: ::serde::Deserialize<'de>,
+    D: ::serde::Deserializer<'de>,
+{
+    use ::serde::de::{Deserializer, Error, IntoDeserializer, Visitor};
+
+    struct Ticks<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: ::serde::Deserialize<'de>> Visitor<'de> for Ticks<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(std::any::type_name::<T>())
+        }
+
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<T, D::Error> {
+            T::deserialize(d)
+        }
+
+        // A format may give the integer without the newtype struct.
+        fn visit_i64<E: Error>(self, v: i64) -> Result<T, E> {
+            T::deserialize(v.into_deserializer())
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<T, E> {
+            T::deserialize(v.into_deserializer())
+        }
+    }
+
+    d.deserialize_newtype_struct(name, Ticks(std::marker::PhantomData))
 }
 
 pub mod ipv4;

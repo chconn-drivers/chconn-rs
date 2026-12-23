@@ -6,6 +6,7 @@ use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::DecodeError;
 use crate::types::{Bf16, I256, U256};
+use crate::value::Unit;
 
 /// A scalar whose wire form is its little-endian bytes.
 pub trait FixedWidth: bytemuck::Pod + Send + Sync {
@@ -79,6 +80,8 @@ pub struct Num<T: FixedWidth> {
     pub(super) v: Vec<T>,
     /// The default of an Enum, for others `None`: 0.
     default: Option<T>,
+    /// What the integers of a time column count.
+    pub(super) unit: Option<Unit>,
 }
 
 impl<T: FixedWidth> Num<T> {
@@ -86,6 +89,7 @@ impl<T: FixedWidth> Num<T> {
         Self {
             v: Vec::new(),
             default: None,
+            unit: None,
         }
     }
 
@@ -97,6 +101,14 @@ impl<T: FixedWidth> Num<T> {
         Self {
             v: Vec::new(),
             default,
+            unit: None,
+        }
+    }
+
+    pub(super) fn with_unit(unit: Unit) -> Self {
+        Self {
+            unit: Some(unit),
+            ..Self::new()
         }
     }
 

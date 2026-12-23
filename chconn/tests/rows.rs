@@ -1887,6 +1887,46 @@ async fn structs_match_tuple_names() {
 }
 
 #[tokio::test]
+async fn newtype_fields_roundtrip() {
+    use std::collections::BTreeMap;
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
+    struct W<T>(T);
+    #[derive(Row, Serialize, Deserialize, Debug, PartialEq)]
+    struct New {
+        id: W<u64>,
+        t: W<(u8, String)>,
+        a: W<Vec<W<i32>>>,
+        n: Option<W<String>>,
+        o: W<Option<i64>>,
+        m: W<BTreeMap<W<String>, W<Vec<u8>>>>,
+        l: W<Option<String>>,
+    }
+    let rows: Vec<New> = (0..4)
+        .map(|i| New {
+            id: W(i),
+            t: W((i as u8, format!("s{i}"))),
+            a: W((0..i as i32).map(W).collect()),
+            n: (i % 2 == 0).then(|| W(format!("n{i}"))),
+            o: W((i % 2 == 1).then_some(i as i64)),
+            m: W([(W(format!("k{i}")), W(vec![1, i as u8]))].into()),
+            l: W((i % 2 == 0).then(|| "low".into())),
+        })
+        .collect();
+    let got = roundtrip(
+        &mut conn,
+        "row_newtypes",
+        "id UInt64, t Tuple(UInt8, String), a Array(Int32), n Nullable(String), \
+         o Nullable(Int64), m Map(String, String), l LowCardinality(Nullable(String))",
+        &rows,
+    )
+    .await;
+    assert_eq!(got, rows);
+}
+
+#[tokio::test]
 async fn map_rows_roundtrip() {
     use std::collections::{BTreeMap, HashMap};
     let Some(mut conn) = connect().await else {
