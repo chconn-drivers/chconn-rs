@@ -173,6 +173,11 @@ impl Variant {
         &self.names
     }
 
+    /// To write a name in another way; the members keep their order.
+    pub(crate) fn names_mut(&mut self) -> &mut [String] {
+        &mut self.names
+    }
+
     /// Each member's type, as [`names`](Self::names); `None` for a
     /// Dynamic's shared variant.
     pub(crate) fn types(&self) -> &[Option<ChType>] {

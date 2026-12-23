@@ -1009,3 +1009,36 @@ async fn variants_read_are_written_again_whole_or_refused() {
         exec(&mut conn, &format!("DROP TABLE {t}"), &exp).await;
     }
 }
+
+/// A typed path `skip`, which 24.8 writes in the header without quotes, is
+/// not the keyword.
+#[tokio::test]
+async fn typed_path_skip_is_read_and_written() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let exp = experimental(&mut conn).await;
+    let t = "chconn_test_js_skip";
+    exec(&mut conn, &format!("DROP TABLE IF EXISTS {t}"), &exp).await;
+    let sql = format!("CREATE TABLE {t} (j JSON(`skip` UInt8, SKIP b)) ENGINE = Memory");
+    exec(&mut conn, &sql, &exp).await;
+    let sql = format!(r#"INSERT INTO {t} SELECT '{{"skip": 7, "a": 1, "b": 2}}'"#);
+    exec(&mut conn, &sql, &exp).await;
+    let sql = format!("SELECT j FROM {t}");
+    let mut sel = with(conn.query(&sql), &exp).select_any().await.unwrap();
+    assert!(sel.next().await.unwrap());
+    let col = sel.columns()[0].clone();
+    assert!(!sel.next().await.unwrap());
+    drop(sel);
+    let AnyColumn::Json(j) = &col else {
+        panic!("{col:?}")
+    };
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["skip", "a"]);
+    let sql = format!("INSERT INTO {t}");
+    let mut ins = with(conn.query(&sql), &exp).insert().await.unwrap();
+    ins.write(&vec![col]).await.unwrap();
+    ins.finish().await.unwrap();
+    let sql = format!("SELECT toString((j.skip, j.a::Int64)) FROM {t}");
+    assert_eq!(texts(&mut conn, &sql, &exp).await, ["(7,1)"; 2]);
+    exec(&mut conn, &format!("DROP TABLE {t}"), &exp).await;
+}

@@ -5380,7 +5380,7 @@ fn dynamic_block_read_goes_to_servers_of_its_order() {
         (26, 8),
     ];
     // The types as sent, and the first and last of ALL that take them.
-    let cases: [(&[&str], usize, usize); 14] = [
+    let cases: [(&[&str], usize, usize); 20] = [
         (&["Tuple(a UInt8)", "Tuple(from UInt8)"], 0, 5),
         (&["Tuple(`from` UInt8)", "Tuple(a UInt8)"], 7, 7),
         (&["Tuple(a UInt8)", "Tuple(select UInt8)"], 0, 3),
@@ -5397,6 +5397,14 @@ fn dynamic_block_read_goes_to_servers_of_its_order() {
             7,
         ),
         (&["Array(Variant(Int8, Nested(a UInt8)))"], 0, 7),
+        // The JSON path skip, bare to 24.8, and the keyword.
+        (&["JSON(a UInt8)", "JSON(skip UInt8)"], 0, 1),
+        (&["JSON(`skip` UInt8)", "JSON(a UInt8)"], 3, 7),
+        (&["JSON(a UInt8)", "JSON(skip Array(UInt8))"], 0, 1),
+        (&["JSON(SKIP a)", "JSON(a UInt8)"], 0, 7),
+        (&["Tuple(a UInt8)", "Tuple(skip UInt8)"], 0, 7),
+        // A quote in a quoted name.
+        (&["Tuple(`a``from` UInt8)", "Tuple(`a``z` UInt8)"], 0, 7),
         (&["Array(Variant(Int8, Nested(from UInt8)))"], 0, 7),
         (
             &["Array(Variant(Nested(a UInt8), Nested(values UInt8)))"],

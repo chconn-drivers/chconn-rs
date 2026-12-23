@@ -271,6 +271,7 @@ fn parse_as(s: &str, sent: bool) -> Result<ChType> {
         sent,
         bare: None,
         ordered: true,
+        bare_skips: Vec::new(),
     };
     let t = p.ty(1)?;
     p.ws();
@@ -289,6 +290,8 @@ struct Parser<'a> {
     /// has these words bare orders differently.
     bare: Option<&'static [&'static str]>,
     ordered: bool,
+    /// Where the typed JSON paths `skip` without quotes are.
+    bare_skips: Vec<usize>,
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -724,10 +727,16 @@ impl<'a> Parser<'a> {
         let first = match self.peek() {
             Some(b'`') => self.quoted(b'`')?,
             _ => {
+                let at = self.pos;
                 let word = self.ident()?;
-                // SKIP and REGEXP read in any case, as the server does.
-                if word.eq_ignore_ascii_case("SKIP") && self.skip_arg(p)? {
-                    return Ok(());
+                // SKIP and REGEXP read in any case, as the server does; it
+                // writes the keyword in capitals, and before 25.8 a typed path
+                // of that name without quotes.
+                if word.eq_ignore_ascii_case("SKIP") {
+                    if (!self.sent || word == "SKIP") && self.skip_arg(p)? {
+                        return Ok(());
+                    }
+                    self.bare_skips.push(at);
                 }
                 word.to_string()
             }
@@ -773,7 +782,13 @@ impl<'a> Parser<'a> {
                 } else {
                     self.pos = at;
                     let first = self.ident()?.to_string();
-                    p.skip.push(self.json_path(first)?);
+                    let path = self.json_path(first)?;
+                    if self.sent && self.peek() == Some(b'(') {
+                        // The type of a typed path.
+                        self.pos = at;
+                        return Ok(false);
+                    }
+                    p.skip.push(path);
                 }
             }
             _ => return Ok(false),
@@ -932,29 +947,50 @@ pub(crate) fn orders_as(server: (u64, u64), names: &[String]) -> bool {
     !names.iter().any(words)
         || bare_words(server).all(|bare| {
             names.iter().map(|n| spelled(n, bare)).is_sorted()
-                && names.iter().all(|n| {
-                    let mut p = Parser {
-                        src: n,
-                        pos: 0,
-                        sent: true,
-                        bare: Some(bare),
-                        ordered: true,
-                    };
-                    // One not parsed is the shared variant.
-                    p.ty(1).is_err() || p.ordered
-                })
+                && names.iter().all(|n| parsed(n, Some(bare)).ordered)
         })
 }
 
+/// The parser after `name`, or the part of it that parses: the shared variant
+/// among a Dynamic's names is no type.
+fn parsed<'a>(name: &'a str, bare: Option<&'static [&'static str]>) -> Parser<'a> {
+    let mut p = Parser {
+        src: name,
+        pos: 0,
+        sent: true,
+        bare,
+        ordered: true,
+        bare_skips: Vec::new(),
+    };
+    let _ = p.ty(1);
+    p
+}
+
+/// The type name `name` as a server wrote it, with quotes around each typed
+/// JSON path `skip`: 24.8 leaves them out, and then reads its own name as the
+/// keyword.
+pub(crate) fn quote_skips(name: &str) -> Cow<'_, str> {
+    let skip = |w: &[u8]| w.eq_ignore_ascii_case(b"skip");
+    if !name.contains("JSON(") || !name.as_bytes().windows(4).any(skip) {
+        return name.into();
+    }
+    let mut quoted = name.to_string();
+    for at in parsed(name, None).bare_skips.into_iter().rev() {
+        quoted.insert(at + "skip".len(), '`');
+        quoted.insert(at, '`');
+    }
+    quoted.into()
+}
+
 /// The type name `name`, written by a server or `Display`, as one that has
-/// the words `bare` without quotes writes it.
+/// the words `bare` without quotes writes it. A typed JSON path `skip` has its
+/// quotes in `name`, see [`quote_skips`].
 fn spelled(name: &str, bare: &[&str]) -> String {
     let mut out = String::with_capacity(name.len());
     let unquoted = |s: &str, out: &mut String| {
         for part in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
             let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
             let is = |w: &&str| word.eq_ignore_ascii_case(w);
-            // A bare `skip` may be the keyword.
             if ["from", "select", "values"].iter().any(is) && !bare.iter().any(is) {
                 out.push_str(&format!("`{word}`{}", &part[word.len()..]));
             } else {
@@ -966,8 +1002,9 @@ fn spelled(name: &str, bare: &[&str]) -> String {
     while let Some(at) = rest.find(['`', '\'']) {
         let b = rest.as_bytes();
         let mut end = at + 1;
-        while end < b.len() && b[end] != b[at] {
-            end += 1 + usize::from(b[end] == b'\\');
+        // A doubled quote is one in the name.
+        while end < b.len() && (b[end] != b[at] || b.get(end + 1) == Some(&b[at])) {
+            end += 1 + usize::from(b[end] == b'\\' || b[end] == b[at]);
         }
         if end >= b.len() {
             break;
@@ -1732,5 +1769,24 @@ mod tests {
                 t
             );
         }
+    }
+
+    /// A server writes the keyword SKIP in capitals, and before 25.8 the path
+    /// `skip` without quotes.
+    #[test]
+    fn bare_skip_of_a_server_is_a_path() {
+        for (sent, want) in [
+            ("JSON(skip UInt8)", "JSON(`skip` UInt8)"),
+            (
+                "JSON(a Int8, skip Array(UInt8), SKIP skip, SKIP REGEXP 'x')",
+                "JSON(a Int8, `skip` Array(UInt8), SKIP skip, SKIP REGEXP 'x')",
+            ),
+            ("JSON(SKIP Array(UInt8))", "JSON(`SKIP` Array(UInt8))"),
+            ("JSON(SKIP a.b, SKIP `c d`)", "JSON(SKIP `a.b`, SKIP `c d`)"),
+        ] {
+            assert_eq!(parse_sent(sent).unwrap().to_string(), want, "{sent}");
+        }
+        // By hand it is the keyword, in any case.
+        assert_eq!(parse("JSON(skip a)").unwrap().to_string(), "JSON(SKIP a)");
     }
 }

@@ -7,6 +7,8 @@
 //! then the type list, V2 (`2`) only the type list; then the Variant's
 //! prefix. The types are listed per block, so they can change between blocks.
 
+use std::borrow::Cow;
+
 use super::kinds::{Budget, Pick};
 use super::shared::{SHARED, SharedWriters};
 use super::variant::push_one;
@@ -15,6 +17,7 @@ use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
     ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, orders_as, parse, parse_sent,
+    quote_skips,
 };
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
@@ -317,6 +320,11 @@ impl Column for Dynamic {
             )));
         }
         let mut variant = Variant::from_sorted(members);
+        for name in variant.names_mut() {
+            if let Cow::Owned(quoted) = quote_skips(name) {
+                *name = quoted;
+            }
+        }
         // The shared variant's values too.
         variant.set_layout(self.layout);
         variant.read_prefix(r)?;
