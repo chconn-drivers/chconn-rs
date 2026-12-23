@@ -362,6 +362,12 @@ impl<S: TupleColumns> Column for Tuple<S> {
         }
     }
 
+    fn push_zero(&mut self) {
+        for i in 0..self.columns.element_count() {
+            self.columns.element_mut(i).push_zero();
+        }
+    }
+
     /// The first element's length, 0 for a tuple without elements.
     fn len(&self) -> usize {
         if self.columns.element_count() == 0 {
