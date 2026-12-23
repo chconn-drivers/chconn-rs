@@ -5901,3 +5901,53 @@ fn enum_default_is_its_lowest_value() {
         assert_eq!(bytes(col), want, "{ty}");
     }
 }
+
+/// -0.0 is not 0.0, nor one NaN another: each keeps its bits in a dictionary.
+#[test]
+fn lowcard_floats_keep_their_bits() {
+    let bits = [
+        0,
+        1 << 63,
+        0x7FF8 << 48,
+        0xFFF8 << 48,
+        (0x7FF8 << 48) | 1,
+        0,
+    ];
+    for ty in [
+        "LowCardinality(Float64)",
+        "LowCardinality(Nullable(Float64))",
+        "SimpleAggregateFunction(any, LowCardinality(Float64))",
+    ] {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let new = || match AnyColumn::for_type(&t).unwrap() {
+            AnyColumn::LowCardinality(c) => c,
+            c => panic!("{c:?}"),
+        };
+        let mut c = new();
+        for b in bits {
+            c.push_value(|c| {
+                let AnyColumn::F64(c) = c else { panic!() };
+                c.push(f64::from_bits(b));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut w = Vec::new();
+        c.write_prefix(&mut w);
+        c.write(&mut w);
+        let mut got = new();
+        let mut r = Reader::new(&w);
+        got.read_prefix(&mut r).unwrap();
+        got.read(&mut r, bits.len()).unwrap();
+        let values = match got.dict() {
+            AnyColumn::Nullable(n) => n.inner(),
+            d => d,
+        };
+        let AnyColumn::F64(values) = values else {
+            panic!()
+        };
+        for (i, b) in bits.into_iter().enumerate() {
+            assert_eq!(values.values()[got.key(i)].to_bits(), b, "{ty}, row {i}");
+        }
+    }
+}
