@@ -3,7 +3,7 @@
 use super::column::kinds::{Budget, Kinds, KindsState, MAX_ROWS, read_kinds, read_rows};
 use super::column::{AnyColumn, Column, ColumnSet, StrLayout};
 use super::reader::Reader;
-use super::types::{ChType, parse};
+use super::types::{ChType, parse_sent, quote_skips};
 use super::write::{put_i32, put_string, put_u8, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -383,7 +383,7 @@ fn decode_column(
         match &parsed {
             Some(t) => Ok(t.clone()),
             None => {
-                let t = parse(type_name).map_err(wire_error)?;
+                let t = parse_sent(type_name).map_err(wire_error)?;
                 parsed = Some(t.clone());
                 Ok(t)
             }
@@ -571,7 +571,7 @@ pub(crate) fn encode_column(
         h.name
     );
     put_string(w, h.name.as_bytes());
-    put_string(w, h.type_name.as_bytes());
+    put_string(w, quote_skips(&h.type_name).as_bytes());
     if o.custom_serialization() {
         put_u8(w, 0);
     }

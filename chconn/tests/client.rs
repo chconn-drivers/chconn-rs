@@ -1409,6 +1409,8 @@ async fn variant_type_order_matches_server() {
     conn.exec("SET allow_suspicious_variant_types = 1")
         .await
         .unwrap();
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_variant_type = 1").await;
     conn.exec("DROP TABLE IF EXISTS chconn_test_variant_order")
         .await
         .unwrap();
@@ -1419,11 +1421,16 @@ async fn variant_type_order_matches_server() {
         "Variant(Enum8('a' = 1, 'b' = -2), Enum8('b' = 1, 'a' = -2))",
         "Nullable(JSON)",
     ] {
-        conn.exec(&format!(
-            "CREATE TABLE chconn_test_variant_order (c {t}) ENGINE = Memory"
-        ))
-        .await
-        .unwrap();
+        let made = conn
+            .exec(&format!(
+                "CREATE TABLE chconn_test_variant_order (c {t}) ENGINE = Memory"
+            ))
+            .await;
+        match made {
+            // 24.8 has no Nullable(JSON).
+            Err(Error::Server(e)) if t == "Nullable(JSON)" && e.code == 43 => continue,
+            r => r.unwrap(),
+        }
         let mut sel = conn
             .query(
                 "SELECT type FROM system.columns \
@@ -1930,7 +1937,7 @@ async fn json_roundtrip() {
         ("JSON(a.b UInt32)", 0),
         ("JSON(max_dynamic_paths=1, a.b UInt32)", 1),
     ] {
-        let mut sel = exp(
+        let sel = exp(
             conn.query(&format!(
                 "SELECT j2, CAST(dynamicType(j2.arr) AS String) \
                  FROM (SELECT id, j::{ty} AS j2 FROM chconn_test_json) ORDER BY id"
@@ -1938,8 +1945,12 @@ async fn json_roundtrip() {
             known,
         )
         .select_any()
-        .await
-        .unwrap();
+        .await;
+        let mut sel = match sel {
+            // 24.8 casts only a String to JSON.
+            Err(Error::Server(e)) if min_shared > 0 && e.code == 53 => continue,
+            r => r.unwrap(),
+        };
         assert!(sel.next().await.unwrap());
         let AnyColumn::Json(j) = &sel.columns()[0] else {
             panic!("j: {:?}", sel.columns()[0])
@@ -1985,6 +1996,8 @@ async fn shared_decimal_tag_follows_its_precision() {
     let Some(mut conn) = connect().await else {
         return;
     };
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_dynamic_type = 1").await;
     for (p, tag) in [
         (2, 0x19),
         (9, 0x19),
@@ -2006,9 +2019,12 @@ async fn shared_decimal_tag_follows_its_precision() {
         let DynValue::Shared(b) = d.get(0) else {
             panic!("{sql}: not a shared value")
         };
-        assert_eq!((b[0], b[1], b[2]), (tag, p, 2), "{sql}");
+        assert_eq!((b[0], b[2]), (tag, 2), "{sql}");
+        // 24.8 gives the most digits of the size.
+        let most = [9, 18, 38, 76][usize::from(tag - 0x19)];
+        assert!(b[1] == p || b[1] == most, "{sql}: {}", b[1]);
         let (t, col) = decode_shared(b).unwrap();
-        assert_eq!(t, ChType::Decimal(p, 2), "{sql}");
+        assert_eq!(t, ChType::Decimal(b[1], 2), "{sql}");
         let v = match &col {
             AnyColumn::I32(n) => i128::from(n.values()[0]),
             AnyColumn::I64(n) => i128::from(n.values()[0]),
@@ -2155,6 +2171,285 @@ async fn settle_after_dropped_insert() {
     assert!(!conn.is_broken());
     assert_select_42(&mut conn).await;
     conn.exec("DROP TABLE chconn_test_settle_insert")
+        .await
+        .unwrap();
+}
+
+/// A Variant's members stay in the server's order, which follows the names as
+/// that server writes them: some plain Tuple names in quotes (which ones
+/// depends on the version), and `Nested` as itself.
+#[tokio::test]
+async fn variant_members_keep_the_server_order() {
+    use chconn::codec::column::{DynValue, decode_shared};
+    use chconn::codec::types::{ChType, parse};
+    /// Row `i` of `col`, a Variant or an Array of one: its member's type and
+    /// value, a UInt8 alone or in a Tuple or Nested.
+    fn member(ty: &ChType, col: &AnyColumn, i: usize) -> (ChType, u8) {
+        match (ty, col) {
+            (ChType::Array(ty), AnyColumn::Array(a)) => member(ty, a.inner(), a.range(i).start),
+            (ChType::Variant(types), AnyColumn::Variant(v)) => {
+                let d = v.discriminator(i).unwrap();
+                let mut col = v.variant(d);
+                let mut i = v.offset(i);
+                loop {
+                    match col {
+                        AnyColumn::Array(a) => (i, col) = (a.range(i).start, a.inner()),
+                        AnyColumn::Tuple(t) => col = &t.columns()[0],
+                        AnyColumn::U8(n) => return (types[usize::from(d)].clone(), n.values()[i]),
+                        c => panic!("member {c:?}"),
+                    }
+                }
+            }
+            (t, c) => panic!("{t}: {c:?}"),
+        }
+    }
+    fn push(c: &mut AnyColumn, x: u8) {
+        match c {
+            AnyColumn::Array(a) => _ = a.push_with(|c| push(c, x)),
+            AnyColumn::Tuple(t) => push(&mut t.columns_mut()[0], x),
+            AnyColumn::U8(n) => n.push(x),
+            c => panic!("member {c:?}"),
+        }
+    }
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    conn.exec("SET allow_suspicious_variant_types = 1")
+        .await
+        .unwrap();
+    // Not every version has these.
+    for name in ["variant", "dynamic"] {
+        let _ = conn
+            .exec(&format!("SET allow_experimental_{name}_type = 1"))
+            .await;
+    }
+    let cases: [&[&str]; 3] = [
+        &["Tuple(a UInt8)", "Tuple(`table` UInt8)"],
+        &[
+            "Tuple(z UInt8)",
+            "Tuple(`from` UInt8)",
+            "Tuple(`Values` UInt8)",
+            "Tuple(Z UInt8)",
+            "Tuple(`all` UInt8)",
+        ],
+        &["Nested(a UInt8)", "UInt8", "Tuple(`distinct` UInt8)"],
+    ];
+    for members in cases {
+        let variant = format!("Variant({})", members.join(", "));
+        conn.exec("DROP TABLE IF EXISTS chconn_test_member_order")
+            .await
+            .unwrap();
+        conn.exec(&format!(
+            "CREATE TABLE chconn_test_member_order (id UInt8, v {variant}) ENGINE = Memory"
+        ))
+        .await
+        .unwrap();
+        for (i, m) in members.iter().enumerate() {
+            // 24.8 puts a constant in the wrong member.
+            let value = match m {
+                m if m.starts_with("Nested") => format!("[tuple(materialize({i}))]"),
+                m if m.starts_with("Tuple") => format!("tuple(materialize({i}))"),
+                _ => i.to_string(),
+            };
+            conn.exec(&format!(
+                "INSERT INTO chconn_test_member_order \
+                 SELECT {i}, CAST(CAST({value}, '{m}'), '{variant}')"
+            ))
+            .await
+            .unwrap();
+        }
+        // Back in through the client, by the members' names.
+        let mut ins = conn
+            .query("INSERT INTO chconn_test_member_order")
+            .insert()
+            .await
+            .unwrap();
+        let mut cols: Vec<AnyColumn> = ins
+            .schema()
+            .iter()
+            .map(|h| AnyColumn::for_type(&h.ty).unwrap())
+            .collect();
+        let [AnyColumn::U8(id), AnyColumn::Variant(v)] = &mut cols[..] else {
+            panic!("{cols:?}")
+        };
+        for (i, m) in (0u8..).zip(members) {
+            id.push(100 + i);
+            v.push(&parse(m).unwrap().to_string(), |c| {
+                push(c, i);
+                Ok(())
+            })
+            .unwrap();
+        }
+        ins.write(&cols).await.unwrap();
+        ins.finish().await.unwrap();
+
+        let sql = "SELECT v, [v], toString(variantType(v)), CAST([v], 'Dynamic'), \
+                   CAST([v], 'Dynamic(max_types=0)') \
+                   FROM chconn_test_member_order ORDER BY id SETTINGS max_threads = 1";
+        let mut sel = conn.query(sql).select_any().await.unwrap();
+        let mut row = 0;
+        while sel.next().await.unwrap() {
+            let schema = sel.schema().unwrap().to_vec();
+            let cols = sel.columns();
+            for i in 0..cols[0].len() {
+                let want = (
+                    parse(members[row % members.len()]).unwrap(),
+                    (row % members.len()) as u8,
+                );
+                let AnyColumn::Str(server) = &cols[2] else {
+                    panic!("{:?}", cols[2])
+                };
+                let server = parse(server.get_str(i).unwrap()).unwrap();
+                assert_eq!(server, want.0, "{variant}, row {row}");
+                assert_eq!(member(&schema[0].ty, &cols[0], i), want, "{variant}");
+                assert_eq!(member(&schema[1].ty, &cols[1], i), want, "{variant}");
+                for c in &cols[3..] {
+                    let AnyColumn::Dynamic(d) = c else {
+                        panic!("{c:?}")
+                    };
+                    let got = match d.get(i) {
+                        DynValue::Typed { ty, col, row } => member(ty, col, row),
+                        DynValue::Shared(b) => {
+                            let (ty, col) = decode_shared(b).unwrap();
+                            member(&ty, &col, 0)
+                        }
+                        v => panic!("{v:?}"),
+                    };
+                    assert_eq!(got, want, "{variant} in a Dynamic");
+                }
+                row += 1;
+            }
+        }
+        assert_eq!(row, 2 * members.len());
+    }
+    conn.exec("DROP TABLE chconn_test_member_order")
+        .await
+        .unwrap();
+}
+
+/// Types whose names the versions spell, and so order, differently: their
+/// values go to a Dynamic's shared variant, which has no order.
+#[tokio::test]
+async fn dynamic_types_that_versions_order_differently() {
+    use chconn::codec::column::{DynValue, decode_shared};
+    use chconn::codec::types::parse;
+    /// The UInt8 in row `i`.
+    fn last(c: &AnyColumn, i: usize) -> u8 {
+        match c {
+            AnyColumn::Array(a) => last(a.inner(), a.range(i).start),
+            AnyColumn::Variant(v) => last(v.variant(v.discriminator(i).unwrap()), v.offset(i)),
+            AnyColumn::Tuple(t) => last(&t.columns()[0], i),
+            AnyColumn::U8(n) => n.values()[i],
+            c => panic!("{c:?}"),
+        }
+    }
+    fn push(c: &mut AnyColumn, x: u8) {
+        match c {
+            AnyColumn::Array(a) => _ = a.push_with(|c| push(c, x)),
+            AnyColumn::Variant(v) => v
+                .push("Tuple(from UInt8)", |c| {
+                    push(c, x);
+                    Ok(())
+                })
+                .unwrap(),
+            AnyColumn::Tuple(t) => push(&mut t.columns_mut()[0], x),
+            AnyColumn::U8(n) => n.push(x),
+            c => panic!("{c:?}"),
+        }
+    }
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    // Not every version has these.
+    for name in ["variant", "dynamic"] {
+        let _ = conn
+            .exec(&format!("SET allow_experimental_{name}_type = 1"))
+            .await;
+    }
+    let cases: [&[&str]; 6] = [
+        &["Tuple(from UInt8)", "Tuple(a UInt8)"],
+        &["Tuple(a UInt8)", "Tuple(from UInt8)"],
+        &[
+            "Tuple(`select` UInt8)",
+            "Tuple(a UInt8)",
+            "Tuple(FROM UInt8)",
+        ],
+        &["Tuple(z Tuple(a UInt8))", "Tuple(z Tuple(Values UInt8))"],
+        &[
+            "Array(Variant(Tuple(from UInt8), String))",
+            "Array(Tuple(a UInt8))",
+        ],
+        &["Tuple(from UInt8)"],
+    ];
+    for types in cases {
+        conn.exec("DROP TABLE IF EXISTS chconn_test_dynamic_order")
+            .await
+            .unwrap();
+        conn.exec("CREATE TABLE chconn_test_dynamic_order (id UInt8, v Dynamic) ENGINE = Memory")
+            .await
+            .unwrap();
+        let mut ins = conn
+            .query("INSERT INTO chconn_test_dynamic_order")
+            .insert()
+            .await
+            .unwrap();
+        let mut cols: Vec<AnyColumn> = ins
+            .schema()
+            .iter()
+            .map(|h| AnyColumn::for_type(&h.ty).unwrap())
+            .collect();
+        let [AnyColumn::U8(id), AnyColumn::Dynamic(d)] = &mut cols[..] else {
+            panic!("{cols:?}")
+        };
+        let rows = 2 * types.len();
+        for (i, t) in (0u8..).zip(types.iter().cycle().take(rows)) {
+            id.push(i);
+            d.push(t, |c| {
+                push(c, i);
+                Ok(())
+            })
+            .unwrap();
+        }
+        ins.write(&cols).await.unwrap();
+        ins.finish().await.unwrap();
+
+        let mut sel = conn
+            .query(
+                "SELECT CAST(dynamicType(v), 'String'), toString(v), v \
+                 FROM chconn_test_dynamic_order ORDER BY id",
+            )
+            .select_any()
+            .await
+            .unwrap();
+        let mut row = 0;
+        while sel.next().await.unwrap() {
+            let [AnyColumn::Str(ty), AnyColumn::Str(v), AnyColumn::Dynamic(d)] = &sel.columns()[..]
+            else {
+                panic!("{:?}", sel.columns())
+            };
+            for i in 0..ty.len() {
+                let t = types[row % types.len()];
+                let got = parse(ty.get_str(i).unwrap()).unwrap();
+                assert_eq!(got, parse(t).unwrap(), "{types:?}, row {row}");
+                let digits = v.get_str(i).unwrap().replace(['(', ')', '[', ']'], "");
+                assert_eq!(digits, row.to_string(), "{types:?}, row {row}");
+                let (got, x) = match d.get(i) {
+                    DynValue::Typed { ty, col, row } => (ty.clone(), last(col, row)),
+                    DynValue::Shared(b) => {
+                        let (ty, col) = decode_shared(b).unwrap();
+                        let x = last(&col, 0);
+                        (ty, x)
+                    }
+                    v => panic!("{v:?}"),
+                };
+                assert_eq!(got, parse(t).unwrap(), "{types:?}, row {row}");
+                assert_eq!(usize::from(x), row, "{types:?}");
+                row += 1;
+            }
+        }
+        assert_eq!(row, rows);
+    }
+    conn.exec("DROP TABLE chconn_test_dynamic_order")
         .await
         .unwrap();
 }

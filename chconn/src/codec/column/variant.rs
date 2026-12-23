@@ -6,7 +6,7 @@
 use super::kinds::{Budget, Pick, Rollback};
 use super::{AnyColumn, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
-use crate::codec::types::ChType;
+use crate::codec::types::{ChType, oldest_spelling, parse, parse_sent};
 use crate::error::{DecodeError, Error};
 
 /// The discriminator of a NULL row.
@@ -17,7 +17,7 @@ const BASIC_MODE: u64 = 0;
 const COMPACT_MODE: u64 = 1;
 
 /// A `Variant(T1, T2, …)` column: each row is NULL or a value of one member
-/// type. The members are kept in the server's order (by type name).
+/// type. The members are in the order of its [`ChType::Variant`].
 #[derive(Debug, Clone)]
 pub struct Variant {
     discriminators: Vec<u8>,
@@ -31,8 +31,7 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// A column for the members of `Variant(members)`, sorted by name as the
-    /// server sorts them.
+    /// A column for the members of `Variant(members)`, in the order given.
     pub(crate) fn new(members: &[ChType]) -> Result<Self, Error> {
         if members.is_empty() || members.len() > usize::from(NULL) {
             return Err(Error::Usage(format!(
@@ -40,19 +39,16 @@ impl Variant {
                 members.len()
             )));
         }
-        let mut members: Vec<(String, &ChType)> =
-            members.iter().map(|m| (m.to_string(), m)).collect();
-        members.sort_by(|a, b| a.0.cmp(&b.0));
         let variants = members
             .iter()
-            .map(|(_, m)| AnyColumn::for_type(m))
+            .map(AnyColumn::for_type)
             .collect::<Result<_, _>>()?;
         Ok(Self {
             discriminators: Vec::new(),
             offsets: Vec::new(),
             variants,
-            types: members.iter().map(|(_, m)| Some((*m).clone())).collect(),
-            names: members.into_iter().map(|(n, _)| n).collect(),
+            types: members.iter().cloned().map(Some).collect(),
+            names: members.iter().map(ToString::to_string).collect(),
         })
     }
 
@@ -75,17 +71,28 @@ impl Variant {
         self.offsets[i] as usize
     }
 
-    /// Appends a row of member type `type_name` (as `ChType`'s `Display`
-    /// writes it, e.g. `Array(UInt8)`): `f` pushes exactly one value to that
-    /// member's column. [`Error::Usage`] when there is no such member or `f`
-    /// pushes some other number of values; when `f` fails (or pushes the
-    /// wrong number) the member is rolled back.
+    /// Appends a row of member type `type_name` (fastest as `ChType`'s
+    /// `Display` writes it, e.g. `Array(UInt8)`): `f` pushes exactly one
+    /// value to that member's column. [`Error::Usage`] when there is no such
+    /// member or `f` pushes some other number of values; when `f` fails (or
+    /// pushes the wrong number) the member is rolled back.
     pub fn push(
         &mut self,
         type_name: &str,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let Some(d) = self.position(type_name) else {
+        let spelled = || {
+            let find = |f: &dyn Fn(&ChType) -> bool| {
+                self.types.iter().position(|t| t.as_ref().is_some_and(f))
+            };
+            let sent = parse_sent(type_name).ok();
+            let ty = parse(type_name).ok()?;
+            sent.and_then(|sent| find(&|t| *t == sent))
+                .or_else(|| find(&|t| *t == ty))
+                // The server may have a nested Variant's members in another order.
+                .or_else(|| find(&|t| parse(&t.to_string()).is_ok_and(|t| t == ty)))
+        };
+        let Some(d) = self.position(type_name).or_else(spelled) else {
             return Err(Error::Usage(format!(
                 "Variant({}) has no member {type_name}",
                 self.names.join(", ")
@@ -106,17 +113,15 @@ impl Variant {
         Ok(())
     }
 
-    /// [`push`](Self::push) to a new member, added at its place by name; the
-    /// rows of the members after it keep their values. Returns its index.
-    pub(crate) fn push_new(
-        &mut self,
-        name: String,
-        ty: ChType,
-        mut col: AnyColumn,
-        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
-    ) -> Result<usize, Error> {
-        let offset = push_one(&name, &mut col, f)?;
-        let d = self.names.partition_point(|n| *n < name);
+    /// Appends a row of a new member whose column `col` holds the row's value
+    /// alone. The member is added at its place by name; the rows of the
+    /// members after it keep their values. Returns its index.
+    pub(crate) fn push_new(&mut self, name: String, ty: ChType, col: AnyColumn) -> usize {
+        let sorted = self.names.is_sorted();
+        let d = self.names.partition_point(|n| match sorted {
+            true => *n < name,
+            false => oldest_spelling(n) < name,
+        });
         let at = d as u8;
         for x in &mut self.discriminators {
             *x += u8::from(*x != NULL && *x >= at);
@@ -125,8 +130,8 @@ impl Variant {
         self.types.insert(d, Some(ty));
         self.variants.insert(d, col);
         self.discriminators.push(at);
-        self.offsets.push(offset);
-        Ok(d)
+        self.offsets.push(0);
+        d
     }
 
     /// Appends a NULL row.
@@ -135,11 +140,23 @@ impl Variant {
         self.offsets.push(0);
     }
 
-    /// A Variant of `members` already sorted by name, each `(name, type,
-    /// column)`; for Dynamic, whose shared variant is a member named
+    /// Puts `n` NULL rows before the others.
+    pub(crate) fn lead_nulls(&mut self, n: usize) {
+        let rows = n + self.len();
+        let mut discriminators = Vec::with_capacity(rows + 1);
+        discriminators.resize(n, NULL);
+        discriminators.append(&mut self.discriminators);
+        self.discriminators = discriminators;
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.resize(n, 0);
+        offsets.append(&mut self.offsets);
+        self.offsets = offsets;
+    }
+
+    /// A Variant of `members` already in the server's order, each `(name,
+    /// type, column)`; for Dynamic, whose shared variant is a member named
     /// `SharedVariant` with no type.
     pub(crate) fn from_sorted(members: Vec<(String, Option<ChType>, AnyColumn)>) -> Self {
-        debug_assert!(members.windows(2).all(|w| w[0].0 < w[1].0));
         let mut names = Vec::with_capacity(members.len());
         let mut types = Vec::with_capacity(members.len());
         let mut variants = Vec::with_capacity(members.len());
@@ -206,7 +223,7 @@ impl Variant {
 /// Pushes the one value of `f` to `col`, the member of type `type_name`, and
 /// returns its row there. The member is rolled back when `f` fails, panics
 /// or pushes some other number of values.
-fn push_one(
+pub(super) fn push_one(
     type_name: &str,
     col: &mut AnyColumn,
     f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
@@ -225,6 +242,14 @@ fn push_one(
     }
     std::mem::forget(member);
     Ok(offset)
+}
+
+/// A callback given the column of `what` put `c` in its place.
+pub(super) fn replaced(what: &str, c: &AnyColumn) -> Error {
+    Error::Usage(format!(
+        "the column of {what} was replaced by a {}, not of its type",
+        c.type_name()
+    ))
 }
 
 #[allow(private_interfaces)]
@@ -388,6 +413,16 @@ impl Column for Variant {
                 .iter()
                 .zip(self.counts(self.len()))
                 .all(|(c, k)| c.len() == k && c.consistent())
+    }
+
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
+        for ((t, name), c) in self.types.iter().zip(&self.names).zip(&self.variants) {
+            if t.as_ref().is_some_and(|t| !c.accepts(t)) {
+                return Err(replaced(name, c));
+            }
+            c.check_write(server)?;
+        }
+        Ok(())
     }
 
     fn encoded_len(&self) -> usize {

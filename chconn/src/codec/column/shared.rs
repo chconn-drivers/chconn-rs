@@ -8,12 +8,14 @@
 //! column of that type read from the server would.
 
 use super::dynamic::value_type;
+use super::num::put_le;
 use super::{AnyColumn, Column};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
     ChType, DEFAULT_DYNAMIC_PATHS, DEFAULT_DYNAMIC_TYPES, GeoKind, IntervalKind, JsonParams,
-    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse, subsecond_precision,
+    MAX_DEPTH, MAX_DYNAMIC_TYPES, MAX_LEN, decimal, fixed_string_width, parse_sent,
+    subsecond_precision,
 };
 use crate::error::{DecodeError, Error};
 
@@ -63,19 +65,35 @@ const INTERVALS: [IntervalKind; 11] = [
 /// (`FixedString(N)` is N bytes), at least one. So a value with very many
 /// NULLs of a wide type is [`Error::Corrupt`] even when the server sent it.
 pub fn decode_shared(bytes: &[u8]) -> Result<(ChType, AnyColumn), Error> {
-    decode(bytes).map_err(|e| match e {
+    decode_checked(bytes, false)
+}
+
+/// [`decode_shared`]; when `strict`, also an error when the value holds a
+/// Dynamic or JSON value of a type no server has.
+fn decode_checked(bytes: &[u8], strict: bool) -> Result<(ChType, AnyColumn), Error> {
+    decode(bytes, strict).map_err(|e| match e {
         DecodeError::NeedMore(_) => Error::Corrupt("truncated shared variant value".into()),
         e => e.into(),
     })
 }
 
-fn decode(bytes: &[u8]) -> Result<(ChType, AnyColumn), DecodeError> {
+/// The cells a value being decoded may still add.
+struct Cells {
+    left: usize,
+    /// Holds the types encoded to check them, when [`decode_checked`] does.
+    strict: Option<Vec<u8>>,
+}
+
+fn decode(bytes: &[u8], strict: bool) -> Result<(ChType, AnyColumn), DecodeError> {
     let mut r = Reader::new(bytes);
     let t = read_type(&mut r, 1)?;
     let mut col = AnyColumn::for_type(&t).map_err(wire_error)?;
     // Every Array and Map element and every default cell of the whole value
     // spends from one budget, so the work stays linear in the input.
-    let mut budget = BASE_CELLS + bytes.len();
+    let mut budget = Cells {
+        left: BASE_CELLS + bytes.len(),
+        strict: strict.then(Vec::new),
+    };
     let mut g = Gather::of(&t, 1, &mut budget)?;
     g.add(&mut r, &mut budget)?;
     if r.remaining() != 0 {
@@ -248,7 +266,7 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
         }
         0x2c => {
             let name = utf8(r, "custom type name")?;
-            parse(&name).map_err(wire_error)?
+            parse_sent(&name).map_err(wire_error)?
         }
         0x2d => ChType::Bool,
         0x30 => read_json_type(r, depth)?,
@@ -261,6 +279,16 @@ pub(crate) fn read_type(r: &mut Reader<'_>, depth: usize) -> Result<ChType, Deco
         0x2e => return Err(DecodeError::Unsupported("SimpleAggregateFunction".into())),
         t => return Err(DecodeError::Unsupported(format!("binary type 0x{t:02x}"))),
     })
+}
+
+/// The type of a value inside a Dynamic or JSON value.
+fn inner_type(r: &mut Reader<'_>, depth: usize, budget: &mut Cells) -> Result<ChType, DecodeError> {
+    let t = read_type(r, depth)?;
+    if let Some(w) = &mut budget.strict {
+        w.clear();
+        write_type(&t, w).map_err(|e| DecodeError::Corrupt(e.to_string()))?;
+    }
+    Ok(t)
 }
 
 /// The parameters of a binary-encoded JSON type, named as the server names
@@ -319,7 +347,7 @@ fn slots(t: &ChType) -> usize {
 /// multiply.
 fn count(
     r: &mut Reader<'_>,
-    budget: &mut usize,
+    budget: &mut Cells,
     types: &[&ChType],
     each: usize,
 ) -> Result<usize, DecodeError> {
@@ -331,8 +359,8 @@ fn count(
         )));
     }
     match usize::try_from(n) {
-        Ok(n) if n.checked_mul(each).is_some_and(|c| c <= *budget) => {
-            *budget -= n * each;
+        Ok(n) if n.checked_mul(each).is_some_and(|c| c <= budget.left) => {
+            budget.left -= n * each;
             Ok(n)
         }
         _ => Err(over_budget()),
@@ -344,10 +372,10 @@ fn over_budget() -> DecodeError {
 }
 
 /// Spends `n` from `budget`, as the cells of a default value.
-fn spend(budget: &mut usize, n: usize) -> Result<(), DecodeError> {
-    match budget.checked_sub(n) {
+fn spend(budget: &mut Cells, n: usize) -> Result<(), DecodeError> {
+    match budget.left.checked_sub(n) {
         Some(left) => {
-            *budget = left;
+            budget.left = left;
             Ok(())
         }
         None => Err(over_budget()),
@@ -402,10 +430,7 @@ enum Gather {
         dict_len: u32,
         keys: Vec<u32>,
     },
-    /// `to[d]` is binary member `d`'s index in `members`, which are sorted
-    /// by name as the column sorts them.
     Variant {
-        to: Vec<u8>,
         members: Vec<Gather>,
         disc: Vec<u8>,
     },
@@ -414,7 +439,8 @@ enum Gather {
 }
 
 /// A Dynamic in the V1 serialization: a member per type its values have;
-/// past `max_types` types, values keep their binary form in the shared variant.
+/// past `max_types` types, or of a type that server versions name or order
+/// differently, values keep their binary form in the shared variant.
 struct DynGather {
     max_types: u32,
     depth: usize,
@@ -443,7 +469,7 @@ struct JsonGather {
 
 impl Gather {
     /// A gather of `t`; a default it starts with spends from `budget`.
-    fn of(t: &ChType, depth: usize, budget: &mut usize) -> Result<Gather, DecodeError> {
+    fn of(t: &ChType, depth: usize, budget: &mut Cells) -> Result<Gather, DecodeError> {
         let next = depth + 1;
         let t = t.resolved();
         Ok(match &*t {
@@ -491,26 +517,13 @@ impl Gather {
                     keys: Vec::new(),
                 }
             }
-            ChType::Variant(members) => {
-                let mut sorted: Vec<(String, usize)> = members
+            ChType::Variant(members) => Gather::Variant {
+                members: members
                     .iter()
-                    .enumerate()
-                    .map(|(i, m)| (m.to_string(), i))
-                    .collect();
-                sorted.sort();
-                let mut to = vec![0u8; members.len()];
-                for (at, (_, i)) in sorted.iter().enumerate() {
-                    to[*i] = at as u8;
-                }
-                Gather::Variant {
-                    to,
-                    members: sorted
-                        .iter()
-                        .map(|(_, i)| Gather::of(&members[*i], next, budget))
-                        .collect::<Result<_, _>>()?,
-                    disc: Vec::new(),
-                }
-            }
+                    .map(|m| Gather::of(m, next, budget))
+                    .collect::<Result<_, _>>()?,
+                disc: Vec::new(),
+            },
             ChType::Dynamic { max_types } => Gather::Dynamic(Box::new(DynGather {
                 max_types: max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES),
                 depth,
@@ -556,7 +569,7 @@ impl Gather {
     }
 
     /// Reads one binary value.
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         match self {
             Gather::Scalar { col, data, .. } => {
                 let rest = r.rest();
@@ -629,19 +642,19 @@ impl Gather {
                     *dict_len += 1;
                 }
             }
-            Gather::Variant { to, members, disc } => {
+            Gather::Variant { members, disc } => {
                 let d = r.u8()?;
                 if d == 255 {
                     disc.push(d);
                 } else {
-                    let Some(&at) = to.get(usize::from(d)) else {
+                    let n = members.len();
+                    let Some(m) = members.get_mut(usize::from(d)) else {
                         return Err(DecodeError::Corrupt(format!(
-                            "Variant discriminator {d} out of range for {} members",
-                            to.len()
+                            "Variant discriminator {d} out of range for {n} members"
                         )));
                     };
-                    members[usize::from(at)].add(r, budget)?;
-                    disc.push(at);
+                    m.add(r, budget)?;
+                    disc.push(d);
                 }
             }
             Gather::Dynamic(g) => g.add(r, budget)?,
@@ -776,9 +789,9 @@ impl Gather {
 }
 
 impl DynGather {
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         let start = r.rest();
-        let t = read_type(r, self.depth + 1)?;
+        let t = inner_type(r, self.depth + 1, budget)?;
         if t == ChType::Nothing {
             self.rows.push(None);
             return Ok(());
@@ -793,7 +806,9 @@ impl DynGather {
         AnyColumn::for_type(&t).map_err(wire_error)?;
         let mut g = Gather::of(&t, self.depth + 1, budget)?;
         g.add(r, budget)?;
-        if self.types.len() >= self.max_types as usize {
+        // A server may order the type otherwise, by a name this one is not.
+        let varies = t.name_varies() || t.order_varies();
+        if varies || self.types.len() >= self.max_types as usize {
             self.shared
                 .push(start[..start.len() - r.remaining()].to_vec());
             self.rows.push(Some(SHARED_ROW));
@@ -868,7 +883,7 @@ impl JsonGather {
     /// A binary JSON value: the number of paths, then each path and its
     /// value, of the path's type when it is a typed path, else a binary type
     /// and a value of it (as in a Dynamic).
-    fn add(&mut self, r: &mut Reader<'_>, budget: &mut usize) -> Result<(), DecodeError> {
+    fn add(&mut self, r: &mut Reader<'_>, budget: &mut Cells) -> Result<(), DecodeError> {
         let n = items(r, "JSON paths")?;
         let mut seen = vec![false; self.typed.len()];
         let start = self.shared.len();
@@ -899,7 +914,7 @@ impl JsonGather {
                 continue;
             }
             let value = r.rest();
-            let t = read_type(r, self.depth + 1)?;
+            let t = inner_type(r, self.depth + 1, budget)?;
             if t == ChType::Nothing {
                 continue; // NULL: the path is absent
             }
@@ -975,7 +990,47 @@ impl JsonGather {
     }
 }
 
-/// Encodes values of one type for a JSON's shared data, as
+/// How many types of shared values a column keeps ready.
+const MAX_WRITERS: usize = 32;
+
+/// The types of shared values given to a column, by the name given.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedWriters(Vec<(String, SharedWriter)>);
+
+impl SharedWriters {
+    pub(crate) fn has(&self, type_name: &str) -> bool {
+        self.0.iter().any(|(n, _)| n == type_name)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The value of type `type_name` that `f` pushes, as exactly one, encoded.
+    pub(crate) fn write(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let writers = &mut self.0;
+        let k = match writers.iter().position(|(n, _)| n == type_name) {
+            Some(k) => k,
+            None => {
+                let w = SharedWriter::new(type_name)?;
+                if writers.len() == MAX_WRITERS {
+                    writers.clear();
+                }
+                writers.push((type_name.into(), w));
+                writers.len() - 1
+            }
+        };
+        writers[k].1.write(f).inspect_err(|_| {
+            writers.remove(k);
+        })
+    }
+}
+
+/// Encodes values of one type for the shared data of a JSON or Dynamic, as
 /// [`decode_shared`] reads them: the type, then the value.
 #[derive(Debug, Clone)]
 pub(crate) struct SharedWriter {
@@ -994,7 +1049,7 @@ impl SharedWriter {
         let ty = value_type(type_name)?;
         let col = AnyColumn::for_type(&ty)?;
         let mut head = Vec::new();
-        write_type(&ty, &mut head)?;
+        write_value_type(&ty, &mut head)?;
         Ok(Self {
             cells: cells(&ty),
             ty,
@@ -1016,20 +1071,49 @@ impl SharedWriter {
         } = self;
         col.clear();
         f(col)?;
-        if col.len() != 1 || !col.consistent() || !col.accepts(ty) {
+        if !col.accepts(ty) {
             return Err(Error::Usage(format!(
-                "a shared value of {ty} must push 1 value"
+                "a shared value of {ty}: its column was replaced by a {}",
+                col.type_name()
+            )));
+        }
+        col.check_write(None)?;
+        if !col.consistent() {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} has parts of different row counts"
+            )));
+        }
+        if col.len() != 1 {
+            return Err(Error::Usage(format!(
+                "a shared value of {ty} must push 1 value, not {}",
+                col.len()
             )));
         }
         let mut w = head.clone();
         write_value(ty, col, 0, &mut w)?;
-        if cells.is_none_or(|n| n.saturating_mul(w.len()) > BASE_CELLS) {
-            decode_shared(&w).map_err(|e| {
-                Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
-            })?;
-        }
+        check_readable(ty, *cells, &w)?;
         Ok(w)
     }
+}
+
+/// Row `row` of `col`, a column of type `ty`, as a shared value.
+pub(crate) fn encode_shared(ty: &ChType, col: &AnyColumn, row: usize) -> Result<Vec<u8>, Error> {
+    let mut w = Vec::new();
+    write_value_type(ty, &mut w)?;
+    write_value(ty, col, row, &mut w)?;
+    check_readable(ty, cells(ty), &w)?;
+    Ok(w)
+}
+
+/// Fails when `value`, a shared value of `ty` whose [`cells`] are `cells`, is
+/// one [`decode_shared`] refuses.
+fn check_readable(ty: &ChType, cells: Option<usize>, value: &[u8]) -> Result<(), Error> {
+    if cells.is_none_or(|n| n.saturating_mul(value.len()) > BASE_CELLS) {
+        decode_checked(value, true).map_err(|e| {
+            Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// The most cells of the budget that a byte of a value of `t` spends in
@@ -1038,9 +1122,11 @@ impl SharedWriter {
 fn cells(t: &ChType) -> Option<usize> {
     // A default past the budget of a value is not made only to be measured.
     let default = |t| {
-        Gather::of(t, 1, &mut { BASE_CELLS })
-            .ok()
-            .map(|g| g.width())
+        let mut budget = Cells {
+            left: BASE_CELLS,
+            strict: None,
+        };
+        Gather::of(t, 1, &mut budget).ok().map(|g| g.width())
     };
     match &*t.resolved() {
         ChType::Nothing | ChType::Dynamic { .. } | ChType::Json(_) => None,
@@ -1174,6 +1260,17 @@ fn refused(t: &ChType) -> Option<&'static str> {
     }
 }
 
+/// [`write_type`] for a value to follow. The server numbers the members of a
+/// Variant in its own order, not the one written: refused when it may differ.
+pub(crate) fn write_value_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
+    if t.order_varies() {
+        return Err(Error::Usage(format!(
+            "a value of {t}: not every server orders the Variant's members so"
+        )));
+    }
+    write_type(t, w)
+}
+
 /// Writes the server's binary encoding of `t` (`BinaryTypeEncoding`), as
 /// [`read_type`] reads it. [`Error::Usage`] when the server has no such type,
 /// [`Error::Unsupported`] when it has no binary encoding here.
@@ -1284,13 +1381,10 @@ pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
         ChType::Ipv4 => tag(w, 0x28),
         ChType::Ipv6 => tag(w, 0x29),
         ChType::Variant(members) => {
-            // In the server's order, by name, as the column's discriminators.
-            let mut sorted: Vec<(String, &ChType)> =
-                members.iter().map(|m| (m.to_string(), m)).collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            // In the order of the column's discriminators.
             tag(w, 0x2a);
-            put_uvarint(w, sorted.len() as u64);
-            for (_, m) in sorted {
+            put_uvarint(w, members.len() as u64);
+            for m in members {
                 write_type(m, w)?;
             }
         }
@@ -1330,15 +1424,6 @@ pub(crate) fn write_type(t: &ChType, w: &mut Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The little-endian bytes of row `i` of `c`.
-fn put_fixed<T: super::FixedWidth>(c: &super::Num<T>, i: usize, w: &mut Vec<u8>) {
-    let start = w.len();
-    w.extend_from_slice(bytemuck::bytes_of(&c.v[i]));
-    if cfg!(target_endian = "big") {
-        w[start..].reverse();
-    }
-}
-
 /// Writes row `i` of `col`, a column of type `t`, in binary (RowBinary)
 /// encoding, as [`Gather::add`] reads it.
 pub(crate) fn write_value(
@@ -1356,21 +1441,21 @@ pub(crate) fn write_value(
         ))
     };
     match (&*t, col) {
-        (_, AnyColumn::I8(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U8(c) | AnyColumn::Bool(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I64(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U64(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I128(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U128(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::I256(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::U256(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::Bf16(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::F32(c)) => put_fixed(c, i, w),
-        (_, AnyColumn::F64(c)) => put_fixed(c, i, w),
+        (_, AnyColumn::I8(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U8(c) | AnyColumn::Bool(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I64(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U64(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I128(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U128(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::I256(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::U256(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::Bf16(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::F32(c)) => put_le(&c.v[i], w),
+        (_, AnyColumn::F64(c)) => put_le(&c.v[i], w),
         (_, AnyColumn::Str(c)) => put_string(w, c.get(i)),
         (_, AnyColumn::FixedStr(c)) => w.extend_from_slice(c.get(i)),
         // As the column writes it: each half little-endian.
@@ -1425,7 +1510,8 @@ pub(crate) fn write_value(
         (ChType::Dynamic { .. }, AnyColumn::Dynamic(c)) => match c.get(i) {
             super::DynValue::Null => w.push(0x00),
             super::DynValue::Typed { ty, col, row } => {
-                write_type(ty, w)?;
+                c.check_shareable(i)?;
+                write_value_type(ty, w)?;
                 write_value(ty, col, row, w)?;
             }
             super::DynValue::Shared(b) => w.extend_from_slice(b),

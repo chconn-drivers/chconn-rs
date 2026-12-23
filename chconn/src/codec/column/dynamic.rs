@@ -8,11 +8,15 @@
 //! prefix. The types are listed per block, so they can change between blocks.
 
 use super::kinds::{Budget, Pick};
-use super::shared::SHARED;
+use super::shared::{SHARED, SharedWriters};
+use super::variant::push_one;
 use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
-use crate::codec::types::{ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, parse};
+use crate::codec::types::{
+    ChType, DEFAULT_DYNAMIC_TYPES, MAX_DYNAMIC_TYPES, MAX_LEN, oldest_spelling, orders_as, parse,
+    parse_sent, quote_skips,
+};
 use crate::codec::write::{put_string, put_uvarint};
 use crate::error::{DecodeError, Error};
 
@@ -40,8 +44,10 @@ pub enum DynValue<'a> {
 ///
 /// Values read from the server are typed members (one column per type the
 /// block lists) or shared ones. [`push`](Self::push) adds a member for each
-/// new type and puts nothing in the shared variant; the first push after
-/// [`clear`](Column::clear) starts the type list over. A block may hold more
+/// new type; the first push after [`clear`](Column::clear) starts the type
+/// list over. The members go by type name, and server versions quote the names
+/// `from`, `select`, `values` and the JSON path `skip` differently: a value of
+/// a type with one of them goes to the shared variant instead. A block may hold more
 /// types than `max_types`: the server moves the rest to the shared variant
 /// as it takes the block.
 #[derive(Debug, Clone)]
@@ -49,12 +55,14 @@ pub struct Dynamic {
     /// The type's `max_types` (32 when it gives none).
     max_types: u32,
     /// The row whose push added each member; 0 for one of a block read, which
-    /// so stays when `truncate` leaves it no rows.
+    /// so stays when `truncate` leaves it no rows, until its place is needed.
     added: Vec<usize>,
     /// Its member with no type is the shared variant.
     variant: Variant,
     /// The layout reads take, for the members of the next block too.
     layout: StrLayout,
+    /// The types pushed whose values go to the shared variant.
+    writers: SharedWriters,
 }
 
 /// The shared variant alone.
@@ -66,6 +74,11 @@ fn shared_only() -> Variant {
     )])
 }
 
+/// The Arrays in a type name: a Nested in it is one more in the type's own.
+fn arrays(name: &str) -> usize {
+    name.matches("Array(").count()
+}
+
 impl Dynamic {
     pub(crate) fn new(max_types: Option<u32>) -> Self {
         let max_types = max_types.unwrap_or(DEFAULT_DYNAMIC_TYPES);
@@ -74,6 +87,7 @@ impl Dynamic {
             added: vec![0],
             variant: shared_only(),
             layout: StrLayout::Inline,
+            writers: SharedWriters::default(),
         }
     }
 
@@ -91,12 +105,31 @@ impl Dynamic {
         }
     }
 
+    /// Fails when row `i` is of a type the server sent as a Nested, which is
+    /// read as an Array of Tuples: a shared value would have that type.
+    pub(crate) fn check_shareable(&self, i: usize) -> Result<(), Error> {
+        let Some(d) = self.variant.discriminator(i).map(usize::from) else {
+            return Ok(());
+        };
+        let name = &self.variant.names()[d];
+        match &self.variant.types()[d] {
+            Some(ty) if name.contains("Nested(") && arrays(&ty.to_string()) != arrays(name) => {
+                Err(Error::Usage(format!(
+                    "a value of {name} cannot be written as a shared value"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Appends a row of type `type_name` (any spelling the type parser
     /// reads, e.g. `Array(UInt8)`): `f` pushes exactly one value to the
     /// column of that type, which is added when the column has none yet.
     ///
     /// [`Error::Usage`] when the type is not one a Dynamic holds (Nullable,
-    /// Variant, Dynamic, Nothing), when a new type would be one more than
+    /// Variant, Dynamic, Nothing), when it has a Variant whose members server
+    /// versions order differently, as `Tuple(from UInt8)` and
+    /// `Tuple(a UInt8)`, when a new type would be one more than
     /// the 254 a block can list, or when `f` pushes some other number of
     /// values;
     /// [`Error::Unsupported`] when the type has no column. On error the
@@ -125,22 +158,80 @@ impl Dynamic {
         if let Some(d) = self.member(type_name) {
             return self.variant.push_at(d, f);
         }
+        if self.writers.has(type_name) {
+            return self.push_shared(type_name, f);
+        }
         let ty = value_type(type_name)?;
         let name = ty.to_string();
-        if let Some(d) = self.member(&name) {
+        // A server may write the type with fewer quotes, or more.
+        let bare = |n: &str| n.replace('`', "");
+        let types = || self.variant.types().iter().zip(self.variant.names());
+        let same = types()
+            .position(|(t, n)| t.as_ref() == Some(&ty) && bare(n) == bare(&name))
+            .or_else(|| {
+                // One read may have a Variant's members in another order.
+                let sorted = |t: &ChType| parse(&t.to_string()).is_ok_and(|t| t == ty);
+                let find = |(t, n): (&Option<ChType>, &String)| {
+                    let same = |t: &ChType| sorted(t) && arrays(&t.to_string()) == arrays(n);
+                    t.as_ref().is_some_and(same)
+                };
+                ty.order_varies().then(|| types().position(find))?
+            });
+        if let Some(d) = same {
             return self.variant.push_at(d, f);
         }
-        let held = self.added.len() - 1;
-        if held >= MAX_DYNAMIC_TYPES as usize {
+        if ty.name_varies() {
+            return self.push_shared(type_name, f);
+        }
+        let full = self.added.len() > MAX_DYNAMIC_TYPES as usize;
+        if full && !self.used().contains(&false) {
             return Err(Error::Usage(format!(
                 "a Dynamic block holds at most {MAX_DYNAMIC_TYPES} types; {name} would be one more"
             )));
         }
         let mut col = AnyColumn::for_type(&ty)?;
         col.set_layout(self.layout);
-        let d = self.variant.push_new(name, ty, col, f)?;
+        push_one(&name, &mut col, f)?;
+        if full {
+            self.retain_members(&self.used());
+        }
+        let d = self.variant.push_new(name, ty, col);
         self.added.insert(d, self.len() - 1);
         Ok(())
+    }
+
+    fn push_shared(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let value = self.writers.write(type_name, f)?;
+        let shared = self.variant.types().iter().position(Option::is_none);
+        self.variant
+            .push_at(shared.expect("always a member"), |c| match c {
+                AnyColumn::Str(s) => {
+                    s.push(&value);
+                    Ok(())
+                }
+                c => unreachable!("the shared variant is a String column, not {c:?}"),
+            })
+    }
+
+    /// Which members hold rows, the shared variant always among them.
+    fn used(&self) -> Vec<bool> {
+        let v = &self.variant;
+        (0..self.added.len())
+            .map(|d| v.types()[d].is_none() || !v.variant(d as u8).is_empty())
+            .collect()
+    }
+
+    /// Drops the members for which `keep` is false; they must hold no rows.
+    fn retain_members(&mut self, keep: &[bool]) {
+        if keep.contains(&false) {
+            self.variant.retain_members(keep);
+            let mut it = keep.iter();
+            self.added.retain(|_| *it.next().unwrap());
+        }
     }
 
     /// Appends a NULL row.
@@ -150,6 +241,12 @@ impl Dynamic {
             self.added = vec![0];
         }
         self.variant.push_null();
+    }
+
+    /// Puts `n` NULL rows before the others.
+    pub(super) fn lead_nulls(&mut self, n: usize) {
+        self.variant.lead_nulls(n);
+        self.added.iter_mut().for_each(|row| *row += n);
     }
 
     /// The typed member named `name`.
@@ -234,16 +331,24 @@ impl Column for Dynamic {
                 "Dynamic lists {n} types, more than its max_types {max}"
             )));
         }
-        let mut members: Vec<(String, Option<ChType>, AnyColumn)> =
-            vec![(SHARED.into(), None, AnyColumn::Str(Default::default()))];
+        let mut members: Vec<(String, Option<ChType>, AnyColumn)> = Vec::new();
         for _ in 0..n {
             let name = type_name(r)?;
-            let ty = parse(name).map_err(wire_error)?;
+            let ty = parse_sent(name).map_err(wire_error)?;
             let col = AnyColumn::for_type(&ty).map_err(wire_error)?;
             members.push((name.into(), Some(ty), col));
         }
-        // The server's order: by name, the shared variant among them.
-        members.sort_by(|a, b| a.0.cmp(&b.0));
+        // The server's order: by name. A block of 24.8 written again has quotes
+        // that its order is without.
+        if !members.is_sorted_by(|a, b| a.0 < b.0)
+            && !members.is_sorted_by(|a, b| oldest_spelling(&a.0) < oldest_spelling(&b.0))
+        {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        // The shared variant is among them.
+        let shared = members.partition_point(|m| m.0.as_str() < SHARED);
+        let col = AnyColumn::Str(Default::default());
+        members.insert(shared, (SHARED.into(), None, col));
         if let Some(w) = members.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(DecodeError::Corrupt(format!(
                 "Dynamic lists type {} twice",
@@ -256,6 +361,7 @@ impl Column for Dynamic {
         variant.read_prefix(r)?;
         self.added = vec![0; variant.types().len()];
         self.variant = variant;
+        self.writers.clear();
         Ok(())
     }
 
@@ -271,7 +377,7 @@ impl Column for Dynamic {
         put_uvarint(w, n);
         for (name, t) in self.variant.names().iter().zip(self.variant.types()) {
             if t.is_some() {
-                put_string(w, name.as_bytes());
+                put_string(w, quote_skips(name).as_bytes());
             }
         }
         self.variant.write_prefix(w);
@@ -321,15 +427,24 @@ impl Column for Dynamic {
             .zip(&self.added)
             .map(|(t, &row)| t.is_none() || row < rows)
             .collect();
-        if keep.contains(&false) {
-            self.variant.retain_members(&keep);
-            let mut it = keep.iter();
-            self.added.retain(|_| *it.next().unwrap());
-        }
+        self.retain_members(&keep);
     }
 
     fn consistent(&self) -> bool {
         self.added.len() == self.variant.names().len() && self.variant.consistent()
+    }
+
+    fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
+        // A block read has the order of the server it came from.
+        if let Some((major, minor)) = server
+            && !orders_as((major, minor), self.variant.names())
+        {
+            return Err(Error::Usage(format!(
+                "a Dynamic block of types that server {major}.{minor} orders differently: {}",
+                self.variant.names().join(", ")
+            )));
+        }
+        self.variant.check_write(server)
     }
 
     fn encoded_len(&self) -> usize {

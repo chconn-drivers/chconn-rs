@@ -67,8 +67,10 @@ pub enum ChType {
     /// and sorts Variant members by that name; [`GeoKind::structure`] is what
     /// it is on the wire.
     Geo(GeoKind),
-    /// `Variant(T1, ...)`, the members sorted by canonical type name in UTF-8
-    /// byte order, as the server keeps them.
+    /// `Variant(T1, ...)`, the members in the server's order: by type name in
+    /// UTF-8 byte order, as the server writes the names, which depends on its
+    /// version. [`parse`] sorts them as the newest servers do; the type of a
+    /// column a server sent keeps the order it came in.
     Variant(Vec<ChType>),
     /// `Dynamic` or `Dynamic(max_types=N)`; `None` is the server default (32),
     /// also for `max_types=32` as written.
@@ -246,6 +248,16 @@ pub(crate) fn fixed_string_width(n: u64) -> Result<usize> {
 /// malformed input is an [`Error::Corrupt`]; types that are not modelled
 /// become [`ChType::Other`].
 pub fn parse(s: &str) -> Result<ChType> {
+    parse_as(s, false)
+}
+
+/// [`parse`] for a type a server wrote: the members of a Variant stay in the
+/// order given, which is that of its discriminators.
+pub(crate) fn parse_sent(s: &str) -> Result<ChType> {
+    parse_as(s, true)
+}
+
+fn parse_as(s: &str, sent: bool) -> Result<ChType> {
     if s.len() > MAX_LEN {
         return Err(Error::Limit {
             what: "type string length",
@@ -253,7 +265,14 @@ pub fn parse(s: &str) -> Result<ChType> {
             max: MAX_LEN as u64,
         });
     }
-    let mut p = Parser { src: s, pos: 0 };
+    let mut p = Parser {
+        src: s,
+        pos: 0,
+        sent,
+        bare: None,
+        ordered: true,
+        bare_skips: Vec::new(),
+    };
     let t = p.ty(1)?;
     p.ws();
     if p.pos < s.len() {
@@ -265,6 +284,14 @@ pub fn parse(s: &str) -> Result<ChType> {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    /// See [`parse_sent`].
+    sent: bool,
+    /// Clears `ordered` at a Variant whose members, as written, a server that
+    /// has these words bare orders differently.
+    bare: Option<&'static [&'static str]>,
+    ordered: bool,
+    /// Where the typed JSON paths `skip` without quotes are.
+    bare_skips: Vec<usize>,
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -606,8 +633,16 @@ impl<'a> Parser<'a> {
     fn variant(&mut self, depth: usize) -> Result<ChType> {
         self.expect(b'(')?;
         let mut members: Vec<(String, ChType)> = Vec::new();
+        let mut last = String::new();
         loop {
+            self.ws();
+            let at = self.pos;
             let t = self.ty(depth + 1)?;
+            if let Some(bare) = self.bare {
+                let name = spelled(&self.src[at..self.pos], bare);
+                self.ordered &= last <= name;
+                last = name;
+            }
             let why = match &t {
                 ChType::Nullable(_) => Some("Nullable types"),
                 ChType::LowCardinality(i) if matches!(**i, ChType::Nullable(_)) => {
@@ -632,9 +667,13 @@ impl<'a> Parser<'a> {
                 "Variant has more than {MAX_VARIANT_MEMBERS} members"
             )));
         }
-        members.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some(w) = members.windows(2).find(|w| w[0].0 == w[1].0) {
-            return Err(self.fail(&format!("Variant has {} twice", w[0].0)));
+        let mut names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+            return Err(self.fail(&format!("Variant has {} twice", w[0])));
+        }
+        if !self.sent {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
         }
         Ok(ChType::Variant(
             members.into_iter().map(|(_, t)| t).collect(),
@@ -688,10 +727,16 @@ impl<'a> Parser<'a> {
         let first = match self.peek() {
             Some(b'`') => self.quoted(b'`')?,
             _ => {
+                let at = self.pos;
                 let word = self.ident()?;
-                // SKIP and REGEXP read in any case, as the server does.
-                if word.eq_ignore_ascii_case("SKIP") && self.skip_arg(p)? {
-                    return Ok(());
+                // SKIP and REGEXP read in any case, as the server does; it
+                // writes the keyword in capitals, and before 25.8 a typed path
+                // of that name without quotes.
+                if word.eq_ignore_ascii_case("SKIP") {
+                    if (!self.sent || word == "SKIP") && self.skip_arg(p)? {
+                        return Ok(());
+                    }
+                    self.bare_skips.push(at);
                 }
                 word.to_string()
             }
@@ -737,7 +782,13 @@ impl<'a> Parser<'a> {
                 } else {
                     self.pos = at;
                     let first = self.ident()?.to_string();
-                    p.skip.push(self.json_path(first)?);
+                    let path = self.json_path(first)?;
+                    if self.sent && self.peek() == Some(b'(') {
+                        // The type of a typed path.
+                        self.pos = at;
+                        return Ok(false);
+                    }
+                    p.skip.push(path);
                 }
             }
             _ => return Ok(false),
@@ -867,11 +918,133 @@ impl fmt::Display for Quoted<'_> {
     }
 }
 
-/// How a JSON path is written: bare when it is an identifier, otherwise
+/// The words that servers write bare and 26.8 has in quotes, by version;
+/// `skip` is quoted as a typed JSON path only.
+const BARE: [((u64, u64), &[&str]); 4] = [
+    ((24, 8), &["from", "select", "skip", "values"]),
+    ((25, 8), &["from", "select", "values"]),
+    ((26, 3), &["from", "values"]),
+    ((26, 8), &[]),
+];
+
+/// The `bare` words of a server: two sets when it is between two versions
+/// known, of which it has either.
+fn bare_words(server: (u64, u64)) -> impl Iterator<Item = &'static [&'static str]> {
+    let last = BARE.len() - 1;
+    let to = BARE.iter().position(|(v, _)| *v >= server).unwrap_or(last);
+    let from = BARE.iter().rposition(|(v, _)| *v <= server).unwrap_or(0);
+    BARE[from..=to].iter().map(|(_, bare)| *bare)
+}
+
+/// Whether `server` has the types `names` in the order given, and the members
+/// of the Variants in them. They are in the order of a server, as it wrote them.
+pub(crate) fn orders_as(server: (u64, u64), names: &[String]) -> bool {
+    // Only these words are written, and so ordered, by version.
+    let words = |n: &String| {
+        n.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| BARE[0].1.iter().any(|b| w.eq_ignore_ascii_case(b)))
+    };
+    if !names.iter().any(words) {
+        return true;
+    }
+    let names: Vec<_> = names.iter().map(|n| quote_skips(n)).collect();
+    bare_words(server).all(|bare| {
+        names.iter().map(|n| spelled(n, bare)).is_sorted()
+            && names.iter().all(|n| parsed(n, Some(bare)).ordered)
+    })
+}
+
+/// The parser after `name`, or the part of it that parses: the shared variant
+/// among a Dynamic's names is no type.
+fn parsed<'a>(name: &'a str, bare: Option<&'static [&'static str]>) -> Parser<'a> {
+    let mut p = Parser {
+        src: name,
+        pos: 0,
+        sent: true,
+        bare,
+        ordered: true,
+        bare_skips: Vec::new(),
+    };
+    let _ = p.ty(1);
+    p
+}
+
+/// The type name `name` as a server wrote it, with quotes around each typed
+/// JSON path `skip`: 24.8 leaves them out, and then reads its own name as the
+/// keyword.
+pub(crate) fn quote_skips(name: &str) -> Cow<'_, str> {
+    let skip = |w: &[u8]| w.eq_ignore_ascii_case(b"skip");
+    if !name.contains("JSON") || !name.as_bytes().windows(4).any(skip) {
+        return name.into();
+    }
+    let mut quoted = name.to_string();
+    for at in parsed(name, None).bare_skips.into_iter().rev() {
+        quoted.insert(at + "skip".len(), '`');
+        quoted.insert(at, '`');
+    }
+    quoted.into()
+}
+
+/// The type name `name` of a server as the oldest one writes it.
+pub(crate) fn oldest_spelling(name: &str) -> String {
+    spelled(&quote_skips(name), BARE[0].1)
+}
+
+/// The type name `name`, written by a server or `Display`, as one that has
+/// the words `bare` without quotes writes it. A typed JSON path `skip` has its
+/// quotes in `name`, see [`quote_skips`].
+fn spelled(name: &str, bare: &[&str]) -> String {
+    let mut out = String::with_capacity(name.len());
+    let unquoted = |s: &str, out: &mut String| {
+        for part in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let is = |w: &&str| word.eq_ignore_ascii_case(w);
+            if ["from", "select", "values"].iter().any(is) && !bare.iter().any(is) {
+                out.push_str(&format!("`{word}`{}", &part[word.len()..]));
+            } else {
+                out.push_str(part);
+            }
+        }
+    };
+    let mut rest = name;
+    while let Some(at) = rest.find(['`', '\'']) {
+        let b = rest.as_bytes();
+        let mut end = at + 1;
+        // A doubled quote is one in the name.
+        while end < b.len() && (b[end] != b[at] || b.get(end + 1) == Some(&b[at])) {
+            end += 1 + usize::from(b[end] == b'\\' || b[end] == b[at]);
+        }
+        if end >= b.len() {
+            break;
+        }
+        unquoted(&rest[..at], &mut out);
+        let word = &rest[at + 1..end];
+        if b[at] == b'`' && bare.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            out.push_str(word);
+        } else {
+            out.push_str(&rest[at..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    unquoted(rest, &mut out);
+    out
+}
+
+/// Whether the newest servers write a name without quotes: an identifier, but
+/// for some words. Older ones quote fewer of them, see [`BARE`].
+fn is_plain(name: &str) -> bool {
+    const QUOTED: [&str; 7] = [
+        "all", "distinct", "from", "null", "select", "table", "values",
+    ];
+    name.bytes().next().is_some_and(is_ident_start)
+        && name.bytes().all(is_ident_part)
+        && !QUOTED.iter().any(|w| name.eq_ignore_ascii_case(w))
+}
+
+/// How a JSON path is written: bare when it is plain, otherwise
 /// back-quoted. A typed path that reads as the SKIP keyword is quoted too.
 fn path_quote(path: &str, typed: bool) -> Option<char> {
-    let plain = path.bytes().next().is_some_and(is_ident_start) && path.bytes().all(is_ident_part);
-    if plain && !(typed && path.eq_ignore_ascii_case("SKIP")) {
+    if is_plain(path) && !(typed && path.eq_ignore_ascii_case("SKIP")) {
         None
     } else {
         Some('`')
@@ -903,6 +1076,35 @@ impl ChType {
         match t {
             ChType::Geo(k) => Cow::Owned(k.structure()),
             t => Cow::Borrowed(t),
+        }
+    }
+
+    /// Whether the server versions write the type's name differently, and so
+    /// may order it differently among others.
+    pub(crate) fn name_varies(&self) -> bool {
+        let name = self.to_string();
+        BARE.iter().any(|(_, bare)| spelled(&name, bare) != name)
+    }
+
+    /// Whether some server version orders the members of a Variant in the type
+    /// otherwise than given, by the names `Display` writes.
+    pub(crate) fn order_varies(&self) -> bool {
+        match self {
+            ChType::Variant(members) => {
+                let names: Vec<String> = members.iter().map(ToString::to_string).collect();
+                members.iter().any(Self::order_varies)
+                    || BARE
+                        .iter()
+                        .any(|(_, bare)| !names.iter().map(|n| spelled(n, bare)).is_sorted())
+            }
+            ChType::Nullable(t)
+            | ChType::LowCardinality(t)
+            | ChType::Array(t)
+            | ChType::SimpleAggregateFunction(_, t) => t.order_varies(),
+            ChType::Map(k, v) => k.order_varies() || v.order_varies(),
+            ChType::Tuple(v) => v.iter().any(|(_, t)| t.order_varies()),
+            ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| t.order_varies()),
+            _ => false,
         }
     }
 }
@@ -969,9 +1171,7 @@ impl fmt::Display for ChType {
                 f.write_str("Tuple(")?;
                 list(f, v, |f, (n, t)| {
                     if let Some(n) = n {
-                        let plain = n.bytes().next().is_some_and(is_ident_start)
-                            && n.bytes().all(is_ident_part);
-                        if plain {
+                        if is_plain(n) {
                             f.write_str(n)?;
                         } else {
                             quote(n, '`', f)?;
@@ -1561,5 +1761,41 @@ mod tests {
             parse("Nested(a String)").unwrap().to_string(),
             "Array(Tuple(a String))"
         );
+    }
+
+    /// The spelling of 26.8; 24.8 leaves out some of the quotes.
+    #[test]
+    fn reserved_names_are_quoted() {
+        for t in [
+            "Tuple(`all` UInt8, `ALL` UInt8, `distinct` UInt8, `from` UInt8, `null` UInt8, \
+             `select` UInt8, `table` UInt8, `Values` UInt8, array UInt8, where UInt8, tables UInt8)",
+            "JSON(`from` UInt8, `skip` UInt8, `values` UInt8, SKIP b, SKIP `select`, SKIP `table`)",
+        ] {
+            assert_eq!(parse(t).unwrap().to_string(), t);
+            assert_eq!(
+                parse(&t.replace("`table`", "table")).unwrap().to_string(),
+                t
+            );
+        }
+    }
+
+    /// A server writes the keyword SKIP in capitals, and before 25.8 the path
+    /// `skip` without quotes.
+    #[test]
+    fn bare_skip_of_a_server_is_a_path() {
+        for (sent, want) in [
+            ("JSON(skip UInt8)", "JSON(`skip` UInt8)"),
+            (
+                "JSON(a Int8, skip Array(UInt8), SKIP skip, SKIP REGEXP 'x')",
+                "JSON(a Int8, `skip` Array(UInt8), SKIP skip, SKIP REGEXP 'x')",
+            ),
+            ("JSON(SKIP Array(UInt8))", "JSON(`SKIP` Array(UInt8))"),
+            ("JSON(SKIP a.b, SKIP `c d`)", "JSON(SKIP `a.b`, SKIP `c d`)"),
+        ] {
+            assert_eq!(parse_sent(sent).unwrap().to_string(), want, "{sent}");
+        }
+        assert_eq!(quote_skips("JSON (skip UInt8)"), "JSON (`skip` UInt8)");
+        // By hand it is the keyword, in any case.
+        assert_eq!(parse("JSON(skip a)").unwrap().to_string(), "JSON(SKIP a)");
     }
 }

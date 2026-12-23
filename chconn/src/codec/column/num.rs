@@ -9,6 +9,10 @@ use crate::types::{Bf16, I256, U256};
 
 /// A scalar whose wire form is its little-endian bytes.
 pub trait FixedWidth: bytemuck::Pod + Send + Sync {
+    /// Whether its bytes in memory are in the machine's order; if not, they
+    /// are little-endian on every machine.
+    const NATIVE_ORDER: bool = true;
+
     /// Whether a column of this scalar can hold the server type `t`.
     fn accepts(t: &ChType) -> bool;
 }
@@ -38,11 +42,35 @@ fixed_width! {
     u64 => |t| ChType::UInt64,
     i128 => |t| ChType::Int128 | ChType::Decimal(19..=38, _),
     u128 => |t| ChType::UInt128,
-    I256 => |t| ChType::Int256 | ChType::Decimal(39..=76, _),
-    U256 => |t| ChType::UInt256,
     Bf16 => |t| ChType::BFloat16,
     f32 => |t| ChType::Float32,
     f64 => |t| ChType::Float64,
+}
+
+impl FixedWidth for I256 {
+    const NATIVE_ORDER: bool = false;
+
+    fn accepts(t: &ChType) -> bool {
+        matches!(t, ChType::Int256 | ChType::Decimal(39..=76, _))
+    }
+}
+
+impl FixedWidth for U256 {
+    const NATIVE_ORDER: bool = false;
+
+    fn accepts(t: &ChType) -> bool {
+        matches!(t, ChType::UInt256)
+    }
+}
+
+/// Appends the little-endian bytes of `x`.
+#[inline]
+pub(super) fn put_le<T: FixedWidth>(x: &T, w: &mut Vec<u8>) {
+    let start = w.len();
+    w.extend_from_slice(bytemuck::bytes_of(x));
+    if cfg!(target_endian = "big") && T::NATIVE_ORDER {
+        w[start..].reverse();
+    }
 }
 
 /// A column of fixed-width scalars.
@@ -97,21 +125,19 @@ impl<T: FixedWidth> Column for Num<T> {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.v.as_mut_ptr().cast::<u8>(), n);
             self.v.set_len(rows);
         }
-        #[cfg(target_endian = "big")]
-        bytemuck::cast_slice_mut::<T, u8>(&mut self.v[..])
-            .chunks_exact_mut(width)
-            .for_each(<[u8]>::reverse);
+        if cfg!(target_endian = "big") && T::NATIVE_ORDER {
+            bytemuck::cast_slice_mut::<T, u8>(&mut self.v[..])
+                .chunks_exact_mut(width)
+                .for_each(<[u8]>::reverse);
+        }
         Ok(())
     }
 
     fn write(&self, w: &mut Vec<u8>) {
-        #[cfg(target_endian = "little")]
-        w.extend_from_slice(bytemuck::cast_slice(&self.v));
-        #[cfg(target_endian = "big")]
-        for x in &self.v {
-            let start = w.len();
-            w.extend_from_slice(bytemuck::bytes_of(x));
-            w[start..].reverse();
+        if cfg!(target_endian = "big") {
+            self.v.iter().for_each(|x| put_le(x, w));
+        } else {
+            w.extend_from_slice(bytemuck::cast_slice(&self.v));
         }
     }
 

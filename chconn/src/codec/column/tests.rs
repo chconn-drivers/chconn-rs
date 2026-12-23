@@ -4565,51 +4565,74 @@ fn json_refuses_inconsistent_shared_values() {
     );
 }
 
+/// Types every server version refuses, each with its binary encoding.
+const REFUSED_TYPES: [(&str, &str); 38] = [
+    ("DateTime('a b')", "1203612062"),
+    ("DateTime64(3, '../UTC')", "1403062e2e2f555443"),
+    ("Tuple(a Int64, String)", "200201610a0015"),
+    ("Tuple(a Int8, b String, a Int8)", "2003016107016215016107"),
+    ("Tuple(`` Int8)", "20010007"),
+    ("Nested(a Int8, a Int8)", "2f02016107016107"),
+    ("Enum8('a' = 1, 'a' = 2)", "1702016101016102"),
+    ("Enum16('a' = 1, 'b' = 1)", "18020161010001620100"),
+    ("Enum8()", "1700"),
+    ("Array(Nullable(Array(Int8)))", "1e231e07"),
+    ("Array(Nullable(Map(String, Int8)))", "1e23271507"),
+    ("Array(Nullable(Nullable(Int8)))", "1e232307"),
+    ("Array(Nullable(LowCardinality(String)))", "1e232615"),
+    ("Array(Nullable(Ring))", "1e232c0452696e67"),
+    ("LowCardinality(Array(Int8))", "261e07"),
+    ("LowCardinality(LowCardinality(String))", "262615"),
+    ("LowCardinality(Decimal(9, 2))", "26190902"),
+    ("LowCardinality(DateTime64(3))", "261303"),
+    ("LowCardinality(Enum8('a' = 1))", "261701016101"),
+    ("Array(LowCardinality(Nullable(Time64(3))))", "1e26233403"),
+    ("Map(Nullable(String), Int8)", "27231507"),
+    ("Map(LowCardinality(Nullable(String)), Int8)", "2726231507"),
+    ("Array(Variant(Int8, Enum8()))", "1e2a02170007"),
+    (
+        "JSON(a Array(Nullable(Array(Int8))))",
+        "30008008200101611e231e070000",
+    ),
+    ("JSON(a.b Int8, SKIP a)", "30008008200103612e620701016100"),
+    ("JSON(`` Int8)", "30008008200100070000"),
+    ("JSON(SKIP ``)", "300080082000010000"),
+    ("JSON(a BFloat16)", "3000800820010161310000"),
+    ("JSON(a IntervalDay)", "300080082001016122060000"),
+    ("JSON(a Nothing)", "3000800820010161000000"),
+    (
+        "JSON(a Array(Nullable(BFloat16)))",
+        "30008008200101611e23310000",
+    ),
+    (
+        "JSON(a Tuple(b Int8, c IntervalDay))",
+        "30008008200101612002016207016322060000",
+    ),
+    (
+        "JSON(a LowCardinality(BFloat16))",
+        "300080082001016126310000",
+    ),
+    (
+        "JSON(a Variant(Array(Nothing), String))",
+        "30008008200101612a021e00150000",
+    ),
+    ("JSON(a Map(String, Nothing))", "30008008200101612715000000"),
+    ("JSON(a Map(Int8, Int8))", "30008008200101612707070000"),
+    (
+        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
+        "30008008200101611e27261602070000",
+    ),
+    (
+        "Array(JSON(a JSON(b BFloat16)))",
+        "1e300080082001016130008008200101623100000000",
+    ),
+];
+
 /// Types every server version refuses are refused before their value goes
 /// to the shared data, wherever they are in the type.
 #[test]
 fn json_refuses_shared_types_the_server_has_not() {
-    let bad = [
-        "DateTime('a b')",
-        "DateTime64(3, '../UTC')",
-        "Tuple(a Int64, String)",
-        "Tuple(a Int8, b String, a Int8)",
-        "Tuple(`` Int8)",
-        "Nested(a Int8, a Int8)",
-        "Enum8('a' = 1, 'a' = 2)",
-        "Enum16('a' = 1, 'b' = 1)",
-        "Enum8()",
-        "Array(Nullable(Array(Int8)))",
-        "Array(Nullable(Map(String, Int8)))",
-        "Array(Nullable(Nullable(Int8)))",
-        "Array(Nullable(LowCardinality(String)))",
-        "Array(Nullable(Ring))",
-        "LowCardinality(Array(Int8))",
-        "LowCardinality(LowCardinality(String))",
-        "LowCardinality(Decimal(9, 2))",
-        "LowCardinality(DateTime64(3))",
-        "LowCardinality(Enum8('a' = 1))",
-        "Array(LowCardinality(Nullable(Time64(3))))",
-        "Map(Nullable(String), Int8)",
-        "Map(LowCardinality(Nullable(String)), Int8)",
-        "Array(Variant(Int8, Enum8()))",
-        "JSON(a Array(Nullable(Array(Int8))))",
-        "JSON(a.b Int8, SKIP a)",
-        "JSON(`` Int8)",
-        "JSON(SKIP ``)",
-        "JSON(a BFloat16)",
-        "JSON(a IntervalDay)",
-        "JSON(a Nothing)",
-        "JSON(a Array(Nullable(BFloat16)))",
-        "JSON(a Tuple(b Int8, c IntervalDay))",
-        "JSON(a LowCardinality(BFloat16))",
-        "JSON(a Variant(Array(Nothing), String))",
-        "JSON(a Map(String, Nothing))",
-        "JSON(a Map(Int8, Int8))",
-        "JSON(a Array(Map(LowCardinality(FixedString(2)), Int8)))",
-        "Array(JSON(a JSON(b BFloat16)))",
-    ];
-    for ty in bad {
+    for (ty, _) in REFUSED_TYPES {
         let mut j = json_of("JSON(max_dynamic_paths=0)");
         let r = j.push_row(|r| {
             r.dynamic("p", ty, |c| {
@@ -4777,4 +4800,1057 @@ fn dropped_members_leave_the_others_in_place() {
     }
     d.truncate(3);
     assert_eq!(encoded(&d), want);
+}
+
+/// `push_value` leaves its entries out of the index until `push_bytes` needs
+/// them there.
+#[test]
+fn lowcard_push_value_indexes_nothing() {
+    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
+    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
+        panic!()
+    };
+    assert!(c.push_bytes(b"x"));
+    for v in ["a", "b", "a"] {
+        c.push_value(string(v)).unwrap();
+    }
+    c.push_default();
+    assert_eq!((c.dict().len(), c.indexed()), (5, 1));
+    c.truncate(4);
+    assert!(c.push_bytes(b"a") && c.push_bytes(b"b"));
+    assert_eq!((c.keys(), c.indexed()), (&[0, 1, 2, 3, 1, 2][..], 4));
+}
+
+/// The types of a block read whose rows are gone make room for a new one,
+/// once its value was taken.
+#[test]
+fn dynamic_types_without_rows_make_room() {
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    let mut d = dynamic_of("Dynamic");
+    for i in 0..254 {
+        d.push(&format!("FixedString({})", i + 1), one).unwrap();
+    }
+    let full = bytes(&d);
+    let mut r = Reader::new(&full);
+    d.read_prefix(&mut r).unwrap();
+    d.read(&mut r, 254).unwrap();
+    assert!(d.push("UUID", one).is_err());
+    d.truncate(100);
+    let before = bytes(&d);
+    assert!(d.push("UUID", |_| Err(refused())).is_err());
+    assert_eq!(bytes(&d), before);
+    d.push("UUID", one).unwrap();
+    d.push("FixedString(200)", one).unwrap();
+    assert!(d.consistent());
+    let names: Vec<String> = (0..102)
+        .map(|i| match d.get(i) {
+            DynValue::Typed { ty, .. } => ty.to_string(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    let want: Vec<String> = (1..=100)
+        .map(|n| format!("FixedString({n})"))
+        .chain(["UUID".into(), "FixedString(200)".into()])
+        .collect();
+    assert_eq!(names, want);
+    let w = bytes(&d);
+    let mut back = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    back.read_prefix(&mut r).unwrap();
+    back.read(&mut r, 102).unwrap();
+    assert_eq!(bytes(&back), w);
+}
+
+/// Also a refused row with a path the column has not.
+#[test]
+fn json_refused_new_paths_cost_only_themselves() {
+    assert_fast("JSON", |c| {
+        let AnyColumn::Json(j) = c else { panic!() };
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            j.push_row(|r| r.dynamic("p", "Int64", int64(1))).unwrap();
+            let e = j.push_row(|r| {
+                r.dynamic("new", "Int64", int64(2))?;
+                Err(refused())
+            });
+            assert!(e.is_err());
+        }
+        assert_eq!(j.paths().collect::<Vec<_>>(), ["p"]);
+        started
+    });
+}
+
+/// A path pushed first in a later row, and again there, in rows with others.
+#[test]
+fn json_new_paths_in_later_rows() {
+    let mut j = json_of("JSON");
+    j.push_row(|r| r.dynamic("b", "Int64", int64(1))).unwrap();
+    j.push_row(|_| Ok(())).unwrap();
+    let new = |j: &mut Json, v| {
+        j.push_row(|r| {
+            r.dynamic("a", "Int64", int64(v))?;
+            let e = r.dynamic("a", "Int64", int64(v));
+            assert!(matches!(e, Err(Error::Usage(_))), "{e:?}");
+            r.dynamic("c", "String", string("x"))
+        })
+        .unwrap();
+        assert!(j.consistent());
+    };
+    new(&mut j, 2);
+    j.push_row(|r| r.dynamic("a", "String", string("y")))
+        .unwrap();
+    let want = ["{b: Int64 1}", "{}", "{a: Int64 2, c: String x}"];
+    assert_eq!(json_rows(&j)[..3], want);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), json_rows(&j));
+    j.truncate(3);
+    assert_eq!(json_rows(&json_roundtrip(&j).1), want);
+    j.truncate(2);
+    assert_eq!(j.paths().collect::<Vec<_>>(), ["b"]);
+    new(&mut j, 2);
+    assert_eq!(json_rows(&j), want);
+}
+
+/// Nor does a value copied from a column read bring such a type along, in
+/// the binary values it holds.
+#[test]
+fn json_refuses_copied_values_of_types_the_server_has_not() {
+    let unhex = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let types = REFUSED_TYPES.map(|(ty, hex)| (ty, hex, false));
+    for (ty, hex, taken) in types.into_iter().chain([("Int8", "07", true)]) {
+        // An empty Array of the type.
+        let value = format!("1e{hex}00");
+        // A name left out is read back as an empty one.
+        let name = |t: ChType| t.resolved().to_string().replace("`` ", "");
+        let read = super::shared::read_type(&mut Reader::new(&unhex(hex)), 1).unwrap();
+        assert_eq!(name(read), name(crate::codec::types::parse(ty).unwrap()));
+        let array = format!("1e2b0001{value}");
+        let holders = [
+            array.clone(),
+            format!("1e2b0001{array}"),
+            // Array(JSON(max_dynamic_paths=0)) [{x: value}]
+            format!("1e3000002000000001010178{value}"),
+        ];
+        for hex in holders {
+            let bytes = unhex(&hex);
+            let (holder, col) = decode_shared(&bytes).unwrap();
+            let mut j = json_of("JSON(max_dynamic_paths=0)");
+            let r = j.push_row(|r| {
+                r.dynamic("p", &holder.to_string(), |c| {
+                    *c = col;
+                    Ok(())
+                })
+            });
+            if taken {
+                r.unwrap();
+                assert_eq!(j.shared(0).next(), Some((&b"p"[..], &bytes[..])));
+            } else {
+                let Err(Error::Usage(m)) = &r else {
+                    panic!("{ty}: {r:?}")
+                };
+                assert!(m.contains("the server has no type"), "{ty}: {m}");
+            }
+        }
+    }
+}
+
+/// The error of a value a shared path cannot take names what is wrong.
+#[test]
+fn json_shared_value_errors_say_why() {
+    let mut j = json_of("JSON(max_dynamic_paths=0)");
+    type Push = fn(&mut AnyColumn) -> Result<(), Error>;
+    let cases: [(&str, Push, &str); 4] = [
+        ("Int64", |_| Ok(()), "must push 1 value, not 0"),
+        (
+            "Int64",
+            |c| int64(1)(c).and_then(|()| int64(2)(c)),
+            "must push 1 value, not 2",
+        ),
+        (
+            "Int64",
+            |c| {
+                *c = AnyColumn::for_type(&ChType::String).unwrap();
+                string("x")(c)
+            },
+            "its column was replaced by a Str",
+        ),
+        (
+            "Tuple(Int64, Int64)",
+            |c| {
+                let AnyColumn::Tuple(t) = c else { panic!() };
+                int64(1)(&mut t.columns_mut()[0])
+            },
+            "has parts of different row counts",
+        ),
+    ];
+    for (ty, push, why) in cases {
+        let e = j.push_row(|r| r.dynamic("p", ty, push));
+        let Err(Error::Usage(m)) = e else {
+            panic!("{e:?}")
+        };
+        assert!(m.contains(ty) && m.contains(why), "{m}");
+    }
+}
+
+/// The bytes of every fixed-width type are the server's on any machine: read,
+/// written in a block and written as a shared value.
+#[test]
+fn fixed_width_bytes_are_the_servers() {
+    use crate::types::{Bf16, I256, U256};
+    fn check<T: FixedWidth + PartialEq + std::fmt::Debug>(ty: &str, value: T, bytes: &[u8]) {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let zeros = vec![0; bytes.len()];
+        let block = [bytes, &zeros, bytes].concat();
+        let mut n = Num::<T>::new();
+        n.read(&mut Reader::new(&block), 3).unwrap();
+        assert_eq!((n.values()[0], n.values()[2]), (value, value), "{ty}");
+        assert!(n.accepts(&t), "{ty}");
+        check_column(ty, &block, bytes);
+    }
+    /// A block of three rows, of which the first is `bytes`.
+    fn check_column(ty: &str, block: &[u8], bytes: &[u8]) {
+        let t = crate::codec::types::parse(ty).unwrap();
+        let mut c = AnyColumn::for_type(&t).unwrap();
+        c.read(&mut Reader::new(block), 3).unwrap();
+        let mut w = Vec::new();
+        c.write(&mut w);
+        assert_eq!(w, block, "{ty}");
+        w.clear();
+        super::shared::write_value(&t, &c, 0, &mut w).unwrap();
+        assert_eq!(w, bytes, "{ty}");
+    }
+    let le: Vec<u8> = (1..=32).collect();
+    let wide: [u8; 32] = le[..].try_into().unwrap();
+    check("Int8", 1i8, &le[..1]);
+    check("UInt8", 1u8, &le[..1]);
+    check("Int16", 0x0201i16, &le[..2]);
+    check("UInt16", 0x0201u16, &le[..2]);
+    check("BFloat16", Bf16(0x0201), &le[..2]);
+    check("Int32", 0x0403_0201i32, &le[..4]);
+    check("UInt32", 0x0403_0201u32, &le[..4]);
+    check("IPv4", 0x0403_0201u32, &le[..4]);
+    check("Float32", 1.5f32, &[0, 0, 0xc0, 0x3f]);
+    check("Int64", 0x0807_0605_0403_0201i64, &le[..8]);
+    check("UInt64", 0x0807_0605_0403_0201u64, &le[..8]);
+    check("Float64", 1.5f64, &[0, 0, 0, 0, 0, 0, 0xf8, 0x3f]);
+    let v = 0x100f_0e0d_0c0b_0a09_0807_0605_0403_0201i128;
+    check("Int128", v, &le[..16]);
+    check("Decimal(38, 3)", v, &le[..16]);
+    check("UInt128", v as u128, &le[..16]);
+    check("Int256", I256(wide), &le);
+    check("Decimal(76, 3)", I256(wide), &le);
+    check("UInt256", U256(wide), &le);
+    let five = [&[5][..], &[0; 31]].concat();
+    check("Int256", I256::from(5), &five);
+    check("UInt256", U256::from(5), &five);
+    for (ty, width) in [("UUID", 16), ("IPv6", 16), ("FixedString(3)", 3)] {
+        let block = [&le[..width], &vec![0; width], &le[..width]].concat();
+        check_column(ty, &block, &le[..width]);
+    }
+}
+
+/// A type read keeps its members' order and a Dynamic its types' spelling,
+/// which depend on the server's version: 24.8 does not quote `from`.
+#[test]
+fn members_read_keep_the_server_order() {
+    use crate::codec::types::{parse, parse_sent};
+    let sent = "Variant(Tuple(`table` UInt8), Tuple(a UInt8), Tuple(from UInt8))";
+    let newest = "Variant(Tuple(`from` UInt8), Tuple(`table` UInt8), Tuple(a UInt8))";
+    assert_eq!(parse(sent).unwrap().to_string(), newest);
+    assert_eq!(parse(newest).unwrap().to_string(), newest);
+    let ty = parse_sent(sent).unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    // A member by either spelling.
+    for (name, d) in [
+        ("Tuple(a UInt8)", 1),
+        ("Tuple(from UInt8)", 2),
+        ("Tuple(`from` UInt8)", 2),
+        ("Tuple(table UInt8)", 0),
+    ] {
+        v.push(name, one).unwrap();
+        assert_eq!(v.discriminator(v.len() - 1), Some(d), "{name}");
+    }
+    assert!(v.accepts(&ty));
+
+    // Nested has a name of its own there, and sorts after Int8.
+    let header = parse_sent("Variant(Int8, Nested(a UInt8))").unwrap();
+    assert_eq!(
+        header.to_string(),
+        "Variant(Int8, Array(Tuple(a UInt8)))",
+        "in the order sent"
+    );
+
+    let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0, 2, 2];
+    w.extend(wire_str(b"Array(Variant(Int8, Nested(a UInt8)))"));
+    w.extend(wire_str(b"Tuple(from UInt8)"));
+    // Prefixes of the members; one row of each, [Int8 7] and (8).
+    w.extend([0; 16]);
+    let prefix = w.len();
+    w.extend([0, 2]);
+    w.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+    w.push(8);
+    let mut d = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    d.read_prefix(&mut r).unwrap();
+    assert_eq!(r.remaining(), w.len() - prefix);
+    d.read(&mut r, 2).unwrap();
+    assert_eq!(r.remaining(), 0);
+    let bytes = |d: &Dynamic| {
+        let mut w = Vec::new();
+        d.write_prefix(&mut w);
+        d.write(&mut w);
+        w
+    };
+    assert_eq!(bytes(&d), w);
+    assert!(dyn_cell(&d, 0).ends_with("[Int8 7]"), "{}", dyn_cell(&d, 0));
+    // The type read, not one more.
+    d.push("Tuple(`from` UInt8)", one).unwrap();
+    d.push("Tuple(from UInt8)", one).unwrap();
+    assert!(bytes(&d).starts_with(&w[..prefix]));
+}
+
+/// A type that server versions name differently has no place among a
+/// Dynamic's members that is right for all of them.
+#[test]
+fn dynamic_pushes_a_type_named_by_version_as_shared() {
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let shared = |ty: &str| {
+        let mut d = dynamic_of("Dynamic");
+        d.push(ty, one).unwrap_or_else(|e| panic!("{ty}: {e}"));
+        // Again, and by its other spelling.
+        d.push(ty, one).unwrap();
+        d.push(&ty.replace("`Select`", "Select"), one).unwrap();
+        let n = (0..3)
+            .filter(|&i| matches!(d.get(i), DynValue::Shared(_)))
+            .count();
+        assert!(n == 0 || n == 3, "{ty}: {n} of 3");
+        n == 3
+    };
+    for ty in [
+        "Tuple(from UInt8)",
+        "Tuple(`Select` UInt8)",
+        "Array(Tuple(a Map(String, Tuple(VALUES UInt8))))",
+        "Nested(a UInt8, from UInt8)",
+        "JSON(from UInt8)",
+        "JSON(`skip` UInt8)",
+        "JSON(SKIP values)",
+        "Array(Variant(Tuple(from UInt8), String))",
+    ] {
+        assert!(shared(ty), "{ty}");
+    }
+    for ty in [
+        "Tuple(a UInt8)",
+        "Tuple(`table` UInt8)",
+        "Tuple(skip UInt8)",
+        "Tuple(from_ UInt8)",
+        "Array(Variant(Tuple(`table` UInt8), Tuple(a UInt8)))",
+    ] {
+        assert!(!shared(ty), "{ty}");
+    }
+    let text = "Enum8('`from`' = 1, 'it\\'s `select`' = 2)";
+    let mut d = dynamic_of("Dynamic");
+    d.push(text, one).unwrap();
+    assert!(matches!(d.get(0), DynValue::Typed { .. }));
+
+    // No order of these members is right for every version.
+    for ty in [
+        "Array(Variant(Tuple(from UInt8), Tuple(a UInt8)))",
+        "Map(String, Variant(Tuple(from UInt8), Tuple(select UInt8)))",
+        "Tuple(x Variant(Tuple(z Tuple(values UInt8)), Tuple(z Tuple(a UInt8))))",
+    ] {
+        let e = d.push(ty, one).unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{ty}: {e}");
+        assert_eq!(d.len(), 1, "{ty}");
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        assert!(j.push_row(|r| r.dynamic("p", ty, one)).is_err(), "{ty}");
+        assert_eq!(j.len(), 0, "{ty}");
+    }
+}
+
+/// A nested Dynamic decoded keeps a value in its binary form when its type,
+/// named as `ChType` does, may be ordered otherwise by the server.
+#[test]
+fn decoded_dynamic_keeps_types_ordered_by_version_as_bytes() {
+    let tuple = |name: &str| [&[0x20, 1], &wire_str(name.as_bytes())[..], &[1]].concat();
+    let variant = |a: &[u8], b: &[u8]| [&[0x1e, 0x2a, 2], a, b, &[1, 0, 7]].concat();
+    let nested = [&[0x2f, 1], &wire_str(b"a")[..], &[1]].concat();
+    for (value, shared) in [
+        (variant(&[0x07], &nested), true),
+        (variant(&tuple("a"), &tuple("from")), true),
+        ([&tuple("from")[..], &[7]].concat(), true),
+        (variant(&[0x07], &[0x15]), false),
+        ([&tuple("a")[..], &[7]].concat(), false),
+    ] {
+        // Array(Dynamic) of the value.
+        let bytes = [&[0x1e, 0x2b, 32, 1], &value[..]].concat();
+        let (_, AnyColumn::Array(a)) = decode_shared(&bytes).unwrap() else {
+            panic!("{bytes:02x?}")
+        };
+        let AnyColumn::Dynamic(d) = a.inner() else {
+            panic!("{a:?}")
+        };
+        match d.get(0) {
+            DynValue::Shared(b) => assert!(shared && b == value, "{value:02x?}"),
+            DynValue::Typed { ty, .. } => assert!(!shared, "{ty}"),
+            v => panic!("{v:?}"),
+        }
+    }
+}
+
+/// A JSON block read with more dynamic paths than its type's limit is written
+/// with those past it in the shared data.
+#[test]
+fn json_block_over_its_limit_is_written_within_it() {
+    let set = |r: &mut JsonRow<'_>, path: &str, v: i64| {
+        r.dynamic(path, "Int64", |c| {
+            let AnyColumn::I64(c) = c else { panic!() };
+            c.push(v);
+            Ok(())
+        })
+    };
+    let bytes = |j: &Json| {
+        j.check_write(Some((26, 8))).unwrap();
+        let mut w = Vec::new();
+        j.write_prefix(&mut w);
+        j.write(&mut w);
+        w
+    };
+    let read = |ty: &str, w: &[u8], rows: usize| {
+        let mut j = json_of(ty);
+        let mut r = Reader::new(w);
+        j.read_prefix(&mut r).unwrap();
+        j.read(&mut r, rows).unwrap();
+        assert_eq!(r.remaining(), 0);
+        j
+    };
+    let value = |j: &Json, path: &str, i: usize| match j.get(path, i) {
+        JsonValue::Null => None,
+        JsonValue::Typed { col, row, .. } => {
+            let AnyColumn::I64(c) = col else { panic!() };
+            Some(c.values()[row])
+        }
+        JsonValue::Shared(b) => {
+            let (_, AnyColumn::I64(c)) = decode_shared(b).unwrap() else {
+                panic!()
+            };
+            Some(c.values()[0])
+        }
+    };
+    // Dynamic b, d and f; a, c, e and g in the shared data.
+    let rows: [&[&str]; 5] = [
+        &["b", "d", "f"],
+        &["g", "a", "b", "c", "d", "e", "f"],
+        &[],
+        &["f", "a"],
+        &["d", "c"],
+    ];
+    let mut source = json_of("JSON(max_dynamic_paths=3)");
+    for (i, paths) in (0i64..).zip(rows) {
+        source
+            .push_row(|r| {
+                (0i64..)
+                    .zip(paths)
+                    .try_for_each(|(k, p)| set(r, p, 10 * i + k))
+            })
+            .unwrap();
+    }
+    let wire = bytes(&source);
+    for max in 0..=3u8 {
+        let ty = format!("JSON(max_dynamic_paths={max})");
+        let j = read(&ty, &wire, rows.len());
+        assert_eq!(j.paths().count(), 3);
+        let out = bytes(&j);
+        assert_eq!(out[8..10], [max, max]);
+        if max == 3 {
+            assert_eq!(out, wire);
+        }
+        let back = read(&ty, &out, rows.len());
+        assert_eq!(back.paths().count(), usize::from(max));
+        for i in 0..rows.len() {
+            for p in ["a", "b", "c", "d", "e", "f", "g"] {
+                assert_eq!(value(&back, p, i), value(&source, p, i), "{max}: {p}, {i}");
+            }
+            let keys: Vec<&[u8]> = back.shared(i).map(|(p, _)| p).collect();
+            assert!(keys.is_sorted_by(|a, b| a < b), "{max}: {keys:?}");
+        }
+        // As a part of other columns too.
+        let mut w = vec![];
+        rows.iter()
+            .enumerate()
+            .for_each(|(i, _)| w.extend((i as u64 + 1).to_le_bytes()));
+        let mut a =
+            AnyColumn::for_type(&crate::codec::types::parse(&format!("Array({ty})")).unwrap())
+                .unwrap();
+        let block = [
+            &wire[..prefix_len(&source)],
+            &w,
+            &wire[prefix_len(&source)..],
+        ]
+        .concat();
+        let mut r = Reader::new(&block);
+        a.read_prefix(&mut r).unwrap();
+        a.read(&mut r, rows.len()).unwrap();
+        a.check_write(Some((26, 8))).unwrap();
+        let mut w = vec![];
+        a.write_prefix(&mut w);
+        assert_eq!(w[8..10], [max, max]);
+    }
+
+    // The path a is in the shared data of row 1: it is the one to move.
+    let mut source = json_of("JSON(max_dynamic_paths=2)");
+    source
+        .push_row(|r| {
+            [("a", 1), ("z", 2)]
+                .into_iter()
+                .try_for_each(|(p, v)| set(r, p, v))
+        })
+        .unwrap();
+    source.push_row(|r| set(r, "q", 3)).unwrap();
+    let mut wire = bytes(&source);
+    let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
+    wire[at + 1] = b'a';
+    let j = read("JSON(max_dynamic_paths=1)", &wire, 2);
+    let back = read("JSON(max_dynamic_paths=1)", &bytes(&j), 2);
+    assert_eq!(back.paths().collect::<Vec<_>>(), ["z"]);
+    assert_eq!(
+        (value(&back, "a", 0), value(&back, "a", 1)),
+        (Some(1), Some(3))
+    );
+    assert_eq!(value(&back, "z", 0), Some(2));
+
+    // One row with the path in both has no right value.
+    let mut source = json_of("JSON(max_dynamic_paths=1)");
+    source
+        .push_row(|r| {
+            [("a", 1), ("q", 2)]
+                .into_iter()
+                .try_for_each(|(p, v)| set(r, p, v))
+        })
+        .unwrap();
+    let mut wire = bytes(&source);
+    let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
+    wire[at + 1] = b'a';
+    let e = read("JSON(max_dynamic_paths=0)", &wire, 1)
+        .check_write(Some((26, 8)))
+        .unwrap_err();
+    assert!(e.to_string().contains("path a"), "{e}");
+}
+
+/// The length of a JSON column's prefix.
+fn prefix_len(j: &Json) -> usize {
+    let mut w = Vec::new();
+    j.write_prefix(&mut w);
+    w.len()
+}
+
+/// A Dynamic block read goes back to a server that orders its types, by the
+/// names as sent, as the one it came from, and is refused for another.
+#[test]
+fn dynamic_block_read_goes_to_servers_of_its_order() {
+    const ALL: [(u64, u64); 8] = [
+        (23, 1),
+        (24, 8),
+        (25, 3),
+        (25, 8),
+        (26, 1),
+        (26, 3),
+        (26, 5),
+        (26, 8),
+    ];
+    // The types as sent, and the first and last of ALL that take them.
+    let cases: [(&[&str], usize, usize); 20] = [
+        (&["Tuple(a UInt8)", "Tuple(from UInt8)"], 0, 5),
+        (&["Tuple(`from` UInt8)", "Tuple(a UInt8)"], 7, 7),
+        (&["Tuple(a UInt8)", "Tuple(select UInt8)"], 0, 3),
+        (&["Tuple(`select` UInt8)", "Tuple(a UInt8)"], 5, 7),
+        (&["Tuple(a UInt8)", "Tuple(z Tuple(VALUES UInt8))"], 0, 7),
+        (&["Tuple(from UInt8)"], 0, 7),
+        (&["Int8", "Tuple(from UInt8)"], 0, 7),
+        (&["Tuple(`table` UInt8)", "Tuple(a UInt8)"], 0, 7),
+        (&["Enum8('a' = 1)", "Enum8('from' = 1)"], 0, 7),
+        (&["Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))"], 0, 5),
+        (
+            &["Map(String, Variant(Tuple(`from` UInt8), Tuple(a UInt8)))"],
+            7,
+            7,
+        ),
+        (&["Array(Variant(Int8, Nested(a UInt8)))"], 0, 7),
+        // The JSON path skip, bare to 24.8, and the keyword.
+        (&["JSON(a UInt8)", "JSON(skip UInt8)"], 0, 1),
+        (&["JSON(`skip` UInt8)", "JSON(a UInt8)"], 3, 7),
+        (&["JSON(a UInt8)", "JSON(skip Array(UInt8))"], 0, 1),
+        (&["JSON(SKIP a)", "JSON(a UInt8)"], 0, 7),
+        (&["Tuple(a UInt8)", "Tuple(skip UInt8)"], 0, 7),
+        // A quote in a quoted name.
+        (&["Tuple(`a``from` UInt8)", "Tuple(`a``z` UInt8)"], 0, 7),
+        (&["Array(Variant(Int8, Nested(from UInt8)))"], 0, 7),
+        (
+            &["Array(Variant(Nested(a UInt8), Nested(values UInt8)))"],
+            0,
+            5,
+        ),
+    ];
+    for (types, first, last) in cases {
+        let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        w.extend([types.len() as u8; 2]);
+        types.iter().for_each(|t| w.extend(wire_str(t.as_bytes())));
+        // No rows are needed; the members' prefixes are zeros.
+        w.extend([0; 64]);
+        let mut d = dynamic_of("Dynamic");
+        d.read_prefix(&mut Reader::new(&w)).unwrap();
+        for (i, server) in ALL.into_iter().enumerate() {
+            let got = d.check_write(Some(server));
+            assert_eq!(
+                got.is_ok(),
+                (first..=last).contains(&i),
+                "{types:?}, {server:?}: {got:?}"
+            );
+        }
+    }
+}
+
+/// A callback may replace the column it is given: the block is refused when
+/// that is not one of the member's type.
+#[test]
+fn replaced_member_columns_are_checked() {
+    use crate::codec::types::{parse, parse_sent};
+    let sent = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let hand = "Array(Variant(Tuple(from UInt8), Tuple(a UInt8)))";
+    let mut other = AnyColumn::for_type(&parse_sent(sent).unwrap()).unwrap();
+    other.push_default();
+    let mut text = AnyColumn::Str(Default::default());
+    text.push_default();
+    let mut same = AnyColumn::for_type(&parse(hand).unwrap()).unwrap();
+    same.push_default();
+    for (col, ok) in [(other, false), (text, false), (same, true)] {
+        let put = |c: &mut AnyColumn| {
+            *c = col.clone();
+            Ok(())
+        };
+        let ty = parse(&format!("Variant({hand}, UInt8)")).unwrap();
+        let mut v = AnyColumn::for_type(&ty).unwrap();
+        let AnyColumn::Variant(c) = &mut v else {
+            panic!()
+        };
+        c.push(hand, put).unwrap();
+        assert_eq!(v.check_write(Some((26, 8))).is_ok(), ok);
+        let mut j = json_of(&format!("JSON(t {hand})"));
+        j.push_row(|r| r.typed("t", put)).unwrap();
+        assert_eq!(j.check_write(Some((26, 8))).is_ok(), ok);
+    }
+    let mut d = dynamic_of("Dynamic");
+    d.push("Array(UInt8)", |c| {
+        *c = AnyColumn::Str(Default::default());
+        c.push_default();
+        Ok(())
+    })
+    .unwrap();
+    let e = d.check_write(Some((26, 8))).unwrap_err();
+    assert!(e.to_string().contains("Array(UInt8)"), "{e}");
+}
+
+/// Blocks with more dynamic paths than the type's limit, against the server
+/// named by `CHCONN_TEST_URL`: it holds every value, and its memory tracking
+/// stays sane (before 26.8 it fails or stops on such blocks).
+#[tokio::test]
+async fn json_blocks_over_their_limit_insert() {
+    let Ok(url) = std::env::var("CHCONN_TEST_URL") else {
+        eprintln!("skipping: CHCONN_TEST_URL not set");
+        return;
+    };
+    let mut conn = crate::Conn::connect(&crate::Config::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_json_type = 1").await;
+    const ROWS: usize = 40;
+    let names = |i: usize| ["id".into(), format!("k{}", i % 7), format!("o.p{}", i % 3)];
+    let push = |c: &mut AnyColumn, i: usize| {
+        let AnyColumn::Json(j) = c else { panic!() };
+        j.push_row(|r| {
+            names(i).iter().try_for_each(|p| {
+                r.dynamic(p, "Int64", |c| {
+                    let AnyColumn::I64(c) = c else { panic!() };
+                    c.push(i as i64);
+                    Ok(())
+                })
+            })
+        })
+        .unwrap();
+    };
+    // The column of type `to` read from what one of type `from` writes.
+    let read_as = |to: &str, from: &AnyColumn| {
+        let mut w = Vec::new();
+        from.write_prefix(&mut w);
+        from.write(&mut w);
+        let mut c = AnyColumn::for_type(&crate::codec::types::parse(to).unwrap()).unwrap();
+        let mut r = Reader::new(&w);
+        c.read_prefix(&mut r).unwrap();
+        c.read(&mut r, from.len()).unwrap();
+        c
+    };
+    let of = |ty: &str| AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+    let ty = "JSON(max_dynamic_paths=2)";
+    let t = "chconn_test_json_over_limit";
+    for engine in ["Memory", "MergeTree ORDER BY id"] {
+        conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
+            .await
+            .unwrap();
+        conn.exec(&format!(
+            "CREATE TABLE {t} (id UInt32, j {ty}, a Array({ty})) ENGINE = {engine}"
+        ))
+        .await
+        .unwrap();
+        let sql = format!("INSERT INTO {t}");
+        let mut ins = conn.query(&sql).insert().await.unwrap();
+        for block in 0..3 {
+            let mut id = Num::<u32>::new();
+            let (mut j, mut a) = (of("JSON"), of("Array(JSON)"));
+            for i in block * ROWS..(block + 1) * ROWS {
+                id.push(i as u32);
+                push(&mut j, i);
+                let AnyColumn::Array(a) = &mut a else {
+                    panic!()
+                };
+                a.push_with(|c| {
+                    push(c, i);
+                    push(c, i + 1);
+                });
+            }
+            let (j, a) = (read_as(ty, &j), read_as(&format!("Array({ty})"), &a));
+            ins.write(&vec![AnyColumn::U32(id), j, a]).await.unwrap();
+        }
+        ins.finish().await.unwrap();
+        if engine != "Memory" {
+            conn.exec(&format!("OPTIMIZE TABLE {t} FINAL"))
+                .await
+                .unwrap();
+        }
+        let paths = |i: &str, of: &str| {
+            format!(
+                "arraySort(JSONAllPaths({of})) = arraySort(['id', concat('k', toString(({i}) % 7)), \
+                 concat('o.p', toString(({i}) % 3))]) AND {of}.id::Int64 = {i} \
+                 AND length(JSONDynamicPaths({of})) <= 2"
+            )
+        };
+        let sql = format!(
+            "SELECT countIf({} AND {} AND {}), \
+             (SELECT max(value) FROM system.metrics WHERE metric = 'MemoryTracking')::Int64 \
+             FROM (SELECT id, j, a[1] AS x, a[2] AS y FROM {t})",
+            paths("id", "j"),
+            paths("id", "x"),
+            paths("id + 1", "y"),
+        );
+        let mut sel = conn.query(&sql).select_any().await.unwrap();
+        assert!(sel.next().await.unwrap());
+        let AnyColumn::U64(good) = &sel.columns()[0] else {
+            panic!("{:?}", sel.columns()[0])
+        };
+        assert_eq!(good.values(), [3 * ROWS as u64], "{engine}");
+        let memory = match &sel.columns()[1] {
+            AnyColumn::I64(m) => m.values()[0],
+            AnyColumn::Nullable(n) => match n.inner() {
+                AnyColumn::I64(m) => m.values()[0],
+                c => panic!("{c:?}"),
+            },
+            c => panic!("{c:?}"),
+        };
+        assert!(memory < 16 << 30, "the server tracks {memory} bytes");
+        while sel.next().await.unwrap() {}
+    }
+    conn.exec(&format!("DROP TABLE {t}")).await.unwrap();
+}
+
+/// A push finds the member of a block read by any spelling, its Variant's
+/// members in the server's order.
+#[test]
+fn dynamic_push_finds_a_variant_type_read() {
+    let sent = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let mut w = vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    w.extend(wire_str(sent.as_bytes()));
+    w.extend([0; 16]); // Prefixes of the Dynamic's Variant and the member's.
+    w.push(0);
+    w.extend([0; 8]); // An empty array.
+    let mut d = dynamic_of("Dynamic");
+    let mut r = Reader::new(&w);
+    d.read_prefix(&mut r).unwrap();
+    d.read(&mut r, 1).unwrap();
+    assert_eq!(r.remaining(), 0);
+    for ty in [
+        sent,
+        "Array(Variant(Tuple(a UInt8), Tuple(`from` UInt8)))",
+        "Array(Variant(Tuple(`from` UInt8), Tuple(a UInt8)))",
+    ] {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        let i = d.len() - 1;
+        assert!(matches!(d.get(i), DynValue::Typed { row, .. } if row == i));
+    }
+}
+
+/// A Dynamic block with the types `names`, in the order of the server that
+/// wrote them, and one row: the default value of the first.
+fn dynamic_sent(names: &[&str]) -> Dynamic {
+    use crate::codec::types::parse_sent;
+    let mut w = vec![2, 0, 0, 0, 0, 0, 0, 0, names.len() as u8];
+    names.iter().for_each(|n| w.extend(wire_str(n.as_bytes())));
+    w.extend([0; 8]); // The Variant's mode.
+    let mut row = vec![0];
+    for (i, n) in names.iter().enumerate() {
+        let mut c = AnyColumn::for_type(&parse_sent(n).unwrap()).unwrap();
+        c.write_prefix(&mut w);
+        if i == 0 {
+            c.push_default();
+            c.write(&mut row);
+        }
+    }
+    w.extend(row);
+    read_dynamic("Dynamic", &w, 1).unwrap()
+}
+
+/// 24.8 orders the JSON path skip by its name without quotes, which the block
+/// is written with.
+#[test]
+fn dynamic_block_with_bare_skip_keeps_its_order() {
+    let put = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let types = |d: &Dynamic| -> Vec<String> {
+        let name = |i| match d.get(i) {
+            DynValue::Typed { ty, .. } => ty.to_string(),
+            v => panic!("{v:?}"),
+        };
+        (0..d.len()).map(name).collect()
+    };
+    let (a, n) = ("Array(JSON(a UInt8))", "Array(JSON(n UInt8))");
+    let (z, skip) = ("Array(JSON(z UInt8))", "Array(JSON(`skip` UInt8))");
+    let mut d = dynamic_sent(&[a, "Array(JSON(skip UInt8))"]);
+    let mut want = vec![a];
+    // Read from the server, then twice what was written here.
+    for ty in [n, skip, z] {
+        d.check_write(Some((24, 8))).unwrap();
+        d.push(ty, put).unwrap();
+        want.push(ty);
+        assert_eq!(types(&d), want);
+        d.check_write(Some((24, 8))).unwrap();
+        assert!(d.check_write(Some((25, 8))).is_err());
+        d = dyn_roundtrip(&d, "Dynamic").1;
+        assert_eq!(types(&d), want);
+    }
+}
+
+#[test]
+fn dynamic_push_tells_the_path_skip_from_the_keyword() {
+    let (path, keyword) = ("Array(JSON(skip UInt8))", "Array(JSON(SKIP UInt8))");
+    let mut d = dynamic_sent(&[keyword, path]);
+    for (ty, want) in [
+        (path, "Array(JSON(`skip` UInt8))"),
+        ("Array(JSON(`skip` UInt8))", "Array(JSON(`skip` UInt8))"),
+        (keyword, keyword),
+    ] {
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        let DynValue::Typed { ty, .. } = d.get(d.len() - 1) else {
+            panic!()
+        };
+        assert_eq!(ty.to_string(), want);
+    }
+}
+
+#[test]
+fn variant_push_finds_a_member_as_sent() {
+    use crate::codec::types::parse_sent;
+    let inner = "Array(Variant(Tuple(a UInt8), Tuple(from UInt8)))";
+    let path = "Array(JSON(skip UInt8))";
+    let ty = parse_sent(&format!(
+        "Variant(Array(JSON(SKIP UInt8)), {path}, {inner})"
+    ))
+    .unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    for (ty, d) in [
+        ("Array(JSON(SKIP UInt8))", 0),
+        (path, 1),
+        ("Array(JSON(`skip` UInt8))", 1),
+        (inner, 2),
+        ("Array(Variant(Tuple(a UInt8), Tuple(`from` UInt8)))", 2),
+        ("Array(Variant(Tuple(`from` UInt8), Tuple(a UInt8)))", 2),
+    ] {
+        v.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v.discriminator(v.len() - 1), Some(d), "{ty}");
+    }
+    assert!(
+        v.push("Array(Variant(Tuple(a UInt8)))", |_| Ok(()))
+            .is_err()
+    );
+}
+
+/// A shared value is written at once, so its nested columns are checked then.
+#[test]
+fn replaced_columns_in_a_shared_value_are_refused() {
+    // Replaces the typed path of the JSON column in `c` with an empty string.
+    fn replace(c: &mut AnyColumn) {
+        match c {
+            AnyColumn::Json(j) => {
+                let mut text = AnyColumn::Str(Default::default());
+                text.push_default();
+                j.push_row(|r| {
+                    r.typed("from", |c| {
+                        *c = text;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            }
+            AnyColumn::Array(a) => {
+                a.push_with(replace);
+            }
+            AnyColumn::Tuple(t) => replace(&mut t.columns_mut()[0]),
+            AnyColumn::Map(m) => {
+                m.keys_mut().push_default();
+                replace(m.values_mut());
+                m.push_row(1);
+            }
+            AnyColumn::Variant(v) => v
+                .push("JSON(from UInt8)", |c| {
+                    replace(c);
+                    Ok(())
+                })
+                .unwrap(),
+            c => panic!("{c:?}"),
+        }
+    }
+    for ty in [
+        "JSON(from UInt8)",
+        "Array(JSON(from UInt8))",
+        "Tuple(JSON(from UInt8))",
+        "Map(String, JSON(from UInt8))",
+        "Array(Variant(JSON(from UInt8), UInt8))",
+    ] {
+        let mut d = dynamic_of("Dynamic");
+        let e = d
+            .push(ty, |c| {
+                replace(c);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("JSON path from"), "{e}");
+        assert_eq!(d.len(), 0);
+        // The next value is as before.
+        d.push(ty, |c| {
+            c.push_default();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(d.get(0), DynValue::Shared(_)));
+    }
+}
+
+#[test]
+fn dynamic_push_finds_a_type_with_a_field_named_nested() {
+    let put = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let hand = "Variant(Tuple(`from` UInt8), Tuple(a UInt8))";
+    let sent = "Variant(Tuple(a UInt8), Tuple(from UInt8))";
+    let mut d = dynamic_sent(&[&format!("Array(Tuple(`Nested(` {sent}))")]);
+    d.push(&format!("Array(Tuple(`Nested(` {hand}))"), put)
+        .unwrap();
+    assert!(matches!(d.get(1), DynValue::Typed { row: 1, .. }));
+    // A Nested is another type than the Array it is read as.
+    let mut d = dynamic_sent(&[&format!("Nested(`Array(` {sent})")]);
+    assert!(
+        d.push(&format!("Array(Tuple(`Array(` {hand}))"), put)
+            .is_err()
+    );
+}
+
+/// A push into a Variant takes a name that only reads as one given by hand.
+#[test]
+fn variant_push_takes_a_name_no_server_writes() {
+    let ty = crate::codec::types::parse("Variant(JSON(`skip` UInt8, SKIP UInt8))").unwrap();
+    let AnyColumn::Variant(mut v) = AnyColumn::for_type(&ty).unwrap() else {
+        panic!()
+    };
+    v.push("JSON(skip UInt8, `skip` UInt8)", |c| {
+        c.push_default();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(v.discriminator(0), Some(0));
+}
+
+/// A Nested that was read is an Array of Tuples here: moved to shared data it
+/// would be of that type, so it is refused.
+#[test]
+fn nested_values_do_not_change_type_in_shared_data() {
+    use super::shared::encode_shared;
+    use crate::codec::types::parse;
+
+    let (nested, array) = ("Nested(a UInt8)", "Array(Tuple(a UInt8))");
+    let dynamic = |name| AnyColumn::Dynamic(Box::new(dynamic_sent(&[name])));
+    let ty = parse("Dynamic").unwrap();
+    encode_shared(&ty, &dynamic(array), 0).unwrap();
+    let e = encode_shared(&ty, &dynamic(nested), 0).unwrap_err();
+    assert!(e.to_string().contains(nested), "{e}");
+
+    let mut j = json_of("JSON");
+    j.push_row(|r| {
+        ["a", "b"].into_iter().try_for_each(|p| {
+            r.dynamic(p, array, |c| {
+                c.push_default();
+                Ok(())
+            })
+        })
+    })
+    .unwrap();
+    let mut wire = json_bytes(&j);
+    let at = |w: &[u8]| {
+        w.windows(array.len())
+            .rposition(|w| w == array.as_bytes())
+            .unwrap()
+    };
+    let at = at(&wire);
+    wire.splice(at - 1..at + array.len(), wire_str(nested.as_bytes()));
+    let mut j = json_of("JSON(max_dynamic_paths=1)");
+    let mut r = Reader::new(&wire);
+    j.read_prefix(&mut r).unwrap();
+    j.read(&mut r, 1).unwrap();
+    let e = j.check_write(Some((26, 8))).unwrap_err();
+    assert!(e.to_string().contains(nested), "{e}");
 }
