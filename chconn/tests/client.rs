@@ -1820,12 +1820,9 @@ fn json_row(j: &chconn::codec::column::Json, i: usize) -> (String, usize) {
     (format!("{{{}}}", cells.join(", ")), shared)
 }
 
-#[tokio::test]
-async fn json_roundtrip() {
-    let Some(mut conn) = connect().await else {
-        return;
-    };
-    // Set only where the server knows it, as for Variant and Dynamic.
+/// Whether the server has the setting that allows JSON, to set it only there,
+/// as for Variant and Dynamic.
+async fn knows_json_setting(conn: &mut chconn::Conn) -> bool {
     let mut sel = conn
         .query("SELECT count() FROM system.settings WHERE name = 'allow_experimental_json_type'")
         .select_any()
@@ -1836,26 +1833,35 @@ async fn json_roundtrip() {
         panic!("count: {:?}", sel.columns()[0])
     };
     let known = n.values()[0] == 1;
-    fn exp(q: chconn::Query<'_>, known: bool) -> chconn::Query<'_> {
-        if known {
-            q.setting("allow_experimental_json_type", 1)
-        } else {
-            q
-        }
-    }
     while sel.next().await.unwrap() {}
-    drop(sel);
+    known
+}
+
+fn allow_json(q: chconn::Query<'_>, known: bool) -> chconn::Query<'_> {
+    if known {
+        q.setting("allow_experimental_json_type", 1)
+    } else {
+        q
+    }
+}
+
+#[tokio::test]
+async fn json_roundtrip() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let known = knows_json_setting(&mut conn).await;
     conn.exec("DROP TABLE IF EXISTS chconn_test_json")
         .await
         .unwrap();
-    exp(
+    allow_json(
         conn.query("CREATE TABLE chconn_test_json (id UInt8, j JSON(a.b UInt32)) ENGINE = Memory"),
         known,
     )
     .exec()
     .await
     .unwrap();
-    let mut ins = exp(conn.query("INSERT INTO chconn_test_json"), known)
+    let mut ins = allow_json(conn.query("INSERT INTO chconn_test_json"), known)
         .setting("async_insert", 0)
         .insert()
         .await
@@ -1937,7 +1943,7 @@ async fn json_roundtrip() {
         ("JSON(a.b UInt32)", 0),
         ("JSON(max_dynamic_paths=1, a.b UInt32)", 1),
     ] {
-        let sel = exp(
+        let sel = allow_json(
             conn.query(&format!(
                 "SELECT j2, CAST(dynamicType(j2.arr) AS String) \
                  FROM (SELECT id, j::{ty} AS j2 FROM chconn_test_json) ORDER BY id"
@@ -2465,14 +2471,12 @@ async fn json_enum_defaults_match_the_server() {
         .await
         .unwrap();
     let e = "Enum8('b' = 2, 'a' = 1)";
-    conn.query(&format!(
+    let known = knows_json_setting(&mut conn).await;
+    let create = format!(
         "CREATE TABLE {table} (j JSON(e {e}, t Tuple({e}, UInt8), u Nullable({e}), \
          n.e Enum16('a' = 3, 'z' = 0, 'b' = -2), j JSON(e {e}))) ENGINE = Memory"
-    ))
-    .setting("allow_experimental_json_type", 1)
-    .exec()
-    .await
-    .unwrap();
+    );
+    allow_json(conn.query(&create), known).exec().await.unwrap();
     let mut ins = conn
         .query(&format!("INSERT INTO {table}"))
         .setting("async_insert", 0)
