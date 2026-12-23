@@ -62,6 +62,19 @@ impl DeError {
         }
         self
     }
+
+    /// Names the JSON path in the error; `key` is an object's, from the
+    /// innermost out.
+    #[cold]
+    fn in_json(mut self, key: &str) -> Self {
+        if let Error::Schema { got: m, .. } | Error::Corrupt(m) = &mut self.0 {
+            *m = match m.strip_prefix("JSON path ") {
+                Some(rest) => format!("JSON path {key}.{rest}"),
+                None => format!("JSON path {key}: {m}"),
+            };
+        }
+        self
+    }
 }
 
 #[cold]
@@ -920,14 +933,15 @@ fn nest<'a>(
 /// A JSON object's entries, as a map.
 struct Object<'a> {
     entries: std::vec::IntoIter<(Cow<'a, str>, Node<'a>)>,
-    value: Option<Node<'a>>,
+    /// The entry whose key was read.
+    entry: Option<(Cow<'a, str>, Node<'a>)>,
 }
 
 impl<'a> Object<'a> {
     fn new(entries: Vec<(Cow<'a, str>, Node<'a>)>) -> Self {
         Object {
             entries: entries.into_iter(),
-            value: None,
+            entry: None,
         }
     }
 }
@@ -939,23 +953,26 @@ impl<'de> MapAccess<'de> for Object<'de> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, DeError> {
-        let Some((key, node)) = self.entries.next() else {
-            return Ok(None);
-        };
-        self.value = Some(node);
-        match key {
-            Cow::Borrowed(k) => seed.deserialize(de::value::BorrowedStrDeserializer::new(k)),
-            Cow::Owned(k) => seed.deserialize(k.into_deserializer()),
+        self.entry = self.entries.next();
+        match &self.entry {
+            None => return Ok(None),
+            Some((Cow::Borrowed(k), _)) => {
+                seed.deserialize(de::value::BorrowedStrDeserializer::new(k))
+            }
+            Some((Cow::Owned(k), _)) => seed.deserialize(k.as_str().into_deserializer()),
         }
         .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeError> {
-        match self.value.take() {
-            Some(Node::Leaf(v)) => v.read(seed),
-            Some(Node::Object(o)) => seed.deserialize(ObjectDe(o)),
-            None => Err(de::Error::custom("a map value without a key")),
+        let Some((key, node)) = self.entry.take() else {
+            return Err(de::Error::custom("a map value without a key"));
+        };
+        match node {
+            Node::Leaf(v) => v.read(seed),
+            Node::Object(o) => seed.deserialize(ObjectDe(o)),
         }
+        .map_err(|e| e.in_json(&key))
     }
 
     fn size_hint(&self) -> Option<usize> {

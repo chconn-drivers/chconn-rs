@@ -2617,6 +2617,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn json_read_errors_name_the_path() {
+        type M<T> = std::collections::BTreeMap<String, T>;
+        for ty in ["JSON", "JSON(p JSON)", "JSON(p Map(String, Int64))"] {
+            let mut b = Block::new(&[("j", ty)]);
+            let p = obj(vec![("a", Value::I64(7))]);
+            b.append(&J {
+                j: obj(vec![("p", p)]),
+            })
+            .unwrap();
+            let e = read::<M<M<String>>>(&b, 0).unwrap_err().to_string();
+            assert!(e.contains("JSON path p"), "{ty}: {e}");
+            assert_eq!(e.contains("JSON path p.a: "), !ty.contains("Map"), "{e}");
+        }
+    }
+
     /// Paths past `max_dynamic_paths` go to the shared data and read back,
     /// in a JSON and in an Array of JSON.
     #[test]
