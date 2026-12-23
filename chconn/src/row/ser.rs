@@ -1713,11 +1713,17 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
     // The members that take `v`.
     let fitting = |widen: bool| -> Vec<(usize, &ChType)> {
         let members = c.types();
-        let by = Fit { widen, members };
         let types = members.iter().enumerate();
         types
             .filter_map(|(d, t)| Some((d, t.as_ref()?)))
-            .filter(|(_, t)| fits(&v, t, by))
+            .filter(|&(member, t)| {
+                let by = Fit {
+                    widen,
+                    member,
+                    members,
+                };
+                fits(&v, t, by)
+            })
             .collect()
     };
     // Leaves the members that take the most objects by name, if any does.
@@ -1808,7 +1814,18 @@ fn by_names(v: &Value, t: &ChType) -> usize {
 struct Fit<'a> {
     /// An integer to any plain integer type that holds it.
     widen: bool,
+    /// Which of `members` it is.
+    member: usize,
     members: &'a [Option<ChType>],
+}
+
+impl Fit<'_> {
+    /// Whether an object may be from another member. From this one it is not,
+    /// where that has a `Tuple`, which reads as an array.
+    fn other_gives_objects(self) -> bool {
+        let mut members = self.members.iter().enumerate();
+        members.any(|(d, t)| d != self.member && t.as_ref().is_some_and(gives_objects))
+    }
 }
 
 /// Whether type `t` may read as an object, or have one in it. [`fits`] need
@@ -1850,8 +1867,7 @@ fn fits(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
         // By name, or by position to a Tuple without names.
         (V::Object(o), T::Tuple(ts)) => {
             let (from, o) = origin(o);
-            // It may be that member's; no `Tuple` reads as an object.
-            if from == OBJECT_NAME && by.members.iter().flatten().any(gives_objects) {
+            if from == OBJECT_NAME && by.other_gives_objects() {
                 return false;
             }
             let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
@@ -3968,6 +3984,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// What a Tuple has inside is no reason to keep an object from it: only
+    /// another member can be where the object is from.
+    #[test]
+    fn a_value_goes_to_a_tuple_that_has_a_map_inside() {
+        let maps = || obj(vec![("a", obj(vec![("k", Value::I64(1))]))]);
+        let list = || Value::Array(vec![maps()]);
+        let of = |v| obj(vec![("k", v)]);
+        const T: &str = "Tuple(a Map(String, Int64))";
+        for (ty, v) in [
+            (T.to_string(), maps()),
+            (format!("Array({T})"), list()),
+            (format!("Map(String, {T})"), of(maps())),
+            (format!("Tuple(k {T})"), of(maps())),
+        ] {
+            let plain = write(&ty, &v).unwrap();
+            for other in ["", ", String", ", Array(Int64)"] {
+                let b = write(&format!("Variant({ty}{other})"), &v).unwrap();
+                assert_eq!(get::<Value>(&b), get::<Value>(&plain), "{ty}{other}");
+            }
+            for other in ["Map(String, Date)", "Array(Map(String, Date))", "JSON"] {
+                assert!(
+                    write(&format!("Variant({ty}, {other})"), &v).is_err(),
+                    "{ty} {other}"
+                );
+            }
+        }
+        // What is inside may hold the value itself, but is not matched to it.
+        for inner in ["JSON", "Dynamic", "Variant(Map(String, Int64), String)"] {
+            let ty = format!("Variant(Tuple(a {inner}))");
+            assert!(write(&ty, maps()).is_err(), "{ty}");
         }
     }
 
