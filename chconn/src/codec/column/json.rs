@@ -59,8 +59,9 @@ impl<'a> From<DynValue<'a>> for JsonValue<'a> {
 /// Values read from the server are in typed paths, dynamic paths (listed per
 /// block) or shared data. [`push_row`](Self::push_row) adds a dynamic path
 /// for each new path name until the block has the type's
-/// `max_dynamic_paths`; the paths first pushed are the dynamic ones, and
-/// any other path goes to each row's shared data, as the server keeps it.
+/// `max_dynamic_paths`, or any shared data; the paths first pushed are the
+/// dynamic ones, and any other path goes to each row's shared data, as the
+/// server keeps it.
 /// The first push after [`clear`](Column::clear) starts the dynamic paths
 /// over.
 #[derive(Debug, Clone)]
@@ -363,11 +364,11 @@ impl JsonRow<'_> {
                 self.json.type_name()
             )));
         }
-        let (k, new) = match self.json.dynamic_index(path) {
+        let k = match self.json.dynamic_index(path) {
             Ok(k) if self.json.dynamic[k].col.len() > self.rows => {
                 return Err(Error::Usage(format!("JSON path {path} is given twice")));
             }
-            Ok(k) => (k, false),
+            Ok(k) => k,
             // The rows the column has may hold the path in their shared data.
             Err(_)
                 if self.json.dynamic.len() >= self.json.max_paths()
@@ -379,6 +380,7 @@ impl JsonRow<'_> {
                 let mut d = Dynamic::new(self.json.params.max_dynamic_types);
                 d.set_layout(self.json.layout);
                 (0..self.rows).for_each(|_| d.push_null());
+                d.push(type_name, f)?;
                 self.json.dynamic.insert(
                     k,
                     DynPath {
@@ -388,14 +390,10 @@ impl JsonRow<'_> {
                         col: d,
                     },
                 );
-                (k, true)
+                return Ok(());
             }
         };
-        let res = self.json.dynamic[k].col.push(type_name, f);
-        if new && res.is_err() {
-            self.json.dynamic.remove(k);
-        }
-        res
+        self.json.dynamic[k].col.push(type_name, f)
     }
 
     /// Puts `path` in the row's shared data: the value `f` pushes, as a

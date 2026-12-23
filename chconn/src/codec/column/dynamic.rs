@@ -108,12 +108,15 @@ impl Dynamic {
         type_name: &str,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let old = self.start_block();
-        let res = self.push_value(type_name, f);
-        if let (Err(_), Some(old)) = (&res, old) {
-            (self.types, self.variant) = old;
+        if self.starts_block() {
+            // The types of the block before stay when the push fails.
+            let mut d = Self::new(Some(self.max_types));
+            d.layout = self.layout;
+            d.push_value(type_name, f)?;
+            *self = d;
+            return Ok(());
         }
-        res
+        self.push_value(type_name, f)
     }
 
     fn push_value(
@@ -151,7 +154,9 @@ impl Dynamic {
 
     /// Appends a NULL row.
     pub fn push_null(&mut self) {
-        self.start_block();
+        if self.starts_block() {
+            (self.types, self.variant) = shared_only();
+        }
         self.variant.push_null();
     }
 
@@ -168,15 +173,9 @@ impl Dynamic {
     }
 
     /// An empty column starts a block: its types are those pushed from now.
-    /// Returns the ones it had.
-    fn start_block(&mut self) -> Option<(Vec<Option<ChType>>, Variant)> {
-        (self.variant.is_empty() && self.types.len() > 1).then(|| {
-            let (types, variant) = shared_only();
-            (
-                std::mem::replace(&mut self.types, types),
-                std::mem::replace(&mut self.variant, variant),
-            )
-        })
+    /// Whether it has those of the block before.
+    fn starts_block(&self) -> bool {
+        self.variant.is_empty() && self.types.len() > 1
     }
 }
 
