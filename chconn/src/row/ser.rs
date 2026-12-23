@@ -1687,13 +1687,15 @@ fn object(v: Value) -> Result<Vec<(String, Value)>, Value> {
     }
 }
 
-/// Whether object `v` has a value at `path`, or one that is no object above it.
+/// Whether object `v` has a value at `path` or below it, or one that is no
+/// object above it.
 fn has_path(v: &Value, path: &str) -> bool {
     let at = |k: &str, x: &Value| {
+        let above = path.strip_prefix(k).and_then(|p| p.strip_prefix('.'));
+        let below = k.strip_prefix(path);
         *x != Value::Null
-            && path.strip_prefix(k).is_some_and(|rest| {
-                rest.is_empty() || rest.strip_prefix('.').is_some_and(|p| has_path(x, p))
-            })
+            && (above.is_some_and(|p| has_path(x, p))
+                || below.is_some_and(|k| k.is_empty() || k.starts_with('.')))
     };
     match v {
         Value::Object(o) => o.iter().any(|(k, x)| at(k, x)),
@@ -2670,6 +2672,9 @@ mod tests {
                 (vec![("b", obj(vec![("c", int(7))]))], "p.b.c"),
                 (vec![("b.c", int(7))], "p.b.c"),
                 (vec![("b", int(7))], "p.b.c"),
+                (vec![("a.x", int(7))], "p.a"),
+                (vec![("b.c.x", int(7))], "p.b.c"),
+                (vec![("b", obj(vec![("c.x", int(7))]))], "p.b.c"),
             ] {
                 let e = b.append(&row(o)).unwrap_err().to_string();
                 assert!(e.contains(&format!("path {path}, typed too")), "{e}");
