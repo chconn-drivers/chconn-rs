@@ -889,8 +889,41 @@ impl fmt::Display for Quoted<'_> {
     }
 }
 
+/// The words 24.8, 25.8 and 26.3 write bare where 26.8 has them in quotes;
+/// `skip` is quoted as a typed JSON path only.
+const BARE: [&[&str]; 3] = [
+    &["from", "select", "skip", "values"],
+    &["from", "select", "values"],
+    &["from", "values"],
+];
+
+/// The type name `name`, as `Display` writes it, without the quotes of `bare`.
+fn unquoted(name: &str, bare: &[&str]) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find(['`', '\'']) {
+        let b = rest.as_bytes();
+        let mut end = at + 1;
+        while end < b.len() && b[end] != b[at] {
+            end += 1 + usize::from(b[end] == b'\\');
+        }
+        if end >= b.len() {
+            break;
+        }
+        out.push_str(&rest[..at]);
+        let word = &rest[at + 1..end];
+        if b[at] == b'`' && bare.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            out.push_str(word);
+        } else {
+            out.push_str(&rest[at..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
 /// Whether the newest servers write a name without quotes: an identifier, but
-/// for some words. Older ones quote fewer of them.
+/// for some words. Older ones quote fewer of them, see [`BARE`].
 fn is_plain(name: &str) -> bool {
     const QUOTED: [&str; 7] = [
         "all", "distinct", "from", "null", "select", "table", "values",
@@ -935,6 +968,35 @@ impl ChType {
         match t {
             ChType::Geo(k) => Cow::Owned(k.structure()),
             t => Cow::Borrowed(t),
+        }
+    }
+
+    /// Whether the server versions write the type's name differently, and so
+    /// may order it differently among others.
+    pub(crate) fn name_varies(&self) -> bool {
+        let name = self.to_string();
+        BARE.iter().any(|bare| unquoted(&name, bare) != name)
+    }
+
+    /// Whether the server versions order the members of a Variant in the type
+    /// differently.
+    pub(crate) fn order_varies(&self) -> bool {
+        match self {
+            ChType::Variant(members) => {
+                let names: Vec<String> = members.iter().map(ToString::to_string).collect();
+                members.iter().any(Self::order_varies)
+                    || BARE
+                        .iter()
+                        .any(|bare| !names.iter().map(|n| unquoted(n, bare)).is_sorted())
+            }
+            ChType::Nullable(t)
+            | ChType::LowCardinality(t)
+            | ChType::Array(t)
+            | ChType::SimpleAggregateFunction(_, t) => t.order_varies(),
+            ChType::Map(k, v) => k.order_varies() || v.order_varies(),
+            ChType::Tuple(v) => v.iter().any(|(_, t)| t.order_varies()),
+            ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| t.order_varies()),
+            _ => false,
         }
     }
 }

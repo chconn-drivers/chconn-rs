@@ -8,7 +8,7 @@
 //! prefix. The types are listed per block, so they can change between blocks.
 
 use super::kinds::{Budget, Pick};
-use super::shared::SHARED;
+use super::shared::{SHARED, SharedWriters};
 use super::variant::push_one;
 use super::{AnyColumn, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
@@ -43,8 +43,10 @@ pub enum DynValue<'a> {
 ///
 /// Values read from the server are typed members (one column per type the
 /// block lists) or shared ones. [`push`](Self::push) adds a member for each
-/// new type and puts nothing in the shared variant; the first push after
-/// [`clear`](Column::clear) starts the type list over. A block may hold more
+/// new type; the first push after [`clear`](Column::clear) starts the type
+/// list over. The members go by type name, and server versions quote the names
+/// `from`, `select`, `values` and the JSON path `skip` differently: a value of
+/// a type with one of them goes to the shared variant instead. A block may hold more
 /// types than `max_types`: the server moves the rest to the shared variant
 /// as it takes the block.
 #[derive(Debug, Clone)]
@@ -58,6 +60,8 @@ pub struct Dynamic {
     variant: Variant,
     /// The layout reads take, for the members of the next block too.
     layout: StrLayout,
+    /// The types pushed whose values go to the shared variant.
+    writers: SharedWriters,
 }
 
 /// The shared variant alone.
@@ -77,6 +81,7 @@ impl Dynamic {
             added: vec![0],
             variant: shared_only(),
             layout: StrLayout::Inline,
+            writers: SharedWriters::default(),
         }
     }
 
@@ -99,7 +104,9 @@ impl Dynamic {
     /// column of that type, which is added when the column has none yet.
     ///
     /// [`Error::Usage`] when the type is not one a Dynamic holds (Nullable,
-    /// Variant, Dynamic, Nothing), when a new type would be one more than
+    /// Variant, Dynamic, Nothing), when it has a Variant whose members server
+    /// versions order differently, as `Tuple(from UInt8)` and
+    /// `Tuple(a UInt8)`, when a new type would be one more than
     /// the 254 a block can list, or when `f` pushes some other number of
     /// values;
     /// [`Error::Unsupported`] when the type has no column. On error the
@@ -128,6 +135,9 @@ impl Dynamic {
         if let Some(d) = self.member(type_name) {
             return self.variant.push_at(d, f);
         }
+        if self.writers.has(type_name) {
+            return self.push_shared(type_name, f);
+        }
         let ty = value_type(type_name)?;
         let name = ty.to_string();
         // A server may write the type with fewer quotes, or more.
@@ -138,6 +148,9 @@ impl Dynamic {
             .position(|(t, n)| t.as_ref() == Some(&ty) && bare(n) == bare(&name));
         if let Some(d) = same {
             return self.variant.push_at(d, f);
+        }
+        if ty.name_varies() {
+            return self.push_shared(type_name, f);
         }
         let full = self.added.len() > MAX_DYNAMIC_TYPES as usize;
         if full && !self.used().contains(&false) {
@@ -154,6 +167,23 @@ impl Dynamic {
         let d = self.variant.push_new(name, ty, col);
         self.added.insert(d, self.len() - 1);
         Ok(())
+    }
+
+    fn push_shared(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let value = self.writers.write(type_name, f)?;
+        let shared = self.variant.types().iter().position(Option::is_none);
+        self.variant
+            .push_at(shared.expect("always a member"), |c| match c {
+                AnyColumn::Str(s) => {
+                    s.push(&value);
+                    Ok(())
+                }
+                c => unreachable!("the shared variant is a String column, not {c:?}"),
+            })
     }
 
     /// Which members hold rows, the shared variant always among them.
@@ -292,6 +322,7 @@ impl Column for Dynamic {
         variant.read_prefix(r)?;
         self.added = vec![0; variant.types().len()];
         self.variant = variant;
+        self.writers.clear();
         Ok(())
     }
 

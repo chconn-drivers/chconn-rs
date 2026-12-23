@@ -987,7 +987,47 @@ impl JsonGather {
     }
 }
 
-/// Encodes values of one type for a JSON's shared data, as
+/// How many types of shared values a column keeps ready.
+const MAX_WRITERS: usize = 32;
+
+/// The types of shared values given to a column, by the name given.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedWriters(Vec<(String, SharedWriter)>);
+
+impl SharedWriters {
+    pub(crate) fn has(&self, type_name: &str) -> bool {
+        self.0.iter().any(|(n, _)| n == type_name)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The value of type `type_name` that `f` pushes, as exactly one, encoded.
+    pub(crate) fn write(
+        &mut self,
+        type_name: &str,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let writers = &mut self.0;
+        let k = match writers.iter().position(|(n, _)| n == type_name) {
+            Some(k) => k,
+            None => {
+                let w = SharedWriter::new(type_name)?;
+                if writers.len() == MAX_WRITERS {
+                    writers.clear();
+                }
+                writers.push((type_name.into(), w));
+                writers.len() - 1
+            }
+        };
+        writers[k].1.write(f).inspect_err(|_| {
+            writers.remove(k);
+        })
+    }
+}
+
+/// Encodes values of one type for the shared data of a JSON or Dynamic, as
 /// [`decode_shared`] reads them: the type, then the value.
 #[derive(Debug, Clone)]
 pub(crate) struct SharedWriter {
@@ -1004,6 +1044,12 @@ impl SharedWriter {
     /// Errors as [`JsonRow::dynamic`](super::JsonRow::dynamic) for its type.
     pub(crate) fn new(type_name: &str) -> Result<Self, Error> {
         let ty = value_type(type_name)?;
+        // The server numbers the members in its own order, not the one given.
+        if ty.order_varies() {
+            return Err(Error::Usage(format!(
+                "a value of {ty}: server versions order the Variant's members differently"
+            )));
+        }
         let col = AnyColumn::for_type(&ty)?;
         let mut head = Vec::new();
         write_type(&ty, &mut head)?;

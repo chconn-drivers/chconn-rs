@@ -10,7 +10,7 @@
 //! data's. The data follows in the same order.
 
 use super::kinds::{Budget, Pick, Rollback};
-use super::shared::{SharedWriter, write_type, write_value};
+use super::shared::{SharedWriters, write_type, write_value};
 use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
@@ -22,9 +22,6 @@ const STRING: u64 = 1;
 const V2: u64 = 2;
 const FLATTENED: u64 = 3;
 const V3: u64 = 4;
-
-/// How many types of shared values a column keeps ready.
-const MAX_WRITERS: usize = 32;
 
 /// The value of a path in a row of a [`Json`] column.
 #[derive(Debug, Clone, Copy)]
@@ -74,8 +71,8 @@ pub struct Json {
     shared: Map<Str, Str>,
     /// The layout reads take, for the dynamic paths of the next block too.
     layout: StrLayout,
-    /// The types of values given for the shared data, by the name given.
-    writers: Vec<(String, SharedWriter)>,
+    /// The types of values given for the shared data.
+    writers: SharedWriters,
 }
 
 /// A dynamic path and its column.
@@ -115,7 +112,7 @@ impl Json {
                 shared
             },
             layout: StrLayout::Inline,
-            writers: Vec::new(),
+            writers: SharedWriters::default(),
         })
     }
 
@@ -423,21 +420,7 @@ impl JsonRow<'_> {
         type_name: &str,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let writers = &mut self.json.writers;
-        let k = match writers.iter().position(|(n, _)| n == type_name) {
-            Some(k) => k,
-            None => {
-                let w = SharedWriter::new(type_name)?;
-                if writers.len() == MAX_WRITERS {
-                    writers.clear();
-                }
-                writers.push((type_name.into(), w));
-                writers.len() - 1
-            }
-        };
-        let value = writers[k].1.write(f).inspect_err(|_| {
-            writers.remove(k);
-        })?;
+        let value = self.json.writers.write(type_name, f)?;
         self.shared.push((path.into(), value));
         Ok(())
     }

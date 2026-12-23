@@ -5127,3 +5127,64 @@ fn members_read_keep_the_server_order() {
     d.push("Tuple(from UInt8)", one).unwrap();
     assert!(bytes(&d).starts_with(&w[..prefix]));
 }
+
+/// A type that server versions name differently has no place among a
+/// Dynamic's members that is right for all of them.
+#[test]
+fn dynamic_pushes_a_type_named_by_version_as_shared() {
+    let one = |c: &mut AnyColumn| {
+        c.push_default();
+        Ok(())
+    };
+    let shared = |ty: &str| {
+        let mut d = dynamic_of("Dynamic");
+        d.push(ty, one).unwrap_or_else(|e| panic!("{ty}: {e}"));
+        // Again, and by its other spelling.
+        d.push(ty, one).unwrap();
+        d.push(&ty.replace("`Select`", "Select"), one).unwrap();
+        let n = (0..3)
+            .filter(|&i| matches!(d.get(i), DynValue::Shared(_)))
+            .count();
+        assert!(n == 0 || n == 3, "{ty}: {n} of 3");
+        n == 3
+    };
+    for ty in [
+        "Tuple(from UInt8)",
+        "Tuple(`Select` UInt8)",
+        "Array(Tuple(a Map(String, Tuple(VALUES UInt8))))",
+        "Nested(a UInt8, from UInt8)",
+        "JSON(from UInt8)",
+        "JSON(`skip` UInt8)",
+        "JSON(SKIP values)",
+        "Array(Variant(Tuple(from UInt8), String))",
+    ] {
+        assert!(shared(ty), "{ty}");
+    }
+    for ty in [
+        "Tuple(a UInt8)",
+        "Tuple(`table` UInt8)",
+        "Tuple(skip UInt8)",
+        "Tuple(from_ UInt8)",
+        "Array(Variant(Tuple(`table` UInt8), Tuple(a UInt8)))",
+    ] {
+        assert!(!shared(ty), "{ty}");
+    }
+    let text = "Enum8('`from`' = 1, 'it\\'s `select`' = 2)";
+    let mut d = dynamic_of("Dynamic");
+    d.push(text, one).unwrap();
+    assert!(matches!(d.get(0), DynValue::Typed { .. }));
+
+    // No order of these members is right for every version.
+    for ty in [
+        "Array(Variant(Tuple(from UInt8), Tuple(a UInt8)))",
+        "Map(String, Variant(Tuple(from UInt8), Tuple(select UInt8)))",
+        "Tuple(x Variant(Tuple(z Tuple(values UInt8)), Tuple(z Tuple(a UInt8))))",
+    ] {
+        let e = d.push(ty, one).unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{ty}: {e}");
+        assert_eq!(d.len(), 1, "{ty}");
+        let mut j = json_of("JSON(max_dynamic_paths=0)");
+        assert!(j.push_row(|r| r.dynamic("p", ty, one)).is_err(), "{ty}");
+        assert_eq!(j.len(), 0, "{ty}");
+    }
+}
