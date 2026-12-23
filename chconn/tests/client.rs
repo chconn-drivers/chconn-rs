@@ -1406,6 +1406,9 @@ async fn variant_type_order_matches_server() {
     let Some(mut conn) = connect().await else {
         return;
     };
+    conn.exec("SET allow_suspicious_variant_types = 1")
+        .await
+        .unwrap();
     conn.exec("DROP TABLE IF EXISTS chconn_test_variant_order")
         .await
         .unwrap();
@@ -1413,6 +1416,7 @@ async fn variant_type_order_matches_server() {
         "Variant(Point, String, Int8)",
         "Variant(Ring, Array(UInt8))",
         "Variant(Array(Point), Array(Ring), Int8)",
+        "Variant(Enum8('a' = 1, 'b' = -2), Enum8('b' = 1, 'a' = -2))",
         "Nullable(JSON)",
     ] {
         conn.exec(&format!(
