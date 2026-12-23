@@ -2533,6 +2533,95 @@ async fn json_path_with_value_and_nested_paths_is_an_error() {
     assert!(e.contains("`j`") && e.contains("`a`"), "{e}");
 }
 
+/// A nested struct and a map at a typed path, against the server's own text of
+/// the row; a type that takes no object is refused by its path.
+#[tokio::test]
+async fn json_row_objects_at_typed_paths() {
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct Outer<T> {
+        p: T,
+    }
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct Inner {
+        a: i64,
+    }
+    type Map = std::collections::BTreeMap<String, i64>;
+    #[derive(Row, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct R {
+        id: u64,
+        s: Outer<Inner>,
+        m: Outer<Map>,
+    }
+    #[derive(Row, Deserialize, Debug)]
+    struct Struct {
+        #[allow(dead_code)]
+        s: Outer<Inner>,
+    }
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let row = R {
+        id: 1,
+        s: Outer { p: Inner { a: 7 } },
+        m: Outer {
+            p: Map::from([("a".into(), 7)]),
+        },
+    };
+    let text = r#"'{"p": {"a": 7}}'"#;
+    for (ty, written) in [
+        ("JSON", true),
+        ("JSON(p JSON)", true),
+        ("JSON(p Map(String, Int64))", true),
+        ("JSON(p Variant(Int64, Map(String, Int64)))", true),
+        ("JSON(p.a Int64)", true),
+        ("JSON(p Dynamic)", false),
+        ("JSON(p Variant(Int64, JSON))", false),
+    ] {
+        let mut cur = conn
+            .query(&format!(
+                "SELECT 1::UInt64 AS id, {text}::{ty} AS s, {text}::{ty} AS m"
+            ))
+            .fetch::<R>()
+            .await
+            .unwrap();
+        assert_eq!(cur.next().await.unwrap().unwrap(), row, "{ty}");
+        drop(cur);
+        let columns = format!("id UInt64, s {ty}, m {ty}");
+        if !written {
+            let e = write_error(&mut conn, &columns, &row).await.to_string();
+            assert!(e.contains("JSON path p "), "{ty}: {e}");
+            continue;
+        }
+        create(&mut conn, "row_json_objects", &columns).await;
+        insert_all(&mut conn, "row_json_objects", std::slice::from_ref(&row)).await;
+        let got: Vec<R> = fetch_all(&mut conn, "row_json_objects").await;
+        assert_eq!(got, std::slice::from_ref(&row), "{ty}");
+        let same = r#"SELECT throwIf(toJSONString(s) != '{"p":{"a":7}}' OR
+            toJSONString(m) != '{"p":{"a":7}}') FROM row_json_objects"#;
+        conn.exec(same).await.unwrap();
+        conn.exec("DROP TABLE row_json_objects").await.unwrap();
+    }
+    // A Tuple is read by a struct, and written from a tuple alone.
+    let tuple = "JSON(p Tuple(a Int64))";
+    let mut cur = conn
+        .query(&format!("SELECT {text}::{tuple} AS s"))
+        .fetch::<Struct>()
+        .await
+        .unwrap();
+    assert_eq!(cur.next().await.unwrap().unwrap().s, row.s);
+    drop(cur);
+    let e = write_error(&mut conn, &format!("id UInt64, s {tuple}, m {tuple}"), &row).await;
+    assert!(e.to_string().contains("JSON path p "), "{e}");
+    // Both typed: the server has a value at each, which is no one object.
+    for ty in ["JSON", "Map(String, Int64)"] {
+        let ty = format!("JSON(p {ty}, p.a Int64)");
+        let e = write_error(&mut conn, &format!("id UInt64, s {ty}, m {ty}"), &row).await;
+        assert!(e.to_string().contains("path p.a, typed too"), "{e}");
+        let e = first_error::<Struct>(&format!("SELECT {text}::{ty} AS s")).await;
+        assert!(e.unwrap().contains("path `p` holds a value"));
+    }
+}
+
 #[tokio::test]
 async fn json_row_typed_path_mismatch_errors() {
     use serde_json::json;
