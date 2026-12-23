@@ -19,9 +19,9 @@
   it reads one with names as an `Object`.
 - **Breaking:** a struct for a `Variant` with both a `Map` and a `Tuple` that take it goes to the
   `Tuple` with its field names; it went to the `Map`. It is an error when more than one `Tuple` has
-  its names, or none does and several have exactly its types: a `Map` and a `Tuple` without names,
-  or two `Map`s of which one has a `Tuple` for a struct inside it, as in
-  `Variant(Map(String, Map(String, T)), Map(String, Tuple(a T, b T)))`.
+  its names, unless one of them has exactly its types, or when none does and several members have
+  exactly its types: a `Map` and a `Tuple` without names, or two `Map`s of which one has a `Tuple`
+  for a struct inside it, as in `Variant(Map(String, Map(String, T)), Map(String, Tuple(a T, b T)))`.
 - Values that a server would store and then fail to read are refused when they are pushed: types that
   no server has, in the shared data of a `JSON` or `Dynamic`, and values that cannot be read back
   (#4, #5).
@@ -38,6 +38,8 @@
 - A struct can be inserted into a `Tuple`; before, only a Rust tuple could. Its fields go to the
   elements by name, in any order, and other names than the `Tuple`'s are an error. To a `Tuple`
   without names they go by position, and a field left out by `skip_serializing_if` is an error.
+  A `Value::Object` can go into a `Tuple` too, but not in a `Variant` with another member that can
+  hold objects, such as a `Map` or a `JSON`.
 - `LowCardinality::push_value` appends a value of any type; `push_bytes` takes only strings (#4).
 
 ### Fixed
