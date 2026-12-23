@@ -126,10 +126,10 @@ impl AnyColumn {
     }
 }
 
-/// An Enum's default, as the server's: its lowest value. A parsed type has
-/// its values in order.
-fn lowest<T: Copy>(values: &[(String, T)]) -> Option<T> {
-    values.first().map(|(_, x)| *x)
+/// An Enum's default, as the server's: its lowest value. A type that was not
+/// parsed can have its values in any order.
+fn lowest<T: Copy + Ord>(values: &[(String, T)]) -> Option<T> {
+    values.iter().map(|(_, x)| *x).min()
 }
 
 macro_rules! each {

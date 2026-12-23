@@ -6170,3 +6170,12 @@ fn binary_enum_type_has_its_values_in_order() {
     let got = super::shared::read_type(&mut Reader::new(&ty), 0).unwrap();
     assert_eq!(got.to_string(), "Enum16('a' = -1, 'b' = 5)");
 }
+
+#[test]
+fn default_of_an_enum_with_values_in_any_order() {
+    let values = |v: &[i16]| v.iter().map(|&x| (format!("v{x}"), x)).collect();
+    let mut col = AnyColumn::for_type(&ChType::Enum16(values(&[5, -300, 1]))).unwrap();
+    col.push_default();
+    let AnyColumn::I16(col) = &col else { panic!() };
+    assert_eq!(col.values(), &[-300]);
+}
