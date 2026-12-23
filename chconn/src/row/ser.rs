@@ -3802,6 +3802,11 @@ mod tests {
             assert_eq!(get::<M<(i64, i64)>>(&b)["p"], (2, 1), "{ty}");
             assert!(write(&ty, P { p: s(Some(3)) }).is_err(), "{ty}");
         }
+        // Nor does it to another typed path.
+        let ty = format!("JSON(p {T}, p.c Int64)");
+        write(&ty, P { p: s(None) }).unwrap();
+        let e = write(&ty, P { p: s(Some(3)) }).err().unwrap().to_string();
+        assert!(e.contains("path p.c, typed too"), "{e}");
         // By position it does, also where a JSON collected it.
         let ty = "JSON(p Variant(Tuple(Int64, Int64)))";
         assert!(write(ty, P { p: s(None) }).is_err());
