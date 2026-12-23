@@ -4385,6 +4385,50 @@ fn refused_rows_cost_only_themselves() {
     }
 }
 
+/// Also the first row of a block after one with many entries.
+#[test]
+fn lowcard_refused_first_rows_cost_only_themselves() {
+    let ty = crate::codec::types::parse("LowCardinality(String)").unwrap();
+    let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
+        panic!()
+    };
+    (0..500_000usize).for_each(|i| assert!(c.push_bytes(&i.to_le_bytes())));
+    c.clear();
+    let started = std::time::Instant::now();
+    for _ in 0..200_000 {
+        assert!(c.push_bytes(b"new"));
+        c.truncate(0);
+    }
+    assert_eq!(c.dict().len(), 0);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+}
+
+/// `push_value` keeps the index `push_bytes` made.
+#[test]
+fn lowcard_push_value_and_push_bytes_in_turn() {
+    for ty in ["LowCardinality(String)", "LowCardinality(Nullable(String))"] {
+        let ty = crate::codec::types::parse(ty).unwrap();
+        let Ok(AnyColumn::LowCardinality(mut c)) = AnyColumn::for_type(&ty) else {
+            panic!()
+        };
+        let started = std::time::Instant::now();
+        for i in 0..20_000usize {
+            let v = i.to_le_bytes();
+            c.push_value(|c| {
+                let AnyColumn::Str(c) = c else { panic!() };
+                c.push(&v);
+                Ok(())
+            })
+            .unwrap();
+            assert!(c.push_bytes(&v));
+            assert_eq!(c.key(2 * i), c.key(2 * i + 1));
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{ty}: {took:?}");
+    }
+}
+
 /// A shared value whose parts do not agree would lose some of them.
 #[test]
 fn json_refuses_inconsistent_shared_values() {

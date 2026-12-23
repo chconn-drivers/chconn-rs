@@ -74,6 +74,19 @@ impl<C: Column> LowCardinality<C> {
         true
     }
 
+    /// Records the last dictionary entry as added by the row being pushed,
+    /// and returns its key. A valid index stays valid.
+    fn add_last(&mut self) -> u32 {
+        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
+        if self.index_valid
+            && let Some(v) = self.dict.dict_bytes(k as usize)
+        {
+            self.index.entry(v.to_vec()).or_insert(k);
+        }
+        self.added.push(self.keys.len());
+        k
+    }
+
     /// The dictionary and the keys, for the row read to swap out a block's
     /// buffers and back (see [`crate::row::fast`]).
     pub(crate) fn parts_mut(&mut self) -> (&mut C, &mut Vec<u32>) {
@@ -214,9 +227,7 @@ impl LowCardinality<AnyColumn> {
             self.dict.truncate(before);
             return Err(e);
         }
-        self.index_valid = false;
-        let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
-        self.added.push(self.keys.len());
+        let k = self.add_last();
         self.keys.push(k);
         Ok(())
     }
@@ -416,14 +427,8 @@ impl<C: Column> Column for LowCardinality<C> {
             Some(k) => k,
             None => {
                 self.dict.push_default();
-                let k = u32::try_from(self.dict.len() - 1).expect("dictionary exceeds u32 keys");
-                if self.index_valid
-                    && let Some(v) = self.dict.dict_bytes(k as usize)
-                {
-                    self.index.entry(v.to_vec()).or_insert(k);
-                }
+                let k = self.add_last();
                 self.default_key = Some(k);
-                self.added.push(self.keys.len());
                 k
             }
         };
@@ -453,10 +458,6 @@ impl<C: Column> Column for LowCardinality<C> {
         if rows >= self.keys.len() {
             return;
         }
-        if rows == 0 {
-            self.clear();
-            return;
-        }
         let mut end = self.dict.len();
         while self.added.pop_if(|row| *row >= rows).is_some() {
             end -= 1;
@@ -467,6 +468,10 @@ impl<C: Column> Column for LowCardinality<C> {
             {
                 self.index.remove(v);
             }
+        }
+        if rows == 0 {
+            self.clear();
+            return;
         }
         if end < self.dict.len() {
             self.dict.truncate(end);
