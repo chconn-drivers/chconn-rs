@@ -1090,13 +1090,29 @@ impl SharedWriter {
         }
         let mut w = head.clone();
         write_value(ty, col, 0, &mut w)?;
-        if cells.is_none_or(|n| n.saturating_mul(w.len()) > BASE_CELLS) {
-            decode_checked(&w, true).map_err(|e| {
-                Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
-            })?;
-        }
+        check_readable(ty, *cells, &w)?;
         Ok(w)
     }
+}
+
+/// Row `row` of `col`, a column of type `ty`, as a shared value.
+pub(crate) fn encode_shared(ty: &ChType, col: &AnyColumn, row: usize) -> Result<Vec<u8>, Error> {
+    let mut w = Vec::new();
+    write_value_type(ty, &mut w)?;
+    write_value(ty, col, row, &mut w)?;
+    check_readable(ty, cells(ty), &w)?;
+    Ok(w)
+}
+
+/// Fails when `value`, a shared value of `ty` whose [`cells`] are `cells`, is
+/// one [`decode_shared`] refuses.
+fn check_readable(ty: &ChType, cells: Option<usize>, value: &[u8]) -> Result<(), Error> {
+    if cells.is_none_or(|n| n.saturating_mul(value.len()) > BASE_CELLS) {
+        decode_checked(value, true).map_err(|e| {
+            Error::Usage(format!("a shared value of {ty} that cannot be read: {e}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// The most cells of the budget that a byte of a value of `t` spends in

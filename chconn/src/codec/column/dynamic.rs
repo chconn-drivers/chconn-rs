@@ -395,6 +395,10 @@ impl Column for Dynamic {
         self.added.len() == self.variant.names().len() && self.variant.consistent()
     }
 
+    fn check_write(&self) -> Result<(), Error> {
+        self.variant.check_write()
+    }
+
     fn encoded_len(&self) -> usize {
         let names: usize = self.variant.names().iter().map(|n| n.len() + 10).sum();
         8 + 20 + names + self.variant.encoded_len()

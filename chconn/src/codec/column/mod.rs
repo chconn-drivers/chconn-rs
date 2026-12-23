@@ -35,7 +35,7 @@ pub use variant::Variant;
 
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 use kinds::{Budget, Kinds, Pick};
 
 /// How a block lays out the values of its `String` columns, and of the
@@ -181,6 +181,13 @@ pub trait Column: Send + Sync {
     #[doc(hidden)]
     fn consistent(&self) -> bool {
         true
+    }
+
+    /// Whether the values can be written so that the server takes them for
+    /// what they are. The insert checks it before writing.
+    #[doc(hidden)]
+    fn check_write(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Whether this column can hold values of the server-declared type `t`.

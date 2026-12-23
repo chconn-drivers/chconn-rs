@@ -4,7 +4,7 @@ use super::kinds::{Budget, Pick, Rollback};
 use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 
 /// A `Nullable(T)` column. NULL rows hold the inner type's default value.
 #[derive(Debug, Clone, Default)]
@@ -206,6 +206,10 @@ impl<C: Column> Column for Nullable<C> {
 
     fn consistent(&self) -> bool {
         self.nulls.len() == self.inner.len() && self.inner.consistent()
+    }
+
+    fn check_write(&self) -> Result<(), Error> {
+        self.inner.check_write()
     }
 
     fn encoded_len(&self) -> usize {

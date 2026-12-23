@@ -397,6 +397,10 @@ impl Column for Variant {
                 .all(|(c, k)| c.len() == k && c.consistent())
     }
 
+    fn check_write(&self) -> Result<(), Error> {
+        self.variants.iter().try_for_each(Column::check_write)
+    }
+
     fn encoded_len(&self) -> usize {
         8 + self.discriminators.len() + self.variants.iter().map(Column::encoded_len).sum::<usize>()
     }

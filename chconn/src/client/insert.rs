@@ -142,6 +142,8 @@ impl<'c> Insert<'c> {
                     h.name
                 )));
             }
+            c.check_write()
+                .map_err(|e| Error::Usage(format!("column {}: {e}", h.name)))?;
             let first = *rows.get_or_insert(c.len());
             if c.len() != first {
                 return Err(Error::Schema {

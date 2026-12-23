@@ -5218,3 +5218,261 @@ fn decoded_dynamic_keeps_types_ordered_by_version_as_bytes() {
         }
     }
 }
+
+/// A JSON block read with more dynamic paths than its type's limit is written
+/// with those past it in the shared data.
+#[test]
+fn json_block_over_its_limit_is_written_within_it() {
+    let set = |r: &mut JsonRow<'_>, path: &str, v: i64| {
+        r.dynamic(path, "Int64", |c| {
+            let AnyColumn::I64(c) = c else { panic!() };
+            c.push(v);
+            Ok(())
+        })
+    };
+    let bytes = |j: &Json| {
+        j.check_write().unwrap();
+        let mut w = Vec::new();
+        j.write_prefix(&mut w);
+        j.write(&mut w);
+        w
+    };
+    let read = |ty: &str, w: &[u8], rows: usize| {
+        let mut j = json_of(ty);
+        let mut r = Reader::new(w);
+        j.read_prefix(&mut r).unwrap();
+        j.read(&mut r, rows).unwrap();
+        assert_eq!(r.remaining(), 0);
+        j
+    };
+    let value = |j: &Json, path: &str, i: usize| match j.get(path, i) {
+        JsonValue::Null => None,
+        JsonValue::Typed { col, row, .. } => {
+            let AnyColumn::I64(c) = col else { panic!() };
+            Some(c.values()[row])
+        }
+        JsonValue::Shared(b) => {
+            let (_, AnyColumn::I64(c)) = decode_shared(b).unwrap() else {
+                panic!()
+            };
+            Some(c.values()[0])
+        }
+    };
+    // Dynamic b, d and f; a, c, e and g in the shared data.
+    let rows: [&[&str]; 5] = [
+        &["b", "d", "f"],
+        &["g", "a", "b", "c", "d", "e", "f"],
+        &[],
+        &["f", "a"],
+        &["d", "c"],
+    ];
+    let mut source = json_of("JSON(max_dynamic_paths=3)");
+    for (i, paths) in (0i64..).zip(rows) {
+        source
+            .push_row(|r| {
+                (0i64..)
+                    .zip(paths)
+                    .try_for_each(|(k, p)| set(r, p, 10 * i + k))
+            })
+            .unwrap();
+    }
+    let wire = bytes(&source);
+    for max in 0..=3u8 {
+        let ty = format!("JSON(max_dynamic_paths={max})");
+        let j = read(&ty, &wire, rows.len());
+        assert_eq!(j.paths().count(), 3);
+        let out = bytes(&j);
+        assert_eq!(out[8..10], [max, max]);
+        if max == 3 {
+            assert_eq!(out, wire);
+        }
+        let back = read(&ty, &out, rows.len());
+        assert_eq!(back.paths().count(), usize::from(max));
+        for i in 0..rows.len() {
+            for p in ["a", "b", "c", "d", "e", "f", "g"] {
+                assert_eq!(value(&back, p, i), value(&source, p, i), "{max}: {p}, {i}");
+            }
+            let keys: Vec<&[u8]> = back.shared(i).map(|(p, _)| p).collect();
+            assert!(keys.is_sorted_by(|a, b| a < b), "{max}: {keys:?}");
+        }
+        // As a part of other columns too.
+        let mut w = vec![];
+        rows.iter()
+            .enumerate()
+            .for_each(|(i, _)| w.extend((i as u64 + 1).to_le_bytes()));
+        let mut a =
+            AnyColumn::for_type(&crate::codec::types::parse(&format!("Array({ty})")).unwrap())
+                .unwrap();
+        let block = [
+            &wire[..prefix_len(&source)],
+            &w,
+            &wire[prefix_len(&source)..],
+        ]
+        .concat();
+        let mut r = Reader::new(&block);
+        a.read_prefix(&mut r).unwrap();
+        a.read(&mut r, rows.len()).unwrap();
+        a.check_write().unwrap();
+        let mut w = vec![];
+        a.write_prefix(&mut w);
+        assert_eq!(w[8..10], [max, max]);
+    }
+
+    // The path a is in the shared data of row 1: it is the one to move.
+    let mut source = json_of("JSON(max_dynamic_paths=2)");
+    source
+        .push_row(|r| {
+            [("a", 1), ("z", 2)]
+                .into_iter()
+                .try_for_each(|(p, v)| set(r, p, v))
+        })
+        .unwrap();
+    source.push_row(|r| set(r, "q", 3)).unwrap();
+    let mut wire = bytes(&source);
+    let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
+    wire[at + 1] = b'a';
+    let j = read("JSON(max_dynamic_paths=1)", &wire, 2);
+    let back = read("JSON(max_dynamic_paths=1)", &bytes(&j), 2);
+    assert_eq!(back.paths().collect::<Vec<_>>(), ["z"]);
+    assert_eq!(
+        (value(&back, "a", 0), value(&back, "a", 1)),
+        (Some(1), Some(3))
+    );
+    assert_eq!(value(&back, "z", 0), Some(2));
+
+    // One row with the path in both has no right value.
+    let mut source = json_of("JSON(max_dynamic_paths=1)");
+    source
+        .push_row(|r| {
+            [("a", 1), ("q", 2)]
+                .into_iter()
+                .try_for_each(|(p, v)| set(r, p, v))
+        })
+        .unwrap();
+    let mut wire = bytes(&source);
+    let at = wire.windows(2).rposition(|w| w == [1, b'q']).unwrap();
+    wire[at + 1] = b'a';
+    let e = read("JSON(max_dynamic_paths=0)", &wire, 1)
+        .check_write()
+        .unwrap_err();
+    assert!(e.to_string().contains("path a"), "{e}");
+}
+
+/// The length of a JSON column's prefix.
+fn prefix_len(j: &Json) -> usize {
+    let mut w = Vec::new();
+    j.write_prefix(&mut w);
+    w.len()
+}
+
+/// Blocks with more dynamic paths than the type's limit, against the server
+/// named by `CHCONN_TEST_URL`: it holds every value, and its memory tracking
+/// stays sane (before 26.8 it fails or stops on such blocks).
+#[tokio::test]
+async fn json_blocks_over_their_limit_insert() {
+    let Ok(url) = std::env::var("CHCONN_TEST_URL") else {
+        eprintln!("skipping: CHCONN_TEST_URL not set");
+        return;
+    };
+    let mut conn = crate::Conn::connect(&crate::Config::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    // Not every version has it.
+    let _ = conn.exec("SET allow_experimental_json_type = 1").await;
+    const ROWS: usize = 40;
+    let names = |i: usize| ["id".into(), format!("k{}", i % 7), format!("o.p{}", i % 3)];
+    let push = |c: &mut AnyColumn, i: usize| {
+        let AnyColumn::Json(j) = c else { panic!() };
+        j.push_row(|r| {
+            names(i).iter().try_for_each(|p| {
+                r.dynamic(p, "Int64", |c| {
+                    let AnyColumn::I64(c) = c else { panic!() };
+                    c.push(i as i64);
+                    Ok(())
+                })
+            })
+        })
+        .unwrap();
+    };
+    // The column of type `to` read from what one of type `from` writes.
+    let read_as = |to: &str, from: &AnyColumn| {
+        let mut w = Vec::new();
+        from.write_prefix(&mut w);
+        from.write(&mut w);
+        let mut c = AnyColumn::for_type(&crate::codec::types::parse(to).unwrap()).unwrap();
+        let mut r = Reader::new(&w);
+        c.read_prefix(&mut r).unwrap();
+        c.read(&mut r, from.len()).unwrap();
+        c
+    };
+    let of = |ty: &str| AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+    let ty = "JSON(max_dynamic_paths=2)";
+    let t = "chconn_test_json_over_limit";
+    for engine in ["Memory", "MergeTree ORDER BY id"] {
+        conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
+            .await
+            .unwrap();
+        conn.exec(&format!(
+            "CREATE TABLE {t} (id UInt32, j {ty}, a Array({ty})) ENGINE = {engine}"
+        ))
+        .await
+        .unwrap();
+        let sql = format!("INSERT INTO {t}");
+        let mut ins = conn.query(&sql).insert().await.unwrap();
+        for block in 0..3 {
+            let mut id = Num::<u32>::new();
+            let (mut j, mut a) = (of("JSON"), of("Array(JSON)"));
+            for i in block * ROWS..(block + 1) * ROWS {
+                id.push(i as u32);
+                push(&mut j, i);
+                let AnyColumn::Array(a) = &mut a else {
+                    panic!()
+                };
+                a.push_with(|c| {
+                    push(c, i);
+                    push(c, i + 1);
+                });
+            }
+            let (j, a) = (read_as(ty, &j), read_as(&format!("Array({ty})"), &a));
+            ins.write(&vec![AnyColumn::U32(id), j, a]).await.unwrap();
+        }
+        ins.finish().await.unwrap();
+        if engine != "Memory" {
+            conn.exec(&format!("OPTIMIZE TABLE {t} FINAL"))
+                .await
+                .unwrap();
+        }
+        let paths = |i: &str, of: &str| {
+            format!(
+                "arraySort(JSONAllPaths({of})) = arraySort(['id', concat('k', toString(({i}) % 7)), \
+                 concat('o.p', toString(({i}) % 3))]) AND {of}.id::Int64 = {i} \
+                 AND length(JSONDynamicPaths({of})) <= 2"
+            )
+        };
+        let sql = format!(
+            "SELECT countIf({} AND {} AND {}), \
+             (SELECT max(value) FROM system.metrics WHERE metric = 'MemoryTracking')::Int64 \
+             FROM (SELECT id, j, a[1] AS x, a[2] AS y FROM {t})",
+            paths("id", "j"),
+            paths("id", "x"),
+            paths("id + 1", "y"),
+        );
+        let mut sel = conn.query(&sql).select_any().await.unwrap();
+        assert!(sel.next().await.unwrap());
+        let AnyColumn::U64(good) = &sel.columns()[0] else {
+            panic!("{:?}", sel.columns()[0])
+        };
+        assert_eq!(good.values(), [3 * ROWS as u64], "{engine}");
+        let memory = match &sel.columns()[1] {
+            AnyColumn::I64(m) => m.values()[0],
+            AnyColumn::Nullable(n) => match n.inner() {
+                AnyColumn::I64(m) => m.values()[0],
+                c => panic!("{c:?}"),
+            },
+            c => panic!("{c:?}"),
+        };
+        assert!(memory < 16 << 30, "the server tracks {memory} bytes");
+        while sel.next().await.unwrap() {}
+    }
+    conn.exec(&format!("DROP TABLE {t}")).await.unwrap();
+}

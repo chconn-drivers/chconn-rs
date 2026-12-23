@@ -6,7 +6,7 @@ use super::kinds::{Budget, Pick, Rollback, refund_runs, take_ranges};
 use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 
 /// An `Array(T)` column.
 #[derive(Debug, Clone, Default)]
@@ -175,6 +175,10 @@ impl<C: Column> Column for Array<C> {
 
     fn consistent(&self) -> bool {
         self.inner.consistent()
+    }
+
+    fn check_write(&self) -> Result<(), Error> {
+        self.inner.check_write()
     }
 
     fn encoded_len(&self) -> usize {

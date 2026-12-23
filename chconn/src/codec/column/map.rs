@@ -7,7 +7,7 @@ use super::kinds::{Budget, Pick, refund_runs, take_ranges};
 use super::{Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 
 /// A `Map(K, V)` column.
 #[derive(Debug, Clone, Default)]
@@ -206,6 +206,11 @@ impl<K: Column, V: Column> Column for Map<K, V> {
             && self.ends.windows(2).all(|w| w[0] <= w[1])
             && self.keys.consistent()
             && self.values.consistent()
+    }
+
+    fn check_write(&self) -> Result<(), Error> {
+        self.keys.check_write()?;
+        self.values.check_write()
     }
 
     fn encoded_len(&self) -> usize {

@@ -218,6 +218,10 @@ impl Column for AnyColumn {
         each!(self, c => c.consistent())
     }
 
+    fn check_write(&self) -> Result<(), Error> {
+        each!(self, c => c.check_write())
+    }
+
     fn encoded_len(&self) -> usize {
         each!(self, c => c.encoded_len())
     }
