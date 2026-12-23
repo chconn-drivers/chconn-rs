@@ -24,7 +24,7 @@ pub(crate) const U256_NAME: &str = "\0chconn::U256";
 /// that a `Tuple` column takes it as a struct.
 pub(crate) const OBJECT_NAME: &str = "\0chconn::Object";
 /// As [`OBJECT_NAME`], for an object collected from a struct, which has this
-/// as the name of one more entry, its last (see [`origin`]).
+/// as the name of one more entry, its last, of NULL (see [`origin`]).
 pub(crate) const STRUCT_NAME: &str = "\0chconn::Struct";
 /// As [`STRUCT_NAME`], for a struct with a skipped field.
 pub(crate) const PARTIAL_NAME: &str = "\0chconn::Partial";
@@ -32,7 +32,7 @@ pub(crate) const PARTIAL_NAME: &str = "\0chconn::Partial";
 /// What an object was collected from ([`OBJECT_NAME`] for a [`Value`]), and
 /// its own entries.
 pub(crate) fn origin(o: &[(String, Value)]) -> (&'static str, &[(String, Value)]) {
-    if let Some(((last, _), rest)) = o.split_last() {
+    if let Some(((last, Value::Null), rest)) = o.split_last() {
         for name in [STRUCT_NAME, PARTIAL_NAME] {
             if last == name {
                 return (name, rest);
@@ -108,6 +108,7 @@ pub enum Value {
     Array(Vec<Value>),
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
+    /// Names that start with `"\0chconn::"` are reserved.
     Object(Vec<(String, Value)>),
 }
 

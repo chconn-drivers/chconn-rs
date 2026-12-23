@@ -1709,10 +1709,12 @@ fn write_variant(c: &mut Variant, scratch: &mut Vec<u8>, v: Value) -> Result<(),
     }
     // The members that take `v`, and whether by name.
     let fitting = |widen: bool| {
-        let types = c.types().iter().enumerate();
+        let members = c.types();
+        let by = Fit { widen, members };
+        let types = members.iter().enumerate();
         let mut found: Vec<(usize, &ChType)> = types
             .filter_map(|(d, t)| Some((d, t.as_ref()?)))
-            .filter(|(_, t)| fits(&v, t, widen))
+            .filter(|(_, t)| fits(&v, t, by))
             .collect();
         if found.len() > 1 {
             let own = |t| count(&v, t, |from, by_name| (from == OBJECT_NAME) != by_name);
@@ -1783,17 +1785,36 @@ fn count(v: &Value, t: &ChType, is: fn(&str, bool) -> bool) -> usize {
     }
 }
 
+/// How [`fits`] matches a value to a member of a `Variant`.
+#[derive(Clone, Copy)]
+struct Fit<'a> {
+    /// An integer to any plain integer type that holds it.
+    widen: bool,
+    members: &'a [Option<ChType>],
+}
+
+/// Whether type `t` may read as an object that [`fits`] does not match to it.
+fn gives_objects(t: &ChType) -> bool {
+    use ChType as T;
+    match t {
+        T::Json(_) | T::Dynamic { .. } | T::Variant(_) => true,
+        T::Nullable(t) | T::Array(t) | T::Map(_, t) => gives_objects(t),
+        T::Tuple(ts) => ts.iter().any(|(_, t)| gives_objects(t)),
+        _ => false,
+    }
+}
+
 /// Whether `v` is a value of type `t` as it is: of the type its serde call
 /// names (a `String` or `LowCardinality(String)` for a string; a `UUID`,
 /// `Int256`, `UInt256` or `FixedString(n)` for bytes of their width), or,
-/// when `widen`, an integer that a plain integer type `t` holds.
-fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
+/// when `by.widen`, an integer that a plain integer type `t` holds.
+fn fits(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
     use ChType as T;
     use Value as V;
     match (v, t) {
-        (_, T::LowCardinality(t)) => fits(v, t, widen),
+        (_, T::LowCardinality(t)) => fits(v, t, by),
         (V::Null, T::Nullable(_)) => true,
-        (v, T::Nullable(t)) => fits(v, t, widen),
+        (v, T::Nullable(t)) => fits(v, t, by),
         (V::Bool(_), T::Bool)
         | (V::F32(_), T::Float32)
         | (V::F64(_), T::Float64)
@@ -1803,13 +1824,17 @@ fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
         (V::Bytes(b), T::Uuid) => b.len() == 16,
         (V::Bytes(b), T::Int256 | T::UInt256) => b.len() == 32,
         (V::Bytes(b), T::FixedString(n)) => b.len() == *n,
-        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, widen)),
+        (V::Array(items), T::Array(t)) => items.iter().all(|x| fits(x, t, by)),
         (V::Array(items) | V::Tuple(items), T::Tuple(ts)) => {
-            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, widen))
+            items.len() == ts.len() && items.iter().zip(ts).all(|(x, (_, t))| fits(x, t, by))
         }
         // By name, or by position to a Tuple without names.
         (V::Object(o), T::Tuple(ts)) => {
             let (from, o) = origin(o);
+            // It may be that member's, which does not take it back.
+            if from == OBJECT_NAME && by.members.iter().flatten().any(gives_objects) {
+                return false;
+            }
             let keys: Vec<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
             let names = ts.iter().map(|(n, _)| n.as_deref());
             let names: Vec<&str> = names.collect::<Option<_>>().unwrap_or_default();
@@ -1821,22 +1846,23 @@ fn fits(v: &Value, t: &ChType, widen: bool) -> bool {
                 return false;
             };
             let mut fields = o.iter().zip(order);
-            fields.all(|((_, x), i)| fits(x, &ts[i].1, widen))
+            fields.all(|((_, x), i)| fits(x, &ts[i].1, by))
         }
-        (V::Map(m), T::Map(kt, vt)) => m
-            .iter()
-            .all(|(k, x)| fits(k, kt, widen) && fits(x, vt, widen)),
+        (V::Map(m), T::Map(kt, vt)) => m.iter().all(|(k, x)| fits(k, kt, by) && fits(x, vt, by)),
         (V::Object(o), T::Map(kt, vt)) => {
-            let (_, o) = origin(o);
-            fits(&V::String(String::new()), kt, widen) && o.iter().all(|(_, x)| fits(x, vt, widen))
+            let (from, o) = origin(o);
+            // An empty map of any keys reads as an empty object.
+            let empty = from == OBJECT_NAME && o.is_empty();
+            (empty || fits(&V::String(String::new()), kt, by))
+                && o.iter().all(|(_, x)| fits(x, vt, by))
         }
-        (v, t) => fits_int(v, t, widen),
+        (v, t) => fits_int(v, t, by),
     }
 }
 
 /// Whether integer `v` is of plain integer type `t` (exactly its width and
-/// sign unless `widen`, then any that holds it).
-fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
+/// sign unless `by.widen`, then any that holds it).
+fn fits_int(v: &Value, t: &ChType, by: Fit<'_>) -> bool {
     use ChType as T;
     use Value as V;
     let exact = matches!(
@@ -1852,7 +1878,7 @@ fn fits_int(v: &Value, t: &ChType, widen: bool) -> bool {
             | (V::U64(_), T::UInt64)
             | (V::U128(_), T::UInt128)
     );
-    if exact || !widen {
+    if exact || !by.widen {
         return exact;
     }
     // The value, or past `i128` a `u128`.
@@ -3770,6 +3796,79 @@ mod tests {
         let ty = format!("JSON(p Variant({MAP}, Tuple(b Int64, a Int64)))");
         let b = write(&ty, P { p: AB }).unwrap();
         assert_eq!(get::<M<(i64, i64)>>(&b)["p"], (2, 1));
+    }
+
+    /// An empty Map reads as an empty object, whatever its keys are.
+    #[test]
+    fn an_empty_value_goes_back_into_a_map_of_any_keys() {
+        for ty in [
+            "Map(UInt8, Int64)",
+            "Variant(Map(UInt8, Int64))",
+            "Variant(Map(UInt8, Int64), String)",
+            "Variant(Array(Map(UInt8, Int64)), String)",
+        ] {
+            let empty = || std::collections::BTreeMap::<u8, i64>::new();
+            let b = if ty.contains("Array") {
+                write(ty, vec![empty()])
+            } else {
+                write(ty, empty())
+            }
+            .unwrap();
+            let back = write(ty, get::<Value>(&b)).unwrap();
+            assert_eq!(back.encoded(), b.encoded(), "{ty}");
+        }
+        let ty = "Variant(Map(UInt8, Int64), Map(String, Int64))";
+        let e = write(ty, obj(vec![])).err().unwrap().to_string();
+        assert!(e.contains("all take"), "{e}");
+        assert!(write("Variant(Map(UInt8, Int64))", AB).is_err());
+        assert!(
+            write(
+                "Variant(Map(UInt8, Int64))",
+                obj(vec![("1", Value::I64(1))])
+            )
+            .is_err()
+        );
+    }
+
+    /// An object may be from a member that cannot take it back: that is no
+    /// reason to put it in a Tuple, as a struct is.
+    #[test]
+    fn a_value_from_a_json_does_not_go_to_a_tuple() {
+        let ab = || obj(vec![("a", Value::I64(1)), ("b", Value::I64(2))]);
+        for t in ["Tuple(b Int64, a Int64)", "Tuple(Int64, Int64)"] {
+            let ty = format!("Variant(JSON, {t})");
+            assert!(write(&ty, ab()).is_err(), "{ty}");
+            assert_eq!(get::<Ab>(&write(&ty, AB).unwrap()), AB, "{ty}");
+            for other in ["JSON", "Dynamic", "Variant(JSON, String)"] {
+                let ty = format!("Variant(Array({other}), Array({t}))");
+                assert!(write(&ty, vec![ab()]).is_err(), "{ty}");
+                assert_eq!(get::<Vec<Ab>>(&write(&ty, vec![AB]).unwrap()), [AB], "{ty}");
+            }
+            let ty = format!("Variant(String, {t})");
+            assert_eq!(get::<Ab>(&write(&ty, ab()).unwrap()), AB, "{ty}");
+        }
+        let b = write("Variant(JSON, Map(String, Int64))", ab()).unwrap();
+        assert_eq!(get::<Value>(&b), ab());
+    }
+
+    /// The names that mark a struct are a caller's own with a value.
+    #[test]
+    fn a_value_with_the_name_of_a_mark_is_kept() {
+        for name in [STRUCT_NAME, PARTIAL_NAME] {
+            let v = obj(vec![("a", Value::I64(1)), (name, Value::I64(2))]);
+            for ty in [
+                "Map(String, Int64)",
+                "Variant(Map(String, Int64))",
+                "JSON(p Map(String, Int64))",
+            ] {
+                let v = if ty.starts_with("JSON") {
+                    obj(vec![("p", v.clone())])
+                } else {
+                    v.clone()
+                };
+                assert_eq!(get::<Value>(&write(ty, &v).unwrap()), v, "{ty}");
+            }
+        }
     }
 
     /// A skipped field that is no element of the Tuple does not matter to it.
