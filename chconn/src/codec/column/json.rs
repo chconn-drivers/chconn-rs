@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use super::any::TypeDefault;
 use super::kinds::{Budget, Pick, Rollback};
 use super::shared::{SharedWriters, encode_shared, write_value, write_value_type};
 use super::variant::replaced;
@@ -70,6 +71,8 @@ pub struct Json {
     params: JsonParams,
     /// A column per typed path, in `params.typed_paths` order.
     typed: Vec<AnyColumn>,
+    /// The default of each typed path.
+    defaults: Vec<TypeDefault>,
     /// Sorted by path bytes, as the server lists them.
     dynamic: Vec<DynPath>,
     shared: Map<Str, Str>,
@@ -108,6 +111,11 @@ impl Json {
         Ok(Self {
             params: params.clone(),
             typed,
+            defaults: params
+                .typed_paths
+                .iter()
+                .map(|(_, t)| TypeDefault::of(t))
+                .collect(),
             dynamic: Vec::new(),
             // Written in the old layout whatever the revision.
             shared: {
@@ -188,11 +196,10 @@ impl Json {
         let typed_seen = std::mem::take(&mut row.typed_seen);
         let shared = std::mem::take(&mut row.shared);
         drop(row);
-        let types = self.params.typed_paths.iter().map(|(_, t)| t);
-        for ((c, t), seen) in self.typed.iter_mut().zip(types).zip(typed_seen) {
+        for ((c, default), seen) in self.typed.iter_mut().zip(&self.defaults).zip(typed_seen) {
             if !seen {
                 // A callback may have put another column in the place.
-                c.set_default(t);
+                c.set_default(default);
                 c.push_default();
             }
         }
