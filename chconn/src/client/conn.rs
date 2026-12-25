@@ -955,6 +955,19 @@ impl<'c> Query<'c> {
 
     /// Binds `{name:Type}` to `value`, given as text (what an HTTP
     /// `param_<name>` would carry).
+    ///
+    /// The server reads the text of a `String` as a field of a TSV file, where a
+    /// backslash starts an escape: `\b` in it is one character, and a tab or a
+    /// newline is an error. For text that can have them, escape it first:
+    ///
+    /// ```
+    /// # let text = "C:\\new\tfile";
+    /// let value = text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n");
+    /// # assert_eq!(value, "C:\\\\new\\tfile");
+    /// ```
+    ///
+    /// In an `Array`, a `Tuple` or a `Map` strings are SQL literals instead, such
+    /// as `['a\\b']`.
     pub fn param(mut self, name: &str, value: impl ToString) -> Self {
         self.params.push((name.to_string(), value.to_string()));
         self
