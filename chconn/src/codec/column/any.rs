@@ -2,8 +2,8 @@
 
 use super::kinds::{Budget, Kinds, Pick};
 use super::{
-    Array, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num, Str,
-    StrLayout, Tuple, Uuid, Variant,
+    Array, BadEnum, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num,
+    Str, StrLayout, Tuple, Uuid, Variant,
 };
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -54,11 +54,11 @@ impl AnyColumn {
         use ChType as T;
         Ok(match t {
             T::Int8 => Self::I8(Num::new()),
-            T::Enum8(v) => Self::I8(Num::with_default(lowest(v))),
+            T::Enum8(v) => Self::I8(Num::of_enum(v)),
             T::UInt8 => Self::U8(Num::new()),
             T::Bool => Self::Bool(Num::new()),
             T::Int16 => Self::I16(Num::new()),
-            T::Enum16(v) => Self::I16(Num::with_default(lowest(v))),
+            T::Enum16(v) => Self::I16(Num::of_enum(v)),
             T::UInt16 => Self::U16(Num::new()),
             T::Date => Self::U16(Num::with_unit(Unit::Days)),
             T::Int32 | T::Decimal(..=9, _) => Self::I32(Num::new()),
@@ -284,6 +284,10 @@ impl Column for AnyColumn {
 
     fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         each!(self, c => c.check_write(server))
+    }
+
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        each!(self, c => c.check_values(t, bad))
     }
 
     fn encoded_len(&self) -> usize {

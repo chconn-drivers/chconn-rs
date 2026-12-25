@@ -16,7 +16,7 @@ use super::any::TypeDefault;
 use super::kinds::{Budget, Pick, Rollback};
 use super::shared::{SharedWriters, encode_shared, write_value, write_value_type};
 use super::variant::replaced;
-use super::{AnyColumn, Column, DynValue, Dynamic, Map, Str, StrLayout};
+use super::{AnyColumn, BadEnum, Column, DynValue, Dynamic, Map, Str, StrLayout};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, DEFAULT_DYNAMIC_PATHS, JsonParams, MAX_DYNAMIC_PATHS, MAX_LEN};
 use crate::codec::write::{put_string, put_uvarint};
@@ -737,6 +737,16 @@ impl Column for Json {
             self.limited()?;
         }
         Ok(())
+    }
+
+    /// Not the shared data: a push checks its own.
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        for ((_, t), c) in self.params.typed_paths.iter().zip(&self.typed) {
+            c.check_values(t, bad)?;
+        }
+        self.dynamic
+            .iter()
+            .try_for_each(|p| p.col.check_values(t, bad))
     }
 
     fn encoded_len(&self) -> usize {

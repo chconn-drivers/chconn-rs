@@ -1090,6 +1090,11 @@ impl SharedWriter {
                 "a shared value of {ty} has parts of different row counts"
             )));
         }
+        col.check_values(ty, &mut |_, x, e| {
+            Err(Error::Usage(format!(
+                "a shared value of {ty}: {x} is not a value of {e}"
+            )))
+        })?;
         if col.len() != 1 {
             return Err(Error::Usage(format!(
                 "a shared value of {ty} must push 1 value, not {}",

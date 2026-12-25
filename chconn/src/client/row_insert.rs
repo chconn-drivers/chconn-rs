@@ -135,12 +135,12 @@ impl<T: RowWrite> RowInsert<'_, T> {
     /// Appends `row`, sending the block when it is full.
     ///
     /// A field that its column cannot take (a type mismatch, a value out of
-    /// range, or `T`'s `Serialize` failing) is [`Error::Schema`] naming the
-    /// column, the server's type and the Rust type: the row is not written,
-    /// none of its fields is kept, and the insert goes on. Errors sending the
-    /// block are those of [`Insert::write`]: an [`Error::Io`] or
-    /// [`Error::Timeout`] after earlier blocks were sent means those rows may
-    /// already be stored.
+    /// range or not in an `Enum`, or `T`'s `Serialize` failing) is
+    /// [`Error::Schema`] naming the column, the server's type and the Rust
+    /// type: the row is not written, none of its fields is kept, and the insert
+    /// goes on. Errors sending the block are those of [`Insert::write`]: an
+    /// [`Error::Io`] or [`Error::Timeout`] after earlier blocks were sent means
+    /// those rows may already be stored.
     pub async fn write(&mut self, row: &T) -> Result<()> {
         self.insert.running()?;
         append_row(

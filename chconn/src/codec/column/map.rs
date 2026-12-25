@@ -3,8 +3,9 @@
 
 use std::ops::Range;
 
+use super::array::row_of;
 use super::kinds::{Budget, Pick, refund_runs, take_ranges};
-use super::{Column, StrLayout, fit, read_part};
+use super::{BadEnum, Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -211,6 +212,17 @@ impl<K: Column, V: Column> Column for Map<K, V> {
     fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         self.keys.check_write(server)?;
         self.values.check_write(server)
+    }
+
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        let mut bad = |i, x, t: &ChType| bad(row_of(&self.ends, i), x, t);
+        match &*t.resolved() {
+            ChType::Map(k, v) => {
+                self.keys.check_values(k, &mut bad)?;
+                self.values.check_values(v, &mut bad)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn encoded_len(&self) -> usize {

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::kinds::{Budget, Pick, Rollback, refund_runs, take_ranges};
-use super::{Column, StrLayout, fit, read_part};
+use super::{BadEnum, Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -95,6 +95,11 @@ impl<C: Column> Array<C> {
     }
 }
 
+/// The row of element `i`, given where each row's elements end.
+pub(super) fn row_of(ends: &[u64], i: usize) -> usize {
+    ends.partition_point(|&end| end <= i as u64)
+}
+
 #[allow(private_interfaces)]
 impl<C: Column> Column for Array<C> {
     fn read_prefix(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
@@ -179,6 +184,15 @@ impl<C: Column> Column for Array<C> {
 
     fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         self.inner.check_write(server)
+    }
+
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        match &*t.resolved() {
+            ChType::Array(t) => self
+                .inner
+                .check_values(t, &mut |i, x, t| bad(row_of(&self.ends, i), x, t)),
+            _ => Ok(()),
+        }
     }
 
     fn encoded_len(&self) -> usize {

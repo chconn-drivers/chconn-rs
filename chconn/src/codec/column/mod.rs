@@ -52,6 +52,10 @@ pub(crate) enum StrLayout {
     Sizes,
 }
 
+/// Takes each number that its Enum does not have: the row, the number and the
+/// Enum's type.
+pub(crate) type BadEnum<'a> = dyn FnMut(usize, i16, &ChType) -> Result<(), Error> + 'a;
+
 /// A column of one ClickHouse type, decoded from and encoded to the native format.
 ///
 /// The `read*`/`write*` methods are the crate's wire plumbing; use the typed
@@ -198,6 +202,15 @@ pub trait Column: Send + Sync {
     /// is checked with no server; other output has no such check.
     #[doc(hidden)]
     fn check_write(&self, _server: Option<(u64, u64)>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Calls `bad` for each number that its Enum in `t`, a type this column
+    /// [`accepts`](Column::accepts), does not have: a server stores it and
+    /// then fails every read of the row. Not for the value under a NULL. The
+    /// insert checks it before writing a block.
+    #[doc(hidden)]
+    fn check_values(&self, _t: &ChType, _bad: &mut BadEnum<'_>) -> Result<(), Error> {
         Ok(())
     }
 

@@ -271,7 +271,13 @@ fn out_of_range(v: impl fmt::Display) -> SerError {
     SerError::Value(format!("{v} is out of range"))
 }
 
-/// Appends integer `v` to an integer column it fits.
+#[cold]
+fn not_in_enum(v: i128) -> SerError {
+    SerError::Value(format!("{v} is not a value of the Enum"))
+}
+
+/// Appends integer `v` to an integer column it fits, of an Enum one of its
+/// numbers.
 #[inline]
 fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
     macro_rules! fit {
@@ -279,10 +285,19 @@ fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
             $c.push(v.try_into().map_err(|_| out_of_range(v))?)
         };
     }
+    macro_rules! fit_enum {
+        ($c:expr) => {{
+            let x = v.try_into().map_err(|_| out_of_range(v))?;
+            if !$c.allows(x) {
+                return Err(not_in_enum(v));
+            }
+            $c.push(x)
+        }};
+    }
     match col {
-        AnyColumn::I8(c) => fit!(c),
+        AnyColumn::I8(c) => fit_enum!(c),
         AnyColumn::U8(c) | AnyColumn::Bool(c) => fit!(c),
-        AnyColumn::I16(c) => fit!(c),
+        AnyColumn::I16(c) => fit_enum!(c),
         AnyColumn::U16(c) => fit!(c),
         AnyColumn::I32(c) => fit!(c),
         AnyColumn::U32(c) => fit!(c),

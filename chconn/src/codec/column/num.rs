@@ -1,10 +1,10 @@
 //! Fixed-width numeric columns: one bulk copy each way.
 
 use super::kinds::{Budget, Pick};
-use super::{Column, fit};
+use super::{BadEnum, Column, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, Error};
 use crate::types::{Bf16, I256, U256};
 use crate::value::Unit;
 
@@ -74,12 +74,65 @@ pub(super) fn put_le<T: FixedWidth>(x: &T, w: &mut Vec<u8>) {
     }
 }
 
+/// The numbers of an Enum: a bit for each from the lowest on.
+struct EnumSet {
+    min: i16,
+    bits: Vec<u64>,
+}
+
+impl EnumSet {
+    fn of<N: Copy + Into<i16>>(values: &[(String, N)]) -> Self {
+        let numbers = || values.iter().map(|&(_, x)| x.into());
+        let mut set = Self {
+            min: numbers().min().unwrap_or(0),
+            bits: Vec::new(),
+        };
+        for x in numbers() {
+            let i = set.index(x);
+            if set.bits.len() <= i / 64 {
+                set.bits.resize(i / 64 + 1, 0);
+            }
+            set.bits[i / 64] |= 1 << (i % 64);
+        }
+        set
+    }
+
+    /// The bit of `x`: one below `min` wraps, so each number has its own.
+    fn index(&self, x: i16) -> usize {
+        usize::from(x.wrapping_sub(self.min) as u16)
+    }
+
+    fn has(&self, x: i16) -> bool {
+        let i = self.index(x);
+        self.bits
+            .get(i / 64)
+            .is_some_and(|b| b >> (i % 64) & 1 != 0)
+    }
+
+    /// [`Column::check_values`] for the `values` of an Enum `t`.
+    fn check<N: Copy + Into<i16>>(
+        &self,
+        values: &[N],
+        t: &ChType,
+        bad: &mut BadEnum<'_>,
+    ) -> Result<(), Error> {
+        for (row, &x) in values.iter().enumerate() {
+            if !self.has(x.into()) {
+                bad(row, x.into(), t)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A column of fixed-width scalars.
 #[derive(Debug, Clone, Default)]
 pub struct Num<T: FixedWidth> {
     pub(super) v: Vec<T>,
     /// The default of an Enum, for others `None`: 0.
     default: Option<T>,
+    /// The numbers of an Enum, sorted, for a column made for its type.
+    numbers: Option<Box<[T]>>,
     /// What the integers of a time column count.
     pub(super) unit: Option<Unit>,
 }
@@ -89,6 +142,7 @@ impl<T: FixedWidth> Num<T> {
         Self {
             v: Vec::new(),
             default: None,
+            numbers: None,
             unit: None,
         }
     }
@@ -97,12 +151,27 @@ impl<T: FixedWidth> Num<T> {
         self.default = default;
     }
 
-    pub(super) fn with_default(default: Option<T>) -> Self {
+    pub(super) fn of_enum(values: &[(String, T)]) -> Self
+    where
+        T: Ord,
+    {
+        let mut numbers: Box<[T]> = values.iter().map(|&(_, x)| x).collect();
+        numbers.sort_unstable();
         Self {
-            v: Vec::new(),
-            default,
-            unit: None,
+            default: numbers.first().copied(),
+            numbers: Some(numbers),
+            ..Self::new()
         }
+    }
+
+    /// Whether `x` is a number of the Enum the column was made for, or it was
+    /// made for none.
+    pub(crate) fn allows(&self, x: T) -> bool
+    where
+        T: Ord,
+    {
+        let numbers = self.numbers.as_ref();
+        numbers.is_none_or(|n| n.binary_search(&x).is_ok())
     }
 
     pub(super) fn with_unit(unit: Unit) -> Self {
@@ -197,6 +266,19 @@ impl<T: FixedWidth> Column for Num<T> {
         budget.charge(pick.len().saturating_mul(size_of::<T>()))?;
         self.v = pick.gather(&self.v);
         Ok(())
+    }
+
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        // The casts are of `T` to itself: these are the types it accepts.
+        match &*t.resolved() {
+            t @ ChType::Enum8(e) => {
+                EnumSet::of(e).check(bytemuck::cast_slice::<T, i8>(&self.v), t, bad)
+            }
+            t @ ChType::Enum16(e) => {
+                EnumSet::of(e).check(bytemuck::cast_slice::<T, i16>(&self.v), t, bad)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn accepts(&self, t: &ChType) -> bool {

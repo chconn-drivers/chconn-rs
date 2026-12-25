@@ -6181,3 +6181,143 @@ fn default_of_an_enum_with_values_in_any_order() {
     let AnyColumn::I16(col) = &col else { panic!() };
     assert_eq!(col.values(), &[-300]);
 }
+
+/// What [`Column::check_values`] finds in `c`: rows and numbers.
+fn bad_numbers(c: &AnyColumn, ty: &str) -> Vec<(usize, i16)> {
+    let mut found = Vec::new();
+    c.check_values(
+        &crate::codec::types::parse(ty).unwrap(),
+        &mut |row, x, _| {
+            found.push((row, x));
+            Ok(())
+        },
+    )
+    .unwrap();
+    found
+}
+
+fn i8s(c: &mut AnyColumn) -> &mut Num<i8> {
+    let AnyColumn::I8(c) = c else { panic!() };
+    c
+}
+
+#[test]
+fn every_number_an_enum_does_not_have_is_found() {
+    let sets: [&[i16]; 6] = [
+        &[],
+        &[0],
+        &[-1, 63, 64],
+        &[i16::MIN, i16::MAX],
+        &[i16::MAX],
+        &[1000, -2],
+    ];
+    let mut all = Num::<i16>::new();
+    (i16::MIN..=i16::MAX).for_each(|x| all.push(x));
+    for set in sets {
+        let ty = ChType::Enum16(set.iter().map(|x| (x.to_string(), *x)).collect());
+        let mut found = Vec::new();
+        all.check_values(&ty, &mut |row, x, _| {
+            assert_eq!(all.values()[row], x);
+            found.push(x);
+            Ok(())
+        })
+        .unwrap();
+        let want: Vec<i16> = (i16::MIN..=i16::MAX).filter(|x| !set.contains(x)).collect();
+        assert!(found == want, "{set:?}");
+        let made = Num::of_enum(&set.iter().map(|x| (x.to_string(), *x)).collect::<Vec<_>>());
+        assert!(want.iter().all(|&x| !made.allows(x)), "{set:?}");
+        assert!(set.iter().all(|&x| made.allows(x)), "{set:?}");
+    }
+    assert!(Num::<i16>::new().allows(5));
+    let mut c = AnyColumn::for_type(&ChType::Int8).unwrap();
+    i8s(&mut c).push(5);
+    assert_eq!(bad_numbers(&c, "Int8"), []);
+}
+
+/// The row is that of the column, not of the one the number is in; the
+/// numbers under a NULL are left alone at any depth.
+#[test]
+fn a_number_no_enum_has_is_found_in_its_row() {
+    let e = "Enum8('a' = 1)";
+    let of = |ty: &str| AnyColumn::for_type(&crate::codec::types::parse(ty).unwrap()).unwrap();
+
+    let ty = format!("Array(Array({e}))");
+    let mut c = of(&ty);
+    let AnyColumn::Array(a) = &mut c else {
+        panic!()
+    };
+    for row in [&[][..], &[&[1][..], &[]], &[], &[&[], &[1, 5], &[6]]] {
+        a.push_with(|c| {
+            let AnyColumn::Array(c) = c else { panic!() };
+            for xs in row {
+                c.push_with(|c| i8s(c).extend_from_slice(xs));
+            }
+        });
+    }
+    assert_eq!(bad_numbers(&c, &ty), [(3, 5), (3, 6)]);
+
+    let ty = format!("Variant({e}, String)");
+    let mut c = of(&ty);
+    let AnyColumn::Variant(v) = &mut c else {
+        panic!()
+    };
+    let put = |x: i8| {
+        move |c: &mut AnyColumn| {
+            i8s(c).push(x);
+            Ok(())
+        }
+    };
+    v.push(e, put(1)).unwrap();
+    v.push_null();
+    v.push("String", |c| {
+        c.push_default();
+        Ok(())
+    })
+    .unwrap();
+    v.push(e, put(5)).unwrap();
+    assert_eq!(bad_numbers(&c, &ty), [(3, 5)]);
+
+    let ty = format!("Nullable(Tuple({e}, Array({e})))");
+    let mut c = of(&ty);
+    let AnyColumn::Nullable(n) = &mut c else {
+        panic!()
+    };
+    for x in [5, 6] {
+        n.push_with(|c| {
+            let AnyColumn::Tuple(t) = c else { panic!() };
+            let [a, b] = &mut t.columns_mut()[..] else {
+                panic!()
+            };
+            i8s(a).push(x);
+            let AnyColumn::Array(b) = b else { panic!() };
+            b.push_with(|c| i8s(c).push(x));
+        });
+    }
+    assert_eq!(bad_numbers(&c, &ty), [(0, 5), (1, 6), (0, 5), (1, 6)]);
+    let AnyColumn::Nullable(n) = &mut c else {
+        panic!()
+    };
+    n.parts_mut().0[0] = 1;
+    assert_eq!(bad_numbers(&c, &ty), [(1, 6), (1, 6)]);
+}
+
+/// The dynamic paths of a JSON are checked by the insert, and a value bound
+/// for the shared data when it is pushed.
+#[test]
+fn a_number_no_enum_has_is_refused_in_json_paths() {
+    let e = "Enum8('a' = 1)";
+    let put = |x: i8| {
+        move |c: &mut AnyColumn| {
+            i8s(c).push(x);
+            Ok(())
+        }
+    };
+    let ty = "JSON(max_dynamic_paths=1)";
+    let mut j = json_of(ty);
+    j.push_row(|r| r.dynamic("p", e, put(1))).unwrap();
+    let err = j.push_row(|r| r.dynamic("q", e, put(5))).unwrap_err();
+    let err = err.to_string();
+    assert!(err.contains("5 is not a value of Enum8('a' = 1)"), "{err}");
+    j.push_row(|r| r.dynamic("p", e, put(5))).unwrap();
+    assert_eq!(bad_numbers(&AnyColumn::Json(Box::new(j)), ty), [(1, 5)]);
+}

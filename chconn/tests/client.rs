@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use chconn::codec::column::{AnyColumn, Array, Column, LowCardinality, Nullable, Num, Str};
+use chconn::codec::types::ChType;
 use chconn::{Config, Conn, Error};
 
 async fn connect() -> Option<Conn> {
@@ -2511,5 +2512,136 @@ async fn json_enum_defaults_match_the_server() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0], rows[1]);
     assert!(rows[0].contains("\"a\""), "{}", rows[0]);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
+
+/// Appends a row to `c`, a column of type `ty`, with `x` wherever the type has
+/// an Enum.
+fn push_enum(c: &mut AnyColumn, ty: &ChType, x: i16) {
+    match (c, ty) {
+        (AnyColumn::I8(c), _) => c.push(x as i8),
+        (AnyColumn::I16(c), _) => c.push(x),
+        (AnyColumn::Nullable(c), ChType::Nullable(t)) => c.push_with(|c| push_enum(c, t, x)),
+        (AnyColumn::Array(c), ChType::Array(t)) => {
+            c.push_with(|c| push_enum(c, t, x));
+        }
+        (AnyColumn::Map(c), ChType::Map(k, v)) => {
+            push_enum(c.keys_mut(), k, x);
+            push_enum(c.values_mut(), v, x);
+            c.push_row(1);
+        }
+        (AnyColumn::Tuple(c), ChType::Tuple(v)) => {
+            for (c, (_, t)) in c.columns_mut().iter_mut().zip(v) {
+                push_enum(c, t, x);
+            }
+        }
+        (AnyColumn::Variant(c), ChType::Variant(v)) => {
+            let t = v.iter().find(|t| t.to_string().contains("Enum")).unwrap();
+            c.push(&t.to_string(), |c| {
+                push_enum(c, t, x);
+                Ok(())
+            })
+            .unwrap();
+        }
+        (AnyColumn::Dynamic(c), _) => {
+            c.push("Enum8('a' = 1, 'b' = -2)", |c| {
+                push_enum(c, &ChType::Int8, x);
+                Ok(())
+            })
+            .unwrap();
+        }
+        (AnyColumn::Json(c), _) => {
+            let put = |c: &mut AnyColumn| {
+                push_enum(c, &ChType::Int8, x);
+                Ok(())
+            };
+            c.push_row(|r| r.typed("e", put)).unwrap();
+        }
+        (AnyColumn::Str(c), _) => c.push(b"s"),
+        (c, t) => panic!("{t}: {}", c.type_name()),
+    }
+}
+
+/// A number that an Enum does not have would be stored and then fail every
+/// read of its row. The block with it is refused and the insert goes on.
+#[tokio::test]
+async fn numbers_an_enum_does_not_have_are_refused() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_enum_number";
+    let known = knows_json_setting(&mut conn).await;
+    let e = "Enum8('a' = 1, 'b' = -2)";
+    let types = [
+        e.to_string(),
+        "Enum16('a' = 1, 'b' = -2, 'c' = 1000)".into(),
+        format!("Nullable({e})"),
+        format!("Array({e})"),
+        format!("Array(Array(Nullable({e})))"),
+        format!("Map(String, {e})"),
+        format!("Map({e}, String)"),
+        format!("Tuple(String, {e})"),
+        format!("Variant({e}, Array(String))"),
+        "SimpleAggregateFunction(any, Enum8('a' = 1, 'b' = -2))".into(),
+        "Dynamic".into(),
+        format!("JSON(e {e})"),
+    ];
+    for ty in types {
+        conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+            .await
+            .unwrap();
+        let create = format!("CREATE TABLE {table} (v {ty}) ENGINE = Memory");
+        allow_json(conn.query(&create), known)
+            .setting("allow_experimental_variant_type", 1)
+            .setting("allow_experimental_dynamic_type", 1)
+            .exec()
+            .await
+            .unwrap();
+        let mut ins = conn
+            .query(&format!("INSERT INTO {table}"))
+            .setting("async_insert", 0)
+            .insert()
+            .await
+            .unwrap();
+        let t = ins.schema()[0].ty.clone();
+        for bad in [5, -1, 0] {
+            let mut c = AnyColumn::for_type(&t).unwrap();
+            for x in [1, -2, bad, 1] {
+                push_enum(&mut c, &t, x);
+            }
+            let r = ins.write(&vec![c]).await;
+            let Err(Error::Schema { column, got, .. }) = r else {
+                panic!("{ty}: {bad}: {r:?}")
+            };
+            assert_eq!(column, "v", "{ty}");
+            let want = format!("{bad} in row 2, not a value of Enum");
+            assert!(got.starts_with(&want), "{ty}: {got}");
+        }
+        let mut c = AnyColumn::for_type(&t).unwrap();
+        push_enum(&mut c, &t, 1);
+        push_enum(&mut c, &t, -2);
+        let mut rows = 2;
+        if let AnyColumn::Nullable(c) = &mut c {
+            // Nothing reads the number under a NULL.
+            c.push_null();
+            let AnyColumn::I8(n) = c.inner_mut() else {
+                panic!()
+            };
+            n.values_mut()[2] = 5;
+            rows = 3;
+        }
+        ins.write(&vec![c]).await.unwrap();
+        ins.finish().await.unwrap();
+
+        let mut text = Str::new();
+        let sql = format!("SELECT ifNull(toString(v), 'NULL') FROM {table}");
+        let mut sel = conn.query(&sql).select((&mut text,)).await.unwrap();
+        let mut got = 0;
+        while sel.next().await.unwrap() {
+            got += sel.columns().0.len();
+        }
+        drop(sel);
+        assert_eq!(got, rows, "{ty}");
+    }
     conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
 }

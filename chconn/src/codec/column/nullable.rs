@@ -1,7 +1,7 @@
 //! `Nullable(T)`: a null map (1 = NULL) followed by the inner column.
 
 use super::kinds::{Budget, Pick, Rollback};
-use super::{Column, StrLayout, fit, read_part};
+use super::{BadEnum, Column, StrLayout, fit, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -210,6 +210,20 @@ impl<C: Column> Column for Nullable<C> {
 
     fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         self.inner.check_write(server)
+    }
+
+    /// The value under a NULL is not checked: the server itself puts 0 there,
+    /// which its Enum may not have.
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        match &*t.resolved() {
+            ChType::Nullable(t) => self.inner.check_values(t, &mut |i, x, t| {
+                if self.is_null(i) {
+                    return Ok(());
+                }
+                bad(i, x, t)
+            }),
+            _ => Ok(()),
+        }
     }
 
     fn encoded_len(&self) -> usize {

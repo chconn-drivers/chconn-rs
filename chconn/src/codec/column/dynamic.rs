@@ -10,7 +10,7 @@
 use super::kinds::{Budget, Pick};
 use super::shared::{SHARED, SharedWriters};
 use super::variant::push_one;
-use super::{AnyColumn, Column, StrLayout, Variant};
+use super::{AnyColumn, BadEnum, Column, StrLayout, Variant};
 use crate::codec::block::wire_error;
 use crate::codec::reader::Reader;
 use crate::codec::types::{
@@ -445,6 +445,11 @@ impl Column for Dynamic {
             )));
         }
         self.variant.check_write(server)
+    }
+
+    /// Not the shared values: a push checks its own.
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        self.variant.check_values(t, bad)
     }
 
     fn encoded_len(&self) -> usize {

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::kinds::{Budget, DEFAULT_KINDS, Kinds, Pick, SparseState, read_values};
-use super::{AnyColumn, Column, StrLayout, read_part};
+use super::{AnyColumn, BadEnum, Column, StrLayout, read_part};
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
 use crate::error::{DecodeError, Error};
@@ -406,6 +406,16 @@ impl<S: TupleColumns> Column for Tuple<S> {
     fn check_write(&self, server: Option<(u64, u64)>) -> Result<(), Error> {
         (0..self.columns.element_count())
             .try_for_each(|i| self.columns.element(i).check_write(server))
+    }
+
+    fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        match &*t.resolved() {
+            ChType::Tuple(elems) => elems
+                .iter()
+                .enumerate()
+                .try_for_each(|(i, (_, t))| self.columns.element(i).check_values(t, bad)),
+            _ => Ok(()),
+        }
     }
 
     fn encoded_len(&self) -> usize {

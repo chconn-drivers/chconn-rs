@@ -4,7 +4,7 @@
 //! rows as a column of its own.
 
 use super::kinds::{Budget, Pick, Rollback};
-use super::{AnyColumn, Column, StrLayout, fit};
+use super::{AnyColumn, BadEnum, Column, StrLayout, fit};
 use crate::codec::reader::Reader;
 use crate::codec::types::{ChType, oldest_spelling, parse, parse_sent};
 use crate::error::{DecodeError, Error};
@@ -423,6 +423,27 @@ impl Column for Variant {
                 return Err(replaced(name, c));
             }
             c.check_write(server)?;
+        }
+        Ok(())
+    }
+
+    /// By the members' own types, which a Dynamic has too.
+    fn check_values(&self, _t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
+        for (d, (t, c)) in self.types.iter().zip(&self.variants).enumerate() {
+            let Some(t) = t else { continue };
+            // The member's rows, found once: a Nullable around it may ignore many.
+            let mut rows = Vec::new();
+            c.check_values(t, &mut |i, x, t| {
+                if rows.is_empty() {
+                    rows = vec![0; c.len()];
+                    for (row, &m) in self.discriminators.iter().enumerate() {
+                        if usize::from(m) == d {
+                            rows[self.offset(row)] = row;
+                        }
+                    }
+                }
+                bad(rows[i], x, t)
+            })?;
         }
         Ok(())
     }
