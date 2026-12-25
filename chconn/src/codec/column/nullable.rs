@@ -212,7 +212,8 @@ impl<C: Column> Column for Nullable<C> {
         self.inner.check_write(server)
     }
 
-    /// The value under a NULL may be any: nothing reads it.
+    /// The value under a NULL is not checked: the server itself puts 0 there,
+    /// which its Enum may not have.
     fn check_values(&self, t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
         match &*t.resolved() {
             ChType::Nullable(t) => self.inner.check_values(t, &mut |i, x, t| {

@@ -431,10 +431,18 @@ impl Column for Variant {
     fn check_values(&self, _t: &ChType, bad: &mut BadEnum<'_>) -> Result<(), Error> {
         for (d, (t, c)) in self.types.iter().zip(&self.variants).enumerate() {
             let Some(t) = t else { continue };
+            // The member's rows, found once: a Nullable around it may ignore many.
+            let mut rows = Vec::new();
             c.check_values(t, &mut |i, x, t| {
-                let is_row =
-                    |&r: &usize| usize::from(self.discriminators[r]) == d && self.offset(r) == i;
-                bad((0..self.len()).find(is_row).unwrap_or(i), x, t)
+                if rows.is_empty() {
+                    rows = vec![0; c.len()];
+                    for (row, &m) in self.discriminators.iter().enumerate() {
+                        if usize::from(m) == d {
+                            rows[self.offset(row)] = row;
+                        }
+                    }
+                }
+                bad(rows[i], x, t)
             })?;
         }
         Ok(())
