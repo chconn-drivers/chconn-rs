@@ -556,7 +556,7 @@ async fn cancelled_insert_write_poisons() {
     conn.exec("CREATE TABLE chconn_test_cancel_insert (s String) ENGINE = Null")
         .await
         .unwrap();
-    // 64 MiB: more than the socket buffers take in one poll.
+    // 64 MiB: mostly more than the socket buffers take in one poll.
     let mut s = Str::new();
     for _ in 0..1_000_000 {
         s.push(&[b'x'; 64]);
@@ -567,12 +567,19 @@ async fn cancelled_insert_write_poisons() {
         .await
         .unwrap();
     let cols = (&mut s,);
-    {
+    // A server that reads as fast as this writes can take a whole block in one poll.
+    let mut cancelled = false;
+    for _ in 0..50 {
         let mut write = std::pin::pin!(ins.write(&cols));
-        let polled =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
-        assert!(polled.is_pending(), "the block was sent in one poll");
+        match std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await {
+            std::task::Poll::Ready(sent) => sent.unwrap(),
+            std::task::Poll::Pending => {
+                cancelled = true;
+                break;
+            }
+        }
     }
+    assert!(cancelled, "each block was sent in one poll");
     assert_broken(ins.write(&cols).await.unwrap_err());
     assert_broken(ins.finish().await.unwrap_err());
     assert!(conn.is_broken());
