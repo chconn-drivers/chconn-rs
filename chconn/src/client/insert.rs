@@ -71,8 +71,9 @@ impl<'c> Insert<'c> {
     }
 
     /// Sends `cols` as one block. They must match the schema in count and
-    /// type and have equal lengths, or this returns [`Error::Schema`] and
-    /// sends nothing. A block with no rows sends nothing.
+    /// type, have equal lengths and hold only numbers that their `Enum` types
+    /// have, or this returns [`Error::Schema`] and sends nothing. A block with
+    /// no rows sends nothing.
     ///
     /// A `Dynamic` read from a server of another version is refused with
     /// [`Error::Usage`] when this one orders its types, or the members of a
@@ -153,6 +154,13 @@ impl<'c> Insert<'c> {
             }
             c.check_write(Some(server))
                 .map_err(|e| e.at(format_args!("column {}", h.name)))?;
+            c.check_values(&h.ty, &mut |row, x, e| {
+                Err(Error::Schema {
+                    column: h.name.clone(),
+                    expected: h.type_name.clone(),
+                    got: format!("{x} in row {row}, not a value of {e}"),
+                })
+            })?;
             let first = *rows.get_or_insert(c.len());
             if c.len() != first {
                 return Err(Error::Schema {

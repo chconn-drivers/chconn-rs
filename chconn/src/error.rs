@@ -68,7 +68,8 @@ pub enum Error {
     /// Rust column, field or row (or, for a later block whose columns
     /// differ, the first block's) and `got` the server's type, value or
     /// columns; for [`Insert::write`](crate::Insert::write), `expected` is
-    /// the server's insert schema and `got` the columns passed in; for
+    /// the server's insert schema and `got` the columns passed in, or a
+    /// number that its `Enum` does not have and its row in the block; for
     /// [`RowInsert::write`](crate::RowInsert::write), `expected` is the
     /// column's server type and `got` the field's Rust type, the value out of
     /// range, or the message of the row's failing `Serialize`.

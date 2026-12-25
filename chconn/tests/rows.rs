@@ -3580,3 +3580,73 @@ async fn nested_struct_of_another_length_than_its_tuple_is_an_error() {
         assert!(cur.next().await.unwrap().is_none());
     }
 }
+
+/// A row with a number that its Enum does not have is refused, and the rows
+/// around it are stored.
+#[tokio::test]
+async fn insert_rows_refuses_numbers_an_enum_does_not_have() {
+    #[derive(Row, Serialize, Clone)]
+    struct R {
+        id: u8,
+        e: i8,
+        w: i32,
+        n: Option<i8>,
+        a: Vec<i8>,
+        t: (String, i8),
+    }
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let table = "chconn_test_enum_number_rows";
+    conn.exec(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    let e = "Enum8('a' = 1, 'b' = -2)";
+    conn.exec(&format!(
+        "CREATE TABLE {table} (id UInt8, e {e}, w Enum16('a' = 1, 'c' = 1000), \
+         n Nullable({e}), a Array({e}), t Tuple(String, {e})) ENGINE = Memory"
+    ))
+    .await
+    .unwrap();
+    let mut ins = conn
+        .query(&format!("INSERT INTO {table}"))
+        .insert_rows::<R>()
+        .await
+        .unwrap();
+    let good = R {
+        id: 1,
+        e: -2,
+        w: 1000,
+        n: None,
+        a: vec![1, -2],
+        t: ("s".into(), 1),
+    };
+    ins.write(&good).await.unwrap();
+    type Set = fn(&mut R);
+    let bad: [(&str, Set); 5] = [
+        ("e", |r| r.e = 5),
+        ("w", |r| r.w = 5),
+        ("n", |r| r.n = Some(5)),
+        ("a", |r| r.a[1] = 5),
+        ("t", |r| r.t.1 = 5),
+    ];
+    for (name, set) in bad {
+        let mut row = good.clone();
+        set(&mut row);
+        let r = ins.write(&row).await;
+        let Err(Error::Schema { column, got, .. }) = r else {
+            panic!("{name}: {r:?}")
+        };
+        assert_eq!(column, name);
+        assert!(got.starts_with("5 is not a value of the Enum"), "{got}");
+    }
+    ins.write(&good).await.unwrap();
+    assert_eq!(ins.end().await.unwrap(), 2);
+    let mut n = Num::<u64>::new();
+    let sql = format!("SELECT count() FROM {table} WHERE toString(e) = 'b'");
+    let mut sel = conn.query(&sql).select((&mut n,)).await.unwrap();
+    assert!(sel.next().await.unwrap());
+    assert_eq!(sel.columns().0.values(), [2]);
+    drop(sel);
+    conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
