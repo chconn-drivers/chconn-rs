@@ -90,6 +90,26 @@ pub(super) fn parse_insert(sql: &str) -> Result<InsertSql> {
     })
 }
 
+/// The statement is an INSERT, also after a WITH: its first INSERT or SELECT
+/// outside parentheses is INSERT.
+pub(in crate::client) fn inserts(sql: &str) -> bool {
+    let mut t = Tokens::new(sql);
+    if !t.is("INSERT") && !t.is("WITH") {
+        return false;
+    }
+    while !t.token.is_empty() && !t.is("SELECT") {
+        if t.is("INSERT") {
+            return true;
+        }
+        if t.token == "(" {
+            t.parentheses();
+        } else {
+            t.next();
+        }
+    }
+    false
+}
+
 /// The tokens of a query: words, names and strings with their quotes, and
 /// single characters.
 struct Tokens<'a> {
@@ -358,6 +378,20 @@ mod tests {
                 sql: format!("{sent}\nFORMAT Native"),
             };
             assert_eq!(parse_insert(sql).unwrap(), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_that_insert() {
+        for (sql, is) in [
+            ("insert into t values (1)", true),
+            ("/* c */ WITH 1 AS x INSERT INTO t SELECT x", true),
+            ("WITH a AS (SELECT 1) SELECT * FROM a", false),
+            ("SELECT 'INSERT'", false),
+            ("WITH 'INSERT' AS x SELECT x", false),
+            ("", false),
+        ] {
+            assert_eq!(super::inserts(sql), is, "{sql}");
         }
     }
 

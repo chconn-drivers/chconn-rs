@@ -1138,11 +1138,13 @@ impl<'c> Query<'c> {
     /// given without its data (`INSERT INTO t VALUES`) inserts zero rows.
     pub async fn exec(self) -> Result<()> {
         let insert = is_insert(&self.sql);
+        #[cfg(feature = "http")]
+        let inserts = super::http::inserts(&self.sql);
         let (conn, mut progress) = self.send().await?;
         let guard = Abandon(conn);
         let conn = &mut *guard.0;
         #[cfg(feature = "http")]
-        conn.http_exec(insert);
+        conn.http_exec(inserts);
         // Over HTTP the server does not wait for data.
         let (mut table_columns, mut data_ended) = (false, conn.is_http());
         loop {

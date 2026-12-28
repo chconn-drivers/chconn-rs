@@ -27,6 +27,7 @@ use hyper::{Request, Response, StatusCode};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use self::io::{Io, Link, ReqBody};
+pub(super) use self::sql::inserts;
 use self::text::Marker;
 use super::config::Config;
 use super::conn::{Conn, ConnState, Connector, Incoming, Query, Transport};
@@ -452,6 +453,8 @@ impl Http {
             self.running = false;
             self.live = None;
         }
+        // A large query is not kept.
+        io::lock(&self.link).sent = None;
     }
 
     /// The request ended: the connection is kept if both sides are done.

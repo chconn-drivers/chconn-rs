@@ -71,7 +71,14 @@ pub(super) fn last_error(text: &[u8]) -> Option<ServerException> {
 /// The error at the end of a body whose server marks none: `Err` holds the
 /// end of one whose start is not in `tail`.
 pub(super) fn appended(tail: &[u8]) -> Option<Result<ServerException, String>> {
-    let (text, version) = strip_end(tail)?;
+    const UNKNOWN: &[u8] = b"std::exception. Code: ";
+    let Some((text, version)) = strip_end(tail) else {
+        let i = tail.windows(UNKNOWN.len()).rposition(|w| w == UNKNOWN)?;
+        let text = tail[i..].trim_ascii_end();
+        let version = text.windows(10).any(|w| w == b" (version ");
+        return (version && text.ends_with(b")"))
+            .then(|| Err(String::from_utf8_lossy(text).into_owned()));
+    };
     if let Some(e) = last_error(tail) {
         return Some(Ok(e));
     }

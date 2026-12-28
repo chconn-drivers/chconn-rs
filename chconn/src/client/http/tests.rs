@@ -717,6 +717,8 @@ async fn connections() {
         used.push(got.recv().await.unwrap().conn);
         if i == 2 || i == 3 {
             got.ended.recv().await.unwrap();
+            // The runtime has to see that the connection was closed.
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
     assert_eq!(used, [0, 0, 0, 1, 2, 3]);
@@ -962,12 +964,26 @@ async fn exec_of_an_insert() {
     assert!(matches!(&e, Error::Protocol(_)), "{e:?}");
 
     let text = b"std::exception. Code: 1001, type: std::length_error";
+    // The result of a query that is not Native can end with such an error too.
+    let body = format!("1\n{} (version 24.8.1.1)", String::from_utf8_lossy(text));
+    // From a server that does not mark its errors.
+    let headers = "X-ClickHouse-Format: CSV\r\n";
+    let (cfg, _got) = server(vec![Do::Answer(ok(headers, body.as_bytes()))]).await;
+    let mut conn = Conn::connect(&cfg).await.unwrap();
+    let e = conn.exec("SELECT 1 FORMAT CSV").await.unwrap_err();
+    assert!(e.to_string().contains("std::length_error"), "{e:?}");
+
     for format in ["", "X-ClickHouse-Format: TabSeparated\r\n"] {
         let headers = format!("{MARKS}{format}");
-        let (cfg, _got) = server(vec![Do::Answer(ok(&headers, text))]).await;
-        let mut conn = Conn::connect(&cfg).await.unwrap();
-        let e = conn.exec("INSERT INTO t VALUES (1)").await.unwrap_err();
-        assert!(e.to_string().contains("std::length_error"), "{e:?}");
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "WITH (SELECT 1) AS x INSERT INTO t SELECT x",
+        ] {
+            let (cfg, _got) = server(vec![Do::Answer(ok(&headers, text))]).await;
+            let mut conn = Conn::connect(&cfg).await.unwrap();
+            let e = conn.exec(sql).await.unwrap_err();
+            assert!(e.to_string().contains("std::length_error"), "{e:?}");
+        }
     }
 }
 
