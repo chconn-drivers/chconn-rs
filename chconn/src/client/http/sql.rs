@@ -90,26 +90,21 @@ pub(super) fn parse_insert(sql: &str) -> Result<InsertSql> {
     })
 }
 
-/// The statement is an INSERT, also after a WITH: its first INSERT or SELECT
-/// outside parentheses is INSERT.
+/// The statement is an INSERT, also after a WITH, in which `insert` alone can
+/// be a name.
 pub(in crate::client) fn inserts(sql: &str) -> bool {
     let mut t = Tokens::new(sql);
-    if !t.is("INSERT") && !t.is("WITH") {
-        return false;
+    if !t.is("WITH") {
+        return t.is("INSERT");
     }
-    // `insert` can be a name in a WITH: the keyword comes after a whole item.
-    let mut item = true;
-    while !t.token.is_empty() && !t.is("SELECT") {
-        if item && t.is("INSERT") {
-            return true;
-        }
+    while !t.token.is_empty() {
         if t.token == "(" {
             t.parentheses();
-            item = true;
+        } else if t.word("INSERT") {
+            if t.is("INTO") {
+                return true;
+            }
         } else {
-            item = !t.is("WITH")
-                && !t.is("AS")
-                && (t.token.starts_with(is_word) || quoted(t.token) > 0);
             t.next();
         }
     }
@@ -399,6 +394,9 @@ mod tests {
             ("WITH 1 AS insert SELECT insert", false),
             ("WITH insert AS (SELECT 1) SELECT 1", false),
             ("WITH 1 AS a, insert AS b SELECT 1", false),
+            ("WITH {insert:UInt64} AS n SELECT n", false),
+            ("WITH 1 AS insert, NOT insert AS x SELECT x", false),
+            ("WITH 1 AS with INSERT INTO t SELECT 1", true),
             ("WITH 'INSERT' AS x SELECT x", false),
             ("", false),
         ] {
