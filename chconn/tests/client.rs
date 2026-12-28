@@ -693,6 +693,12 @@ fn config_from_url_http() {
         Err(Error::Config(m)) if m.contains(names) => {}
         r => panic!("{url}: {r:?}"),
     };
+    config_error("clickhouse://h:9000?http_path=/x", "http_path");
+    config_error("clickhouse://h:8123/some/path", "http_path");
+    let mut c = Config::default();
+    c.http_path = "/x".into();
+    let e = chconn::Pool::new(c, chconn::PoolOptions::default()).err();
+    assert!(matches!(e, Some(Error::Config(m)) if m.contains("http_path")));
     if !cfg!(feature = "http") {
         config_error("http://h", "`http` feature");
         config_error("https://h", "`http` feature");
@@ -709,7 +715,7 @@ fn config_from_url_http() {
         assert_eq!(c.settings, [("a".to_string(), "1".to_string())]);
     }
     assert_eq!(Config::from_url("http://h/").unwrap().database, "default");
-    config_error("http://h/some/path", "");
+    config_error("http://h/some/path", "http_path");
     config_error("http://h?secure=true", "secure");
     for (url, port) in [
         ("https://h", 8443),

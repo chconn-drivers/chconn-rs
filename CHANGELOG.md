@@ -7,6 +7,8 @@
 - HTTP, with the new feature `http`: a `Config` with an `http://` or `https://` URL, or with the new
   field `http` set, uses the HTTP interface of the server. `Conn`, `Pool` and everything on them work
   as over TCP; the README lists the differences.
+- `Config::http_path`, and `http_path` in a URL, for an HTTP server behind a path such as
+  `/clickhouse`.
 - `Error::Http`: an answer that is not from ClickHouse, such as the page of a proxy.
 
 ### Changed

@@ -595,6 +595,37 @@ async fn requests() {
     assert_eq!(q.conn, 0);
 }
 
+/// A server behind a path: every request goes to it, also those of an insert.
+#[tokio::test]
+async fn http_path() {
+    for (path, want) in [
+        ("/clickhouse", "/clickhouse/?"),
+        ("a/b/", "/a/b/?"),
+        ("/a b%3F", "/a%20b%3F/?"),
+        ("/", "/?"),
+    ] {
+        let yes = Do::Answer(ok(MARKS, b""));
+        let (cfg, mut got) = server(vec![yes.clone(), yes]).await;
+        let url = format!("http://127.0.0.1:{}/db", cfg.port);
+        let mut url = url::Url::parse(&url).unwrap();
+        url.query_pairs_mut().append_pair("http_path", path);
+        let cfg = Config::from_url(url.as_str()).unwrap();
+        assert_eq!((&*cfg.http_path, &*cfg.database), (path, "db"));
+        assert!(cfg.settings.is_empty());
+        let mut conn = Conn::connect(&cfg).await.unwrap();
+        conn.exec("SELECT 1").await.unwrap();
+        let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+        ins.write(&(&mut column(3),)).await.unwrap();
+        ins.finish().await.unwrap();
+        for _ in 0..3 {
+            let head = got.recv().await.unwrap().head;
+            let want = format!("POST {want}default_format=");
+            assert!(head.starts_with(&want), "{head}");
+            assert!(head.contains("&database=db"), "{head}");
+        }
+    }
+}
+
 /// A password that a header can't have goes with Basic authentication.
 #[tokio::test]
 async fn passwords() {

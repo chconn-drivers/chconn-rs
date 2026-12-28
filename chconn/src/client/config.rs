@@ -52,6 +52,10 @@ pub struct Config {
     /// the address: a server that has the native protocol on port 8123 or 8443
     /// needs it set back to `false`.
     pub http: bool,
+    /// Where ClickHouse is on an HTTP server, such as `/clickhouse` behind a
+    /// proxy. Empty (the default) for its root, and always without
+    /// [`http`](Config::http).
+    pub http_path: String,
     /// Connect over TLS. `None` (the default) is plain TCP.
     #[cfg(feature = "tls")]
     pub tls: Option<TlsConfig>,
@@ -105,6 +109,7 @@ impl Default for Config {
             query_timeout: None,
             compression: Compression::None,
             http: false,
+            http_path: String::new(),
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -124,7 +129,8 @@ impl Config {
     /// `http://` and `https://` addresses use HTTP, by default on port 8123 and
     /// 8443; `secure` can't be in them. `clickhouse://` with port 8123 is HTTP
     /// too, and with port 8443 it is HTTPS unless `secure=false`. See
-    /// [`Config::http`].
+    /// [`Config::http`]. For a server behind a path, the key `http_path` sets
+    /// [`Config::http_path`]; the path of the URL is always the database.
     pub fn from_url(url: &str) -> Result<Config> {
         let parse =
             |url: &str| Url::parse(url).map_err(|e| Error::Config(format!("invalid URL: {e}")));
@@ -167,12 +173,15 @@ impl Config {
             s => decode(s, "user")?,
         };
         let password = decode(u.password().unwrap_or(""), "password")?;
+        let http = https.is_some() || matches!(u.port(), Some(8123 | 8443));
         let mut path = u.path().trim_start_matches('/');
-        if https.is_some() {
+        if http {
             path = path.trim_end_matches('/');
             if path.contains('/') {
                 return Err(Error::Config(
-                    "the path of an HTTP URL can only be a database".into(),
+                    "the path of the URL is the database: use http_path for a server \
+                     behind a path"
+                        .into(),
                 ));
             }
         }
@@ -183,7 +192,7 @@ impl Config {
         let mut settings = Vec::new();
         let (mut connect_timeout, mut query_timeout) = (CONNECT_TIMEOUT, None);
         let mut compression = Compression::None;
-        let mut secure = None;
+        let (mut secure, mut http_path) = (None, String::new());
         for (k, v) in u.query_pairs() {
             let ms = |v: &str| {
                 v.parse::<u64>()
@@ -200,10 +209,13 @@ impl Config {
                     ));
                 }
                 "secure" => secure = Some(parse_secure(&v)?),
+                "http_path" if !http => {
+                    return Err(Error::Config("http_path is for HTTP addresses".into()));
+                }
+                "http_path" => http_path = v.into_owned(),
                 _ => settings.push((k.into_owned(), v.into_owned())),
             }
         }
-        let http = https.is_some() || matches!(u.port(), Some(8123 | 8443));
         let secure = https.or(secure).unwrap_or(http && u.port() == Some(8443));
         #[cfg(not(feature = "tls"))]
         if secure {
@@ -229,6 +241,7 @@ impl Config {
             query_timeout,
             compression,
             http,
+            http_path,
             #[cfg(feature = "tls")]
             tls: secure.then(TlsConfig::default),
         })
@@ -296,7 +309,8 @@ impl fmt::Debug for Config {
             .field("connect_timeout", &self.connect_timeout)
             .field("query_timeout", &self.query_timeout)
             .field("compression", &self.compression)
-            .field("http", &self.http);
+            .field("http", &self.http)
+            .field("http_path", &self.http_path);
         #[cfg(feature = "tls")]
         d.field("tls", &self.tls);
         d.finish()

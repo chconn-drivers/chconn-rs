@@ -166,6 +166,8 @@ pub(crate) struct Http {
     host: String,
     port: u16,
     connect_timeout: Duration,
+    /// The path of every request, up to its arguments.
+    path: String,
     database: String,
     headers: HeaderMap,
     compression: Compression,
@@ -238,6 +240,16 @@ fn headers(cfg: &Config) -> Result<HeaderMap, String> {
     Ok(headers)
 }
 
+/// `http_path` as requests have it, with its `?`.
+fn base_path(http_path: &str) -> String {
+    let mut u = url::Url::parse("http://h").expect("a URL");
+    u.set_path(http_path);
+    match u.path().trim_matches('/') {
+        "" => "/?".into(),
+        path => format!("/{path}/?"),
+    }
+}
+
 /// Refuses the names that a server does not read as settings in an address.
 fn check_settings(settings: &[(String, String)]) -> Result<(), String> {
     const NOT_SETTINGS: [&str; 16] = [
@@ -293,6 +305,7 @@ impl Http {
             host: cfg.host.clone(),
             port: cfg.port,
             connect_timeout: cfg.connect_timeout,
+            path: base_path(&cfg.http_path),
             database: cfg.database.clone(),
             headers: headers(cfg).map_err(Error::Config)?,
             compression: cfg.compression,
@@ -343,7 +356,8 @@ impl Http {
             }
             args.push(("query".into(), q.sql));
         }
-        let mut path = url::form_urlencoded::Serializer::for_suffix("/?".to_string(), 2);
+        let mut path =
+            url::form_urlencoded::Serializer::for_suffix(self.path.clone(), self.path.len());
         for (name, value) in args {
             path.append_pair(&name, value);
         }

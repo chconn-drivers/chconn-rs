@@ -71,6 +71,9 @@ let cfg = chconn::Config::from_url("http://default:password@localhost:8123/defau
 scheme, or set `Config::http`; set it to `false` for a native protocol that listens on one of these
 two ports.
 
+The path of the URL is the database. For a server behind a path, add `http_path` (or set
+`Config::http_path`): `https://host/mydb?http_path=/clickhouse`.
+
 The data is in the same format as over TCP. What is different:
 
 - There are no sessions: `SET`, `USE` and temporary tables are an error. Use `Config::settings`,

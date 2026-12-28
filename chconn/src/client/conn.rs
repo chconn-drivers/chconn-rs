@@ -86,6 +86,8 @@ impl Connector {
             super::http::check(cfg)?;
             #[cfg(not(feature = "http"))]
             return Err("HTTP (`Config::http`) needs the `http` feature".into());
+        } else if !cfg.http_path.is_empty() {
+            return Err("http_path is for HTTP addresses".into());
         }
         Ok(Connector {
             #[cfg(feature = "tls")]
