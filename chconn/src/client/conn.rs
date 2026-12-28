@@ -45,11 +45,13 @@ const SEND_CHUNK: usize = 1 << 20;
 /// A query's progress callback; it lives with the query and goes with it.
 pub(crate) type ProgressFn<'c> = Box<dyn FnMut(&Progress) + Send + 'c>;
 
-/// The socket, plain or TLS.
-enum Transport {
+/// The socket, plain or TLS, or the HTTP connection in its place.
+pub(super) enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    #[cfg(feature = "http")]
+    Http(Box<super::http::Http>),
 }
 
 impl Transport {
@@ -61,6 +63,8 @@ impl Transport {
                 s.write_all(b).await?;
                 s.flush().await
             }
+            #[cfg(feature = "http")]
+            Transport::Http(_) => unreachable!("packets are not for HTTP"),
         }
     }
 }
@@ -68,9 +72,10 @@ impl Transport {
 /// What a connect needs that does not change between connects: with TLS,
 /// the client config and the name the certificate must hold. Built once,
 /// before connecting, so a bad config fails without touching the network.
+#[derive(Clone)]
 pub(crate) struct Connector {
     #[cfg(feature = "tls")]
-    tls: Option<(
+    pub(super) tls: Option<(
         tokio_rustls::TlsConnector,
         rustls::pki_types::ServerName<'static>,
     )>,
@@ -79,8 +84,14 @@ pub(crate) struct Connector {
 impl Connector {
     /// Errors are [`Error::Config`] messages.
     pub(crate) fn new(cfg: &Config) -> std::result::Result<Connector, String> {
-        #[cfg(not(feature = "tls"))]
-        let _ = cfg;
+        if cfg.http {
+            #[cfg(feature = "http")]
+            super::http::check(cfg)?;
+            #[cfg(not(feature = "http"))]
+            return Err("HTTP (`Config::http`) needs the `http` feature".into());
+        } else if !cfg.http_path.is_empty() {
+            return Err("http_path is for HTTP addresses".into());
+        }
         Ok(Connector {
             #[cfg(feature = "tls")]
             tls: cfg
@@ -212,7 +223,9 @@ enum Head {
 /// or a call whose future was dropped while it waited for the server (by a
 /// timeout, say). The next call on the connection sends Cancel and reads the
 /// rest of that query before running its own, within
-/// [`Config::drain_timeout`].
+/// [`Config::drain_timeout`]. Over HTTP (see [`Config::http`]) there is nothing
+/// to read: the HTTP connection of such a query is closed at once, and the next
+/// call opens a new one.
 ///
 /// These leave the connection broken, after which every later call returns
 /// [`Error::Broken`] (see [`is_broken`](Conn::is_broken)); open a new one:
@@ -238,9 +251,9 @@ enum Head {
 /// [`Error::Usage`] and an insert block rejected by [`Insert::write`]'s schema
 /// check before anything is sent leave it usable too.
 pub struct Conn {
-    stream: Transport,
-    /// Bytes as received.
-    dec: StreamDecoder,
+    pub(super) stream: Transport,
+    /// Bytes as received; over HTTP, those of the blocks.
+    pub(super) dec: StreamDecoder,
     /// Decompressed frames of the block being read, with compression on.
     plain: StreamDecoder,
     /// The packet whose block is being read: from `plain` with
@@ -249,25 +262,25 @@ pub struct Conn {
     /// Where that block's decode stopped: the columns before it are done
     /// and gone from the buffer. Kept here, not by the reader, so whoever
     /// reads on (a drain after a cancelled select) starts there.
-    partial: Option<Partial>,
+    pub(super) partial: Option<Partial>,
     compression: Compression,
     /// Kept between blocks sent compressed.
     frames: FrameScratch,
-    wbuf: Vec<u8>,
+    pub(super) wbuf: Vec<u8>,
     /// Which directions frame their packets in chunks.
     chunked: Chunked,
     /// With chunked reads: takes the chunk headers out of what is received.
     dechunk: Dechunk,
     /// With chunked writes: a message was begun and not yet ended.
     chunk_open: bool,
-    server: ServerInfo,
+    pub(super) server: ServerInfo,
     /// Negotiated revision: min(CLIENT_REVISION, server).
-    revision: u64,
-    settings: Vec<(String, String)>,
+    pub(super) revision: u64,
+    pub(super) settings: Vec<(String, String)>,
     drain_timeout: Duration,
     query_timeout: Option<Duration>,
     /// When the running query times out, and its configured limit.
-    deadline: Option<(Instant, Duration)>,
+    pub(super) deadline: Option<(Instant, Duration)>,
     pub(crate) state: ConnState,
 }
 
@@ -305,6 +318,10 @@ impl Conn {
     }
 
     async fn open(cfg: &Config, connector: &Connector) -> Result<Conn> {
+        #[cfg(feature = "http")]
+        if cfg.http {
+            return Box::pin(Conn::open_http(cfg, connector)).await;
+        }
         #[cfg(not(feature = "tls"))]
         let _ = connector;
         let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
@@ -316,7 +333,32 @@ impl Conn {
         };
         #[cfg(not(feature = "tls"))]
         let stream = Transport::Plain(tcp);
-        let mut conn = Conn {
+        let mut conn = Conn::new(cfg, stream);
+        encode_hello(&mut conn.wbuf, &cfg.database, &cfg.user, &cfg.password);
+        conn.flush().await?;
+        let chunked = match conn.read_packet(no_data).await? {
+            Incoming::Packet(ServerPacket::Hello(info, extra)) => {
+                conn.revision = info.revision.min(CLIENT_REVISION);
+                conn.server = info;
+                extra.chunked
+            }
+            Incoming::Packet(ServerPacket::Exception(e)) => return Err(Error::Server(e)),
+            Incoming::Packet(p) => return Err(unexpected(&p, "the server hello")),
+            Incoming::Data(n) => match n {},
+        };
+        encode_addendum(&mut conn.wbuf, conn.revision, chunked);
+        if !conn.wbuf.is_empty() {
+            conn.flush().await?;
+        }
+        // Both sides frame what follows the addendum. The server sends
+        // nothing before a query, so no bytes after its hello are buffered.
+        conn.chunked = chunked;
+        Ok(conn)
+    }
+
+    /// A connection on which nothing was sent yet.
+    pub(super) fn new(cfg: &Config, stream: Transport) -> Conn {
+        Conn {
             stream,
             dec: StreamDecoder::new(),
             plain: StreamDecoder::new(),
@@ -341,27 +383,7 @@ impl Conn {
             query_timeout: cfg.query_timeout,
             deadline: None,
             state: ConnState::Idle,
-        };
-        encode_hello(&mut conn.wbuf, &cfg.database, &cfg.user, &cfg.password);
-        conn.flush().await?;
-        let chunked = match conn.read_packet(no_data).await? {
-            Incoming::Packet(ServerPacket::Hello(info, extra)) => {
-                conn.revision = info.revision.min(CLIENT_REVISION);
-                conn.server = info;
-                extra.chunked
-            }
-            Incoming::Packet(ServerPacket::Exception(e)) => return Err(Error::Server(e)),
-            Incoming::Packet(p) => return Err(unexpected(&p, "the server hello")),
-            Incoming::Data(n) => match n {},
-        };
-        encode_addendum(&mut conn.wbuf, conn.revision, chunked);
-        if !conn.wbuf.is_empty() {
-            conn.flush().await?;
         }
-        // Both sides frame what follows the addendum. The server sends
-        // nothing before a query, so no bytes after its hello are buffered.
-        conn.chunked = chunked;
-        Ok(conn)
     }
 
     /// Whether the connection is broken: every query on it fails with
@@ -389,6 +411,12 @@ impl Conn {
     pub async fn settle(&mut self) -> Result<()> {
         // The drain has its own bound; an expired query deadline must not cut it.
         self.deadline = None;
+        // Over HTTP the connection was closed, or is now: nothing to drain.
+        if self.is_http() && self.state != ConnState::Poisoned {
+            self.abandon();
+            self.state = ConnState::Idle;
+            return Ok(());
+        }
         match self.state {
             ConnState::Idle => return Ok(()),
             ConnState::Poisoned => return Err(Error::Broken),
@@ -405,8 +433,21 @@ impl Conn {
         }
     }
 
+    /// Whether the connection is HTTP.
+    pub(crate) fn is_http(&self) -> bool {
+        #[cfg(feature = "http")]
+        return matches!(self.stream, Transport::Http(_));
+        #[cfg(not(feature = "http"))]
+        false
+    }
+
     /// Marks a running query abandoned: the next call cancels and drains it.
+    /// Over HTTP its connection is closed now.
     pub(crate) fn abandon(&mut self) {
+        #[cfg(feature = "http")]
+        if self.state != ConnState::Idle {
+            self.http_close();
+        }
         if self.state == ConnState::Pending {
             self.state = ConnState::Draining { cancel_sent: false };
         }
@@ -491,6 +532,15 @@ impl Conn {
         }
     }
 
+    /// [`block_opts`](Conn::block_opts) of the blocks sent.
+    pub(crate) fn insert_opts(&self) -> BlockOpts {
+        #[cfg(feature = "http")]
+        if self.is_http() {
+            return super::http::INSERT_BLOCKS;
+        }
+        self.block_opts()
+    }
+
     /// Appends a Data packet holding `block` (`None`: the empty block) to
     /// the write buffer.
     pub(crate) fn put_data(&mut self, block: Option<(&[ColumnHeader], &dyn ColumnSet)>) {
@@ -515,13 +565,15 @@ impl Conn {
         cols: &dyn ColumnSet,
     ) -> Result<()> {
         let state = std::mem::replace(&mut self.state, ConnState::Poisoned);
-        let o = self.block_opts();
+        let o = self.insert_opts();
         let rows = if cols.count() == 0 {
             0
         } else {
             cols.get(0).len()
         };
-        encode_data_head(&mut self.wbuf);
+        if !self.is_http() {
+            encode_data_head(&mut self.wbuf);
+        }
         self.frames.body.clear();
         encode_block_head(self.block_buf(), o, headers.len(), rows);
         for (i, h) in headers.iter().enumerate() {
@@ -535,6 +587,20 @@ impl Conn {
         self.flush().await?;
         self.state = state;
         Ok(())
+    }
+
+    /// Sends the end of an insert's data, after blocks if `any`. `false` when
+    /// there is no answer to wait for: over HTTP an insert without rows sends
+    /// nothing.
+    pub(crate) async fn end_data(&mut self, any: bool) -> Result<bool> {
+        #[cfg(feature = "http")]
+        if self.is_http() {
+            return self.http_end_data(any).await;
+        }
+        let _ = any;
+        self.put_data(None);
+        self.flush().await?;
+        Ok(true)
     }
 
     /// Where a block being sent is encoded: the write buffer, or with
@@ -607,6 +673,10 @@ impl Conn {
     /// back, so an idle connection holds little.
     fn query_ended(&mut self) {
         self.state = ConnState::Idle;
+        #[cfg(feature = "http")]
+        if let Transport::Http(h) = &mut self.stream {
+            h.ended();
+        }
         self.dec.shrink();
         self.plain.shrink();
         for v in [&mut self.wbuf, &mut self.frames.body, &mut self.frames.out] {
@@ -614,6 +684,14 @@ impl Conn {
                 v.shrink_to(KEEP_WRITE);
             }
         }
+    }
+
+    /// Starts the time of a query, limited to `timeout` or else the config's.
+    pub(super) fn set_deadline(&mut self, timeout: Option<Duration>) {
+        // A limit too large to add to the clock is no limit.
+        self.deadline = timeout
+            .or(self.query_timeout)
+            .and_then(|d| Some((Instant::now().checked_add(d)?, d)));
     }
 
     /// Replaces the query's expired or running deadline with the drain
@@ -646,6 +724,10 @@ impl Conn {
     /// [`flush`](Conn::flush); `end` unset when the write buffer ends inside
     /// a packet, which a chunked message must not end in.
     async fn flush_part(&mut self, end: bool) -> Result<()> {
+        #[cfg(feature = "http")]
+        if self.is_http() {
+            return Box::pin(self.http_flush()).await;
+        }
         let state = std::mem::replace(&mut self.state, ConnState::Poisoned);
         let w = async {
             if !self.chunked.send {
@@ -748,8 +830,11 @@ impl Conn {
             },
             None => self.read_packet_wait(data).await,
         };
-        if r.is_err() {
-            self.state = ConnState::Poisoned;
+        match &r {
+            Ok(_) => {}
+            // Over HTTP the next query is a new request.
+            Err(Error::Http { .. } | Error::Usage(_)) if self.is_http() => self.query_ended(),
+            Err(_) => self.state = ConnState::Poisoned,
         }
         r
     }
@@ -788,6 +873,15 @@ impl Conn {
         mut data: impl FnMut(&mut Reader<'_>, &mut Option<Partial>) -> Result<T, DecodeError>,
         wait: bool,
     ) -> Result<Option<Incoming<T>>> {
+        #[cfg(feature = "http")]
+        if self.is_http() {
+            // An insert sees an early answer when it writes.
+            return if wait {
+                Box::pin(self.read_http(&mut data)).await.map(Some)
+            } else {
+                Ok(None)
+            };
+        }
         let revision = self.revision;
         let compressed = self.compression != Compression::None;
         let logs_framed = compressed && revision >= REV_COMPRESSED_LOGS_PROFILE_EVENTS;
@@ -897,6 +991,8 @@ impl Conn {
                 Transport::Plain(s) => s.try_read_buf(buf),
                 #[cfg(feature = "tls")]
                 Transport::Tls(s) => try_read_tls(s, buf).await,
+                #[cfg(feature = "http")]
+                Transport::Http(_) => unreachable!("packets are not for HTTP"),
             };
             match r {
                 Ok(n) if n > 0 => self.unchunk(from)?,
@@ -929,10 +1025,21 @@ impl Conn {
                             }
                             self.unchunk(from)?;
                         }
+                        #[cfg(feature = "http")]
+                        Transport::Http(_) => unreachable!("packets are not for HTTP"),
                     }
                 }
             }
         }
+    }
+}
+
+/// Abandons the query of a connection when dropped, if it has not ended.
+struct Abandon<'c>(&'c mut Conn);
+
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
     }
 }
 
@@ -969,13 +1076,13 @@ pub(crate) fn unexpected(p: &ServerPacket, during: &str) -> Error {
 /// [`exec`](Query::exec), [`insert`](Query::insert) or
 /// [`insert_rows`](Query::insert_rows).
 pub struct Query<'c> {
-    conn: &'c mut Conn,
-    sql: String,
-    settings: Vec<(String, String)>,
-    params: Vec<(String, String)>,
-    query_id: Option<String>,
-    timeout: Option<Duration>,
-    progress: Option<ProgressFn<'c>>,
+    pub(super) conn: &'c mut Conn,
+    pub(super) sql: String,
+    pub(super) settings: Vec<(String, String)>,
+    pub(super) params: Vec<(String, String)>,
+    pub(super) query_id: Option<String>,
+    pub(super) timeout: Option<Duration>,
+    pub(super) progress: Option<ProgressFn<'c>>,
 }
 
 impl<'c> Query<'c> {
@@ -1019,7 +1126,9 @@ impl<'c> Query<'c> {
     }
 
     /// Calls `f` for each progress report of this query, whichever way it is
-    /// run. The values are per report, not running totals.
+    /// run. The values are per report, not running totals. Over HTTP it is
+    /// called once, at the end, with what the server knew when its answer
+    /// started.
     pub fn on_progress(mut self, f: impl FnMut(&Progress) + Send + 'c) -> Self {
         self.progress = Some(Box::new(f));
         self
@@ -1029,8 +1138,15 @@ impl<'c> Query<'c> {
     /// given without its data (`INSERT INTO t VALUES`) inserts zero rows.
     pub async fn exec(self) -> Result<()> {
         let insert = is_insert(&self.sql);
+        #[cfg(feature = "http")]
+        let inserts = super::http::inserts(&self.sql);
         let (conn, mut progress) = self.send().await?;
-        let (mut table_columns, mut data_ended) = (false, false);
+        let guard = Abandon(conn);
+        let conn = &mut *guard.0;
+        #[cfg(feature = "http")]
+        conn.http_exec(inserts);
+        // Over HTTP the server does not wait for data.
+        let (mut table_columns, mut data_ended) = (false, conn.is_http());
         loop {
             let o = conn.block_opts();
             let p = conn.read_packet(|r, p| discard(r, o, p)).await?;
@@ -1073,6 +1189,10 @@ impl<'c> Query<'c> {
     /// Native` is appended unless the statement ends with `VALUES` or
     /// `FORMAT <name>`.
     pub async fn insert(mut self) -> Result<Insert<'c>> {
+        #[cfg(feature = "http")]
+        if self.conn.is_http() {
+            return Box::pin(self.insert_http()).await;
+        }
         self.sql = insert_sql(&self.sql);
         let (conn, progress) = self.send().await?;
         Insert::open(conn, progress).await
@@ -1099,6 +1219,19 @@ impl<'c> Query<'c> {
         };
         let mut settings = conn.settings.clone();
         settings.extend(self.settings);
+        // The query of an HTTP request is sent as its answer is read.
+        #[cfg(feature = "http")]
+        if conn.is_http() {
+            conn.set_deadline(self.timeout);
+            let q = super::http::HttpQuery {
+                sql: &self.sql,
+                settings: &settings,
+                params: &self.params,
+                query_id: Some(&query_id),
+            };
+            Box::pin(conn.http_start(&q)).await?;
+            return Ok((conn, self.progress));
+        }
         ask_for_method(&mut settings, conn.compression);
         conn.wbuf.clear();
         encode_query(
@@ -1114,11 +1247,7 @@ impl<'c> Query<'c> {
         )?;
         conn.put_data(None);
         conn.state = ConnState::Pending;
-        // A limit too large to add to the clock is no limit.
-        conn.deadline = self
-            .timeout
-            .or(conn.query_timeout)
-            .and_then(|d| Some((Instant::now().checked_add(d)?, d)));
+        conn.set_deadline(self.timeout);
         conn.flush().await?;
         Ok((conn, self.progress))
     }

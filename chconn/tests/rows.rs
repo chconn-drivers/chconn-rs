@@ -14,6 +14,17 @@ async fn connect() -> Option<Conn> {
     Some(Conn::connect(&cfg).await.expect("connect"))
 }
 
+/// Gives an empty `table` a row of defaults over HTTP, where a result without
+/// rows has no header to check.
+async fn need_header(conn: &mut Conn, table: &str) {
+    let url = std::env::var("CHCONN_TEST_URL").unwrap();
+    if Config::from_url(&url).unwrap().http {
+        conn.exec(&format!("INSERT INTO {table} SELECT * FROM (SELECT 0, 0)"))
+            .await
+            .unwrap();
+    }
+}
+
 /// The select workload's statement over `rows` rows.
 fn select_sql(rows: u64) -> String {
     format!(
@@ -1372,6 +1383,7 @@ async fn type_mismatch_fails_at_fetch() {
         .unwrap();
     // The table is empty: no row is read, so only a check of the result's
     // header can fail.
+    need_header(&mut conn, "rows_type_mismatch").await;
     let e = conn
         .query("SELECT number FROM rows_type_mismatch")
         .fetch::<Number>()
@@ -1467,6 +1479,7 @@ async fn borrowed_field_type_mismatch_fails_at_fetch() {
     conn.exec("CREATE TABLE rows_borrow_mismatch (s UInt64, n Nullable(String)) ENGINE = Memory")
         .await
         .unwrap();
+    need_header(&mut conn, "rows_borrow_mismatch").await;
     let e = conn
         .query("SELECT s, n FROM rows_borrow_mismatch")
         .fetch::<BorrowedStr<'_>>()
@@ -2716,6 +2729,9 @@ async fn json_typed_maps_have_string_keys() {
     let Some(mut conn) = connect().await else {
         return;
     };
+    conn.exec("DROP TABLE IF EXISTS rows_json_typed_map")
+        .await
+        .unwrap();
     for (key, ok) in [
         ("String", true),
         ("LowCardinality(String)", true),
@@ -2738,14 +2754,16 @@ async fn json_typed_maps_have_string_keys() {
         ] {
             let ty = ty.replace('K', key);
             let r = conn
-                .query(&format!("CREATE TEMPORARY TABLE t (j JSON(p {ty}))"))
+                .query(&format!(
+                    "CREATE TABLE rows_json_typed_map (j JSON(p {ty})) ENGINE = Memory"
+                ))
                 .setting("allow_experimental_json_type", 1)
                 .setting("allow_suspicious_low_cardinality_types", 1)
                 .exec()
                 .await;
             assert_eq!(r.is_ok(), ok, "{ty}: {r:?}");
             if ok {
-                conn.exec("DROP TEMPORARY TABLE t").await.unwrap();
+                conn.exec("DROP TABLE rows_json_typed_map").await.unwrap();
             }
         }
     }

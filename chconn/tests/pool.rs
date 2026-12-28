@@ -196,9 +196,11 @@ async fn timed_out_query_then_pool_reuse() {
     };
     assert_select_7(&pool).await;
     let mut conn = pool.get().await.unwrap();
-    assert_eq!(
-        client_port(&mut conn).await,
-        port,
-        "a new connection was opened"
-    );
+    let now = client_port(&mut conn).await;
+    let url = std::env::var("CHCONN_TEST_URL").unwrap();
+    if Config::from_url(&url).unwrap().http {
+        assert_ne!(now, port, "HTTP closes the connection of such a query");
+    } else {
+        assert_eq!(now, port, "a new connection was opened");
+    }
 }

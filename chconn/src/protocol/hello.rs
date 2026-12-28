@@ -16,7 +16,8 @@ pub struct ServerInfo {
     /// (major, minor, patch).
     pub version: (u64, u64, u64),
     /// The server's own protocol revision; the connection uses
-    /// `min(CLIENT_REVISION, revision)`.
+    /// `min(CLIENT_REVISION, revision)`. Over HTTP a server does not tell it:
+    /// it is always 54491, the revision that results are asked for in.
     pub revision: u64,
     pub timezone: String,
     pub display_name: String,

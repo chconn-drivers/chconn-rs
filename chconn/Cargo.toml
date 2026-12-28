@@ -17,6 +17,7 @@ chrono = { version = "0.4.46", default-features = false, optional = true }
 chconn-derive = { path = "../chconn-derive", version = "0.1.0", optional = true }
 foldhash = "0.2.0"
 futures-core = { version = "0.3.34", default-features = false }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"], optional = true }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"], optional = true }
 percent-encoding = "2.3.2"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
@@ -76,6 +77,8 @@ lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
 # TLS (`Config::tls`, `secure=true` in a URL) through rustls with the aws-lc-rs provider.
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+# HTTP addresses (`http://`, `https://`, `Config::http`), through hyper.
+http = ["dep:hyper"]
 # `chconn::serde::time`, helpers for the `time` crate's types.
 time = ["dep:time"]
 # `chconn::serde::chrono`, helpers for `chrono`'s types.

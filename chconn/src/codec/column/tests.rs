@@ -5480,11 +5480,15 @@ async fn json_blocks_over_their_limit_insert() {
         eprintln!("skipping: CHCONN_TEST_URL not set");
         return;
     };
-    let mut conn = crate::Conn::connect(&crate::Config::from_url(&url).unwrap())
-        .await
-        .unwrap();
+    let mut cfg = crate::Config::from_url(&url).unwrap();
+    let mut conn = crate::Conn::connect(&cfg).await.unwrap();
     // Not every version has it.
-    let _ = conn.exec("SET allow_experimental_json_type = 1").await;
+    let set = "allow_experimental_json_type";
+    let probe = conn.query("SELECT 1").setting(set, 1).exec().await;
+    if probe.is_ok() {
+        cfg.settings.push((set.into(), "1".into()));
+        conn = crate::Conn::connect(&cfg).await.unwrap();
+    }
     const ROWS: usize = 40;
     let names = |i: usize| ["id".into(), format!("k{}", i % 7), format!("o.p{}", i % 3)];
     let push = |c: &mut AnyColumn, i: usize| {

@@ -139,7 +139,7 @@ impl<'c, C: ColumnSet> Select<'c, C> {
         self.reading = true;
         let r = self.read_block_inner().await;
         self.reading = false;
-        if let Err(Error::Server(_)) = &r {
+        if let Err(Error::Server(_) | Error::Http { .. }) = &r {
             self.done = true;
         }
         r

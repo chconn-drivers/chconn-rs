@@ -22,12 +22,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --features lz4,zstd,tls,time,chrono,uuid -- -D warnings
+      - run: cargo clippy --all-targets --features lz4,zstd,tls,time,chrono,uuid,http -- -D warnings
       # The only job that runs the trybuild UI test (`compile_fail`).
       - run: cargo test
       - run: rustup toolchain install 1.98 --profile minimal
       - run: cargo +1.98 check
-      - run: cargo +1.98 check --features lz4,zstd,tls,time,chrono,uuid
+      - run: cargo +1.98 check --features lz4,zstd,tls,time,chrono,uuid,http
 
   fuzz:
     runs-on: ubuntu-latest
@@ -52,6 +52,7 @@ jobs:
           CLICKHOUSE_SKIP_USER_SETUP: 1
         ports:
           - 9000:9000
+          - 8123:8123
         options: >-
           --ulimit nofile=262144:262144
           --health-cmd "clickhouse-client --query 'SELECT 1'"
@@ -64,5 +65,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid -- --skip compile_fail
-      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid --test client -- --ignored insert_ten_thousand_blocks
+      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid,http -- --skip compile_fail
+      # The same tests over HTTP.
+      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid,http -- --skip compile_fail
+        env:
+          CHCONN_TEST_URL: http://default@127.0.0.1:8123/default
+      - run: cargo test --features lz4,zstd,tls,time,chrono,uuid,http --test client -- --ignored insert_ten_thousand_blocks

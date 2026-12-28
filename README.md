@@ -1,6 +1,6 @@
 # chconn
 
-A fast ClickHouse client for Rust over the native TCP protocol, with two APIs:
+A fast ClickHouse client for Rust over the native TCP protocol, or over HTTP, with two APIs:
 
 - **Columnar:** read and write whole blocks as typed columns (`Num<u64>`, `Str`, `Array<…>`, …).
   There is no per-row work, and the column buffers are reused from block to block.
@@ -53,6 +53,45 @@ conn.exec("SELECT 1").await?;
 # Ok(())
 # }
 ```
+
+### HTTP
+
+HTTP is only another address. With the `http` feature, a server is reached over HTTP when the URL
+says so, and everything else stays the same:
+
+```rust,no_run
+# fn run() -> chconn::Result<()> {
+let cfg = chconn::Config::from_url("http://default:password@localhost:8123/default")?;
+# Ok(())
+# }
+```
+
+`http://` has 8123 as its default port and `https://`, which also needs the `tls` feature, 8443.
+`clickhouse://` with port 8123 is HTTP too, and with port 8443 HTTPS. For any other port use the
+scheme, or set `Config::http`; set it to `false` for a native protocol that listens on one of these
+two ports.
+
+The path of the URL is the database. For a server behind a path, add `http_path` (or set
+`Config::http_path`): `https://host/mydb?http_path=/clickhouse`. It is used as written: no `/` is
+added at its end. The proxy must pass on the `X-ClickHouse-*` headers of the server: an answer
+without rows and without any of them is an error.
+
+The data is in the same format as over TCP. What is different:
+
+- There are no sessions: `SET`, `USE` and temporary tables are an error. Use `Config::settings`,
+  `.setting(…)` and `Config::database`.
+- Dropping a select or an insert before its end closes its HTTP connection, and the next query opens
+  a new one. The server stops an abandoned select when it next writes to the closed connection.
+- `on_progress` is called once, at the end, with what the server knew when its answer started.
+- A result without rows has no columns.
+- An insert without rows sends nothing to the server.
+- Parameters, settings and the text of an `INSERT` are sent in the address of the request, which can
+  have 64 KB. The text of other queries has no such limit.
+- Servers before 25.11 do not mark an error that comes after the start of a result. For an `exec` of a
+  query with another `FORMAT`, a last row that is the text of a ClickHouse error is taken for one. An
+  error text that is exactly as long as the data that is missing is read as data.
+- An answer that is not from ClickHouse, such as the page of a proxy or an empty one, is an
+  `Error::Http`.
 
 ## Columnar API
 
@@ -184,6 +223,7 @@ JSON.
 | `lz4` | no | LZ4 compression |
 | `zstd` | no | ZSTD compression (through the C library) |
 | `tls` | no | TLS through rustls (`Config::tls`, or `secure=true` in a URL) |
+| `http` | no | [HTTP](#http) addresses, through hyper |
 | `time` | no | serde helpers for the `time` crate's types (`chconn::serde::time`) |
 | `chrono` | no | serde helpers for `chrono`'s types (`chconn::serde::chrono`) |
 | `uuid` | no | serde helpers for `uuid::Uuid` (`chconn::serde::uuid`) |

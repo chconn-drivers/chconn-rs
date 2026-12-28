@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- HTTP, with the new feature `http`: a `Config` with an `http://` or `https://` URL, or with the new
+  field `http` set, uses the HTTP interface of the server. `Conn`, `Pool` and everything on them work
+  as over TCP; the README lists the differences.
+- `Config::http_path`, and `http_path` in a URL, for an HTTP server behind a path such as
+  `/clickhouse`.
+- `Error::Http`: an answer that is not from ClickHouse, such as the page of a proxy.
+
+### Changed
+
+- A `clickhouse://` URL with port 8123 is now HTTP, and one with port 8443 is HTTPS: they are an error
+  without the features `http` and `tls`. For a server that has the native protocol on one of these
+  ports, set `Config::http` to `false` (and `secure=false` in the URL for port 8443).
+
 ### Fixed
 
 - An insert whose block the server refuses while more is sent returns the server's exception; it could
