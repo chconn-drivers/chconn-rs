@@ -40,6 +40,8 @@ struct Requests {
     /// The connections on which it sent its last answer, and closed them if
     /// it does.
     ended: mpsc::UnboundedReceiver<usize>,
+    /// The connections that the client closed while the server hung.
+    closed: mpsc::UnboundedReceiver<usize>,
 }
 
 impl Requests {
@@ -55,10 +57,13 @@ enum Do {
     Answer(Vec<u8>),
     /// Sends this and closes the connection.
     Last(Vec<u8>),
-    /// Sends this and then neither reads nor closes.
+    /// Sends this and then waits for the client to close the connection.
     Hang(Vec<u8>),
-    /// Reads this much of the body only, then sends this and hangs.
+    /// Reads this much of the body only, then sends this and neither reads
+    /// nor closes.
     Early(usize, Vec<u8>),
+    /// The same, but sends it later.
+    Late(usize, Vec<u8>),
 }
 
 /// A request as the server got it.
@@ -108,9 +113,11 @@ async fn read_request(sock: &mut TcpStream, limit: usize) -> Option<(String, Vec
     let mut body = Vec::new();
     if let Some((_, n)) = head.split_once("content-length: ") {
         let n: usize = n.split("\r\n").next().unwrap().parse().unwrap();
-        body.resize(n, 0);
+        // Only the read of a large query ends early.
+        let len = if n > 1 << 20 { n.min(limit) } else { n };
+        body.resize(len, 0);
         sock.read_exact(&mut body).await.ok()?;
-        return Some((head, body, true));
+        return Some((head, body, len == n));
     }
     assert!(head.contains("transfer-encoding: chunked"), "{head}");
     while body.len() < limit {
@@ -144,16 +151,18 @@ async fn server(todo: Vec<Do>) -> (Config, Requests) {
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::unbounded_channel();
     let (ended_tx, ended) = mpsc::unbounded_channel();
+    let (closed_tx, closed) = mpsc::unbounded_channel();
     let todo = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from(todo)));
     tokio::spawn(async move {
         for conn in 0..usize::MAX {
             let (mut sock, _) = listener.accept().await.unwrap();
             let (todo, tx, ended) = (todo.clone(), tx.clone(), ended_tx.clone());
+            let closed = closed_tx.clone();
             tokio::spawn(async move {
                 loop {
                     let next = todo.lock().unwrap().front().cloned();
                     let limit = match next {
-                        Some(Do::Early(n, _)) => n,
+                        Some(Do::Early(n, _) | Do::Late(n, _)) => n,
                         _ => usize::MAX,
                     };
                     let Some((head, body, whole)) = read_request(&mut sock, limit).await else {
@@ -192,9 +201,21 @@ async fn server(todo: Vec<Do>) -> (Config, Requests) {
                             let _ = ended.send(conn);
                             return;
                         }
-                        Do::Hang(b) | Do::Early(_, b) => {
+                        Do::Hang(b) => {
                             sock.write_all(&b).await.unwrap();
                             let _ = ended.send(conn);
+                            let _ = sock.read_to_end(&mut Vec::new()).await;
+                            let _ = closed.send(conn);
+                            return;
+                        }
+                        Do::Early(_, b) => {
+                            sock.write_all(&b).await.unwrap();
+                            let _ = ended.send(conn);
+                            std::future::pending::<()>().await;
+                        }
+                        Do::Late(_, b) => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            sock.write_all(&b).await.unwrap();
                             std::future::pending::<()>().await;
                         }
                     }
@@ -203,7 +224,10 @@ async fn server(todo: Vec<Do>) -> (Config, Requests) {
         }
     });
     let url = format!("http://someone:secret@127.0.0.1:{port}");
-    (Config::from_url(&url).unwrap(), Requests { rx, ended })
+    (
+        Config::from_url(&url).unwrap(),
+        Requests { rx, ended, closed },
+    )
 }
 
 fn block(header: &[ColumnHeader], cols: Vec<AnyColumn>) -> Vec<u8> {
@@ -790,6 +814,119 @@ async fn insert_answered_early() {
             e => panic!("{is_error} {finish}: {e:?}"),
         }
     }
+}
+
+/// A success is not one if the end of the data did not leave.
+#[tokio::test]
+async fn insert_not_sent_to_its_end() {
+    for headers in [MARKS, MARKS_NOT] {
+        let (cfg, _got) = server(vec![Do::Late(10, ok(headers, b""))]).await;
+        let mut conn = Conn::connect(&cfg).await.unwrap();
+        let link = conn.http().link.clone();
+        let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+        ins.write(&(&mut column(10),)).await.unwrap();
+        let e = std::io::ErrorKind::BrokenPipe.into();
+        super::io::lock(&link).write_error = Some(e);
+        let e = ins.finish().await.unwrap_err();
+        let Error::InsertOutcomeUnknown(e) = e else {
+            panic!("{e:?}");
+        };
+        assert!(matches!(*e, Error::Protocol(_)), "{e:?}");
+    }
+}
+
+/// An insert has no result, so any text is an error, if not one we know.
+#[tokio::test]
+async fn insert_answered_with_text() {
+    let text = "std::exception. Code: 1001, type: std::length_error, e.what() = x (version 24.8)";
+    let compressions = [
+        Compression::None,
+        #[cfg(feature = "lz4")]
+        Compression::Lz4,
+    ];
+    for compression in compressions {
+        for headers in [MARKS, MARKS_NOT] {
+            let body = match compression {
+                Compression::None => text.into(),
+                #[allow(unreachable_patterns)]
+                _ => frames(text.as_bytes()),
+            };
+            let (mut cfg, _got) = server(vec![Do::Answer(ok(headers, &body))]).await;
+            cfg.compression = compression;
+            let mut conn = Conn::connect(&cfg).await.unwrap();
+            let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+            ins.write(&(&mut column(10),)).await.unwrap();
+            let e = ins.finish().await.unwrap_err();
+            assert!(matches!(e, Error::InsertOutcomeUnknown(_)), "{e:?}");
+            assert!(e.to_string().contains("std::length_error"), "{e}");
+        }
+    }
+}
+
+/// A body that ends with the connection can be cut anywhere, and look whole.
+#[tokio::test]
+async fn answers_without_a_length() {
+    let mut b = format!("HTTP/1.1 200 OK\r\n{MARKS}\r\n").into_bytes();
+    let empty = b.clone();
+    b.extend(numbers(5));
+    for insert in [false, true] {
+        let answer = if insert { &empty } else { &b };
+        let (cfg, _got) = server(vec![Do::Last(answer.clone())]).await;
+        let mut conn = Conn::connect(&cfg).await.unwrap();
+        let e = if insert {
+            let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+            ins.write(&(&mut column(10),)).await.unwrap();
+            ins.finish().await.unwrap_err()
+        } else {
+            count(&mut conn).await.unwrap_err()
+        };
+        assert!(e.to_string().contains("length"), "{e:?}");
+        assert!(
+            matches!(e, Error::InsertOutcomeUnknown(_)) == insert,
+            "{e:?}"
+        );
+    }
+}
+
+/// A dropped `exec` closes its connection then, not at the next call.
+#[tokio::test]
+async fn dropped_exec_closes_at_once() {
+    for pooled in [false, true] {
+        let next = Do::Answer(ok(MARKS, b""));
+        let (cfg, mut got) = server(vec![Do::Hang(Vec::new()), next]).await;
+        let pool = Pool::new(cfg, PoolOptions::default()).unwrap();
+        let mut conn = pool.get().await.unwrap();
+        let exec = conn.exec("SELECT 1");
+        let r = tokio::time::timeout(Duration::from_millis(100), exec).await;
+        assert!(r.is_err());
+        let mut held = Some(conn);
+        if pooled {
+            held = None;
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(5), got.closed.recv());
+        closed.await.expect("the connection is still open").unwrap();
+        // The next call opens another.
+        let mut conn = match held {
+            Some(conn) => conn,
+            None => pool.get().await.unwrap(),
+        };
+        conn.exec("SELECT 1").await.unwrap();
+    }
+}
+
+/// The rest of a large query that was answered before it was read is not
+/// waited for by the next one.
+#[tokio::test]
+async fn large_query_answered_early() {
+    let error = response("500 Error", MARKS, MESSAGE.as_bytes());
+    let next = Do::Answer(ok(MARKS, b""));
+    let (cfg, _got) = server(vec![Do::Early(10, error), next]).await;
+    let mut conn = Conn::connect(&cfg).await.unwrap();
+    let sql = format!("SELECT '{}'", "x".repeat(64 << 20));
+    let e = conn.exec(&sql).await.unwrap_err();
+    assert!(matches!(&e, Error::Server(e) if e.code == 395), "{e:?}");
+    let next = tokio::time::timeout(Duration::from_secs(5), conn.exec("SELECT 1"));
+    next.await.expect("it waits for the first query").unwrap();
 }
 
 /// The page of a proxy, or no answer, is not an insert that succeeded.

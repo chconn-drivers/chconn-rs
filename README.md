@@ -85,6 +85,8 @@ The data is in the same format as over TCP. What is different:
 - An insert without rows sends nothing to the server.
 - Parameters, settings and the text of an `INSERT` are sent in the address of the request, which can
   have 64 KB. The text of other queries has no such limit.
+- Servers before 25.11 do not mark an error that comes after the start of a result. For an `exec` of a
+  query with another `FORMAT`, a last row that is the text of a ClickHouse error is taken for one.
 - An answer that is not from ClickHouse, such as the page of a proxy or an empty one, is an
   `Error::Http`.
 

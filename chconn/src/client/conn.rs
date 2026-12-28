@@ -1002,6 +1002,15 @@ impl Conn {
     }
 }
 
+/// Abandons the query of a connection when dropped, if it has not ended.
+struct Abandon<'c>(&'c mut Conn);
+
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 /// The server frames its blocks with `network_compression_method` (LZ4 by
 /// default): with ZSTD it is set to `zstd`, unless `settings` (the
 /// connection's and the query's) already set it.
@@ -1098,6 +1107,8 @@ impl<'c> Query<'c> {
     pub async fn exec(self) -> Result<()> {
         let insert = is_insert(&self.sql);
         let (conn, mut progress) = self.send().await?;
+        let guard = Abandon(conn);
+        let conn = &mut *guard.0;
         #[cfg(feature = "http")]
         conn.http_any_format();
         // Over HTTP the server does not wait for data.

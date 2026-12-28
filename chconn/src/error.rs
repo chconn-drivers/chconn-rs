@@ -99,7 +99,8 @@ pub enum Error {
     },
     /// Over HTTP, an answer that is not from ClickHouse, such as the page of a
     /// proxy: `status` is that of HTTP and `body` the start of the answer. The
-    /// connection stays usable.
+    /// connection stays usable, unless it came while an insert was sending its
+    /// blocks. After their end it is in an [`Error::InsertOutcomeUnknown`].
     #[error("the answer is not from ClickHouse: HTTP status {status}: {body}")]
     Http { status: u16, body: String },
     /// Bad URL or option.

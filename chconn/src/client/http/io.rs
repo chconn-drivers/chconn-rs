@@ -24,6 +24,8 @@ pub(super) struct Link {
     pub last: bool,
     /// The body was taken to its end.
     pub ended: bool,
+    /// The request was written to its end.
+    pub sent_all: bool,
     /// Why writing failed.
     pub write_error: Option<io::Error>,
 }
@@ -179,9 +181,12 @@ impl hyper::rt::Write for Io {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut()
-            .write(0, |s| s.poll_flush(cx).map_ok(|_| 0))
-            .map_ok(|_| ())
+        let io = self.get_mut();
+        ready!(io.write(0, |s| s.poll_flush(cx).map_ok(|_| 0)))?;
+        // `hyper` flushes once it has written what it holds.
+        let mut l = lock(&io.link);
+        l.sent_all = l.ended && l.write_error.is_none();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

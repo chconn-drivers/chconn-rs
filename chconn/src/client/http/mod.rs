@@ -22,7 +22,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use hyper::body::Body as _;
 use hyper::client::conn::http1::{Builder, Connection, SendRequest};
-use hyper::header::{AUTHORIZATION, HOST, HeaderMap, HeaderValue, USER_AGENT};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderMap, HeaderValue, USER_AGENT};
 use hyper::{Request, Response, StatusCode};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -134,6 +134,9 @@ impl Wire {
 struct Answer {
     /// Its body is the blocks of a result; else it is only read to its end.
     blocks: bool,
+    /// It is to an insert, and the start of its body, which should have none.
+    insert: bool,
+    text: Vec<u8>,
     /// The format of a result that is not `Native`.
     format: Option<String>,
     /// Whether such a result is fine, as nobody reads it.
@@ -434,6 +437,7 @@ impl Http {
         *req.headers_mut() = self.headers.clone();
         self.answer = Answer {
             blocks: query.is_some(),
+            insert: query.is_none(),
             ..Answer::default()
         };
         self.running = true;
@@ -454,7 +458,7 @@ impl Http {
 
     /// The request ended: the connection is kept if both sides are done.
     pub(super) fn ended(&mut self) {
-        if self.answer.whole && io::lock(&self.link).ended {
+        if self.answer.whole && io::lock(&self.link).sent_all {
             self.running = false;
             self.idle_since = Instant::now();
         }
@@ -554,6 +558,15 @@ impl Http {
                 Some(e) => Ok(Some(e)),
                 None => Err(foreign(head.status.as_u16(), &text)),
             };
+        }
+        let has_end = head.headers.contains_key(CONTENT_LENGTH)
+            || get("transfer-encoding")
+                .is_some_and(|t| t.to_ascii_lowercase().ends_with("chunked"));
+        if !has_end {
+            return Err(Error::Protocol(
+                "the answer has no length and is not chunked, so it can't be told whether it is whole"
+                    .into(),
+            ));
         }
         if let Some(f) = get("x-clickhouse-format").filter(|f| !f.eq_ignore_ascii_case("Native")) {
             a.format = Some(f.to_string());
@@ -776,13 +789,18 @@ impl Answer {
     }
 
     /// The end of a body that is not blocks: the error in it, if any.
-    fn unread(&mut self) -> Result<Option<ServerException>> {
+    /// `sent_all` unset: the request was not sent to its end.
+    fn unread(&mut self, sent_all: bool) -> Result<Option<ServerException>> {
         if let Some(e) = text::appended(&self.tail) {
             return e.map(Some).map_err(ends_with_error);
         }
         match &self.foreign {
             Some((status, head)) => Err(foreign(*status, head)),
-            _ if self.early => Err(answered_early()),
+            _ if !self.text.is_empty() => Err(Error::Protocol(format!(
+                "the server answered the insert with: {}",
+                String::from_utf8_lossy(&self.text)
+            ))),
+            _ if self.early || (self.insert && !sent_all) => Err(answered_early()),
             _ => Ok(None),
         }
     }
@@ -917,6 +935,11 @@ impl Conn {
         let e = loop {
             let any = !self.dec.buffer_mut().is_empty();
             if !h.answer.blocks {
+                if h.answer.insert {
+                    let new = self.dec.buffer_mut();
+                    let n = new.len().min(MAX_FOREIGN - h.answer.text.len());
+                    h.answer.text.extend_from_slice(&new[..n]);
+                }
                 self.dec.buffer_mut().clear();
             } else if let (true, Some(f)) = (any, &h.answer.format) {
                 break Error::Usage(format!(
@@ -960,7 +983,8 @@ impl Conn {
                 return exception(e?);
             }
             if !h.answer.blocks {
-                if let Some(e) = h.answer.unread()? {
+                let sent_all = io::lock(&h.link).sent_all;
+                if let Some(e) = h.answer.unread(sent_all)? {
                     return exception(e);
                 }
             } else if self.partial.is_some() || !self.dec.buffer_mut().is_empty() {
