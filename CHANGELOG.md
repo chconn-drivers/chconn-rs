@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- An insert whose block the server refuses while more is sent returns the server's exception; it could
+  be an I/O error such as `Broken pipe`, as the server closes the connection.
+
 ## 0.2.0
 
 ### Changed

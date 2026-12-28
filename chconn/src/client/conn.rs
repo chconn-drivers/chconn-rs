@@ -20,7 +20,7 @@ use crate::codec::column::{AnyColumn, ColumnSet};
 use crate::codec::compress::{Compression, FrameScratch, inflate, put_frames};
 use crate::codec::reader::Reader;
 use crate::codec::stream::{SHRINK_ABOVE, StreamDecoder, grow};
-use crate::error::{DecodeError, Error, Result};
+use crate::error::{DecodeError, Error, Result, ServerException};
 use crate::protocol::{
     CLIENT_REVISION, Chunked, Progress, QueryPacket, REV_COMPRESSED_LOGS_PROFILE_EVENTS,
     ServerInfo, ServerPacket, decode_packet_head, encode_addendum, encode_cancel, encode_data,
@@ -35,6 +35,9 @@ const KEEP_WRITE: usize = 1 << 20;
 /// A chunked message up to this size is moved for its header, to go out in
 /// one write with it.
 const SMALL_MESSAGE: usize = 64 << 10;
+
+/// How long a write that failed waits for the reason that the server sent.
+const EXPLAIN_TIME: Duration = Duration::from_secs(1);
 
 /// A block being sent goes out whenever this much of it is encoded.
 const SEND_CHUNK: usize = 1 << 20;
@@ -230,8 +233,9 @@ enum Head {
 /// - a cancelled query that does not end within the drain timeout.
 ///
 /// A server exception ([`Error::Server`]) ends the query and leaves the
-/// connection usable, as do [`Error::Usage`] and an insert block rejected by
-/// [`Insert::write`]'s schema check before anything is sent.
+/// connection usable, unless it came while an insert was sending its blocks.
+/// [`Error::Usage`] and an insert block rejected by [`Insert::write`]'s schema
+/// check before anything is sent leave it usable too.
 pub struct Conn {
     stream: Transport,
     /// Bytes as received.
@@ -688,9 +692,29 @@ impl Conn {
             None => w.await.map_err(Error::from),
         };
         self.wbuf.clear();
+        if let Err(Error::Io(_)) = &r
+            && let Some(e) = self.sent_exception().await
+        {
+            return Err(Error::Server(e));
+        }
         r?;
         self.state = state;
         Ok(())
+    }
+
+    /// The exception that the server sent before it closed the connection, if
+    /// any: a write that fails can be its first sign.
+    async fn sent_exception(&mut self) -> Option<ServerException> {
+        let read = async {
+            loop {
+                match self.read_packet_inner(no_data, true).await {
+                    Ok(Some(Incoming::Packet(ServerPacket::Exception(e)))) => return Some(e),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        };
+        timeout(EXPLAIN_TIME, read).await.ok().flatten()
     }
 
     /// Reads one whole packet. A Data packet's block is decoded by `data`,
