@@ -899,9 +899,9 @@ impl Conn {
                 Transport::Tls(s) => try_read_tls(s, buf).await,
             };
             match r {
-                Ok(0) => return Err(closed()),
-                Ok(_) => self.unchunk(from)?,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Ok(n) if n > 0 => self.unchunk(from)?,
+                // No more for now, or at all: what came can be a whole packet.
+                r => {
                     if self.block.is_some() && self.compression != Compression::None {
                         self.plain.mark_idle();
                     } else {
@@ -909,6 +909,11 @@ impl Conn {
                     }
                     if self.ready()? {
                         return Ok(true);
+                    }
+                    match r {
+                        Ok(_) => return Err(closed()),
+                        Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
+                        Err(_) => {}
                     }
                     if !wait {
                         return Ok(false);
@@ -926,7 +931,6 @@ impl Conn {
                         }
                     }
                 }
-                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -1181,8 +1185,41 @@ fn ends_with_format(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::insert::tests::{hello_and_block, reading_server, u64_header};
+    use crate::client::insert::tests::{hello_and_block, reading_server, refusal, u64_header};
     use crate::codec::column::Num;
+
+    /// An exception whose last part comes right before the end of the
+    /// connection is read, although a decode was tried on its first part.
+    #[tokio::test]
+    async fn exception_in_parts_before_the_end() {
+        let header = [AnyColumn::U64(Num::new())].to_vec();
+        let hello = hello_and_block(&u64_header(1), &header, Compression::None);
+        let reason = refusal();
+        let (first, rest) = reason.split_at(reason.len() - 3);
+        let (first, rest) = (first.to_vec(), rest.to_vec());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, wait) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&hello).await.unwrap();
+            sock.write_all(&first).await.unwrap();
+            wait.await.unwrap();
+            sock.write_all(&rest).await.unwrap();
+        });
+        let url = format!("clickhouse://default@127.0.0.1:{port}/default");
+        let mut conn = Conn::connect(&Config::from_url(&url).unwrap())
+            .await
+            .unwrap();
+        drop(conn.query("INSERT INTO t").insert().await.unwrap());
+        // Takes the first part, and tries to decode it.
+        let first = timeout(Duration::from_millis(50), conn.sent_exception()).await;
+        assert!(first.is_err());
+        seen.send(()).unwrap();
+        server.await.unwrap(); // the rest and the end are there
+        let e = conn.sent_exception().await.expect("an exception");
+        assert_eq!(e.code, 469);
+    }
 
     /// The wait for the reason of a failed write ends with the query's time.
     #[tokio::test]

@@ -457,7 +457,7 @@ pub(crate) mod tests {
     }
 
     /// Profile events and then the exception of a refused block, uncompressed.
-    fn refusal() -> Vec<u8> {
+    pub(crate) fn refusal() -> Vec<u8> {
         let mut w = Vec::new();
         put_uvarint(&mut w, srv::PROFILE_EVENTS);
         put_string(&mut w, b"");
