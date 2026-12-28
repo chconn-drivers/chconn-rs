@@ -17,6 +17,11 @@
   without the features `http` and `tls`. For a server that has the native protocol on one of these
   ports, set `Config::http` to `false` (and `secure=false` in the URL for port 8443).
 
+### Fixed
+
+- An insert whose block the server refuses while more is sent returns the server's exception; it could
+  be an I/O error such as `Broken pipe`, as the server closes the connection.
+
 ## 0.2.0
 
 ### Changed

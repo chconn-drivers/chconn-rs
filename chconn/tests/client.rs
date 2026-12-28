@@ -2827,16 +2827,13 @@ async fn insert_statements() {
 }
 
 /// The server refuses a block while more of them are sent. Over HTTP it reads
-/// all of them before it says so; over TCP it closes the connection, which a
-/// write can notice before the error is read.
+/// all of them before it says so; over TCP it closes the connection, so a write
+/// can fail first.
 #[tokio::test]
 async fn insert_refused_midway() {
     let Some(mut conn) = connect().await else {
         return;
     };
-    if !over_http() {
-        return;
-    }
     let name = "chconn_test_refused_midway";
     conn.exec(&format!("DROP TABLE IF EXISTS {name}"))
         .await

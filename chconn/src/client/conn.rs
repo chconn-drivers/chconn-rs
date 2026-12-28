@@ -20,7 +20,7 @@ use crate::codec::column::{AnyColumn, ColumnSet};
 use crate::codec::compress::{Compression, FrameScratch, inflate, put_frames};
 use crate::codec::reader::Reader;
 use crate::codec::stream::{SHRINK_ABOVE, StreamDecoder, grow};
-use crate::error::{DecodeError, Error, Result};
+use crate::error::{DecodeError, Error, Result, ServerException};
 use crate::protocol::{
     CLIENT_REVISION, Chunked, Progress, QueryPacket, REV_COMPRESSED_LOGS_PROFILE_EVENTS,
     ServerInfo, ServerPacket, decode_packet_head, encode_addendum, encode_cancel, encode_data,
@@ -35,6 +35,9 @@ const KEEP_WRITE: usize = 1 << 20;
 /// A chunked message up to this size is moved for its header, to go out in
 /// one write with it.
 const SMALL_MESSAGE: usize = 64 << 10;
+
+/// How long a write that failed waits for the reason that the server sent.
+const EXPLAIN_TIME: Duration = Duration::from_secs(1);
 
 /// A block being sent goes out whenever this much of it is encoded.
 const SEND_CHUNK: usize = 1 << 20;
@@ -243,8 +246,10 @@ enum Head {
 /// - a cancelled query that does not end within the drain timeout.
 ///
 /// A server exception ([`Error::Server`]) ends the query and leaves the
-/// connection usable, as do [`Error::Usage`] and an insert block rejected by
-/// [`Insert::write`]'s schema check before anything is sent.
+/// connection usable, unless it came while something was being sent, such as
+/// the blocks of an insert.
+/// [`Error::Usage`] and an insert block rejected by [`Insert::write`]'s schema
+/// check before anything is sent leave it usable too.
 pub struct Conn {
     pub(super) stream: Transport,
     /// Bytes as received; over HTTP, those of the blocks.
@@ -770,9 +775,32 @@ impl Conn {
             None => w.await.map_err(Error::from),
         };
         self.wbuf.clear();
+        if let Err(Error::Io(_)) = &r
+            && let Some(e) = self.sent_exception().await
+        {
+            return Err(Error::Server(e));
+        }
         r?;
         self.state = state;
         Ok(())
+    }
+
+    /// The exception that the server sent before it closed the connection, if
+    /// any: a write that fails can be its first sign. Waits no longer than the
+    /// query may take.
+    async fn sent_exception(&mut self) -> Option<ServerException> {
+        let end = Instant::now() + EXPLAIN_TIME;
+        let end = self.deadline.map_or(end, |(at, _)| at.min(end));
+        let read = async {
+            loop {
+                match self.read_packet_inner(no_data, true).await {
+                    Ok(Some(Incoming::Packet(ServerPacket::Exception(e)))) => return Some(e),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        };
+        timeout_at(end, read).await.ok().flatten()
     }
 
     /// Reads one whole packet. A Data packet's block is decoded by `data`,
@@ -967,9 +995,9 @@ impl Conn {
                 Transport::Http(_) => unreachable!("packets are not for HTTP"),
             };
             match r {
-                Ok(0) => return Err(closed()),
-                Ok(_) => self.unchunk(from)?,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Ok(n) if n > 0 => self.unchunk(from)?,
+                // No more for now, or at all: what came can be a whole packet.
+                r => {
                     if self.block.is_some() && self.compression != Compression::None {
                         self.plain.mark_idle();
                     } else {
@@ -977,6 +1005,11 @@ impl Conn {
                     }
                     if self.ready()? {
                         return Ok(true);
+                    }
+                    match r {
+                        Ok(_) => return Err(closed()),
+                        Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
+                        Err(_) => {}
                     }
                     if !wait {
                         return Ok(false);
@@ -996,7 +1029,6 @@ impl Conn {
                         Transport::Http(_) => unreachable!("packets are not for HTTP"),
                     }
                 }
-                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -1280,6 +1312,59 @@ fn ends_with_format(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::insert::tests::{hello_and_block, reading_server, refusal, u64_header};
+    use crate::codec::column::Num;
+
+    /// An exception whose last part comes right before the end of the
+    /// connection is read, although a decode was tried on its first part.
+    #[tokio::test]
+    async fn exception_in_parts_before_the_end() {
+        let header = [AnyColumn::U64(Num::new())].to_vec();
+        let hello = hello_and_block(&u64_header(1), &header, Compression::None);
+        let reason = refusal();
+        let (first, rest) = reason.split_at(reason.len() - 3);
+        let (first, rest) = (first.to_vec(), rest.to_vec());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, wait) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&hello).await.unwrap();
+            sock.write_all(&first).await.unwrap();
+            wait.await.unwrap();
+            sock.write_all(&rest).await.unwrap();
+        });
+        let url = format!("clickhouse://default@127.0.0.1:{port}/default");
+        let mut conn = Conn::connect(&Config::from_url(&url).unwrap())
+            .await
+            .unwrap();
+        drop(conn.query("INSERT INTO t").insert().await.unwrap());
+        // Takes the first part, and tries to decode it.
+        let first = timeout(Duration::from_millis(50), conn.sent_exception()).await;
+        assert!(first.is_err());
+        seen.send(()).unwrap();
+        server.await.unwrap(); // the rest and the end are there
+        let e = conn.sent_exception().await.expect("an exception");
+        assert_eq!(e.code, 469);
+    }
+
+    /// The wait for the reason of a failed write ends with the query's time.
+    #[tokio::test]
+    async fn sent_exception_keeps_the_deadline() {
+        let header = [AnyColumn::U64(Num::new())].to_vec();
+        let hello = hello_and_block(&u64_header(1), &header, Compression::None);
+        let (port, _server) = reading_server(hello).await;
+        let url = format!("clickhouse://default@127.0.0.1:{port}/default");
+        let mut conn = Conn::connect(&Config::from_url(&url).unwrap())
+            .await
+            .unwrap();
+        let after = Duration::from_millis(50);
+        let q = conn.query("INSERT INTO t").timeout(after);
+        drop(q.insert().await.unwrap());
+        let start = Instant::now();
+        assert!(conn.sent_exception().await.is_none());
+        assert!(start.elapsed() < EXPLAIN_TIME, "{:?}", start.elapsed());
+    }
 
     #[cfg(feature = "tls")]
     #[test]

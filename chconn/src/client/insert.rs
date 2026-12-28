@@ -466,6 +466,74 @@ pub(crate) mod tests {
         server.await.unwrap();
     }
 
+    /// Profile events and then the exception of a refused block, uncompressed.
+    pub(crate) fn refusal() -> Vec<u8> {
+        let mut w = Vec::new();
+        put_uvarint(&mut w, srv::PROFILE_EVENTS);
+        put_string(&mut w, b"");
+        encode_block(&mut w, OPTS, &[], &Vec::<AnyColumn>::new());
+        put_uvarint(&mut w, srv::EXCEPTION);
+        put_i32(&mut w, 469);
+        put_string(&mut w, b"DB::Exception");
+        put_string(&mut w, b"Constraint `c` is violated");
+        put_string(&mut w, b"");
+        put_u8(&mut w, 0);
+        w
+    }
+
+    /// A server that reads `read` bytes, sends `last` and closes the
+    /// connection with the rest unread, so that writes fail; it is joined
+    /// once it has.
+    async fn closing_server(read: usize, last: Vec<u8>) -> (Conn, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&hello_and_header()).await.unwrap();
+            sock.read_exact(&mut vec![0; read]).await.unwrap();
+            sock.write_all(&last).await.unwrap();
+        });
+        let url = format!("clickhouse://default@127.0.0.1:{port}/default");
+        let conn = Conn::connect(&Config::from_url(&url).unwrap()).await;
+        (conn.unwrap(), server)
+    }
+
+    /// The server refuses a block and closes the connection while more is
+    /// written: that gives its exception, not the failed write.
+    #[tokio::test]
+    async fn exception_during_a_write() {
+        for (last, refused) in [(refusal(), true), (Vec::new(), false)] {
+            // More than the hello and the query, so the block is on its way.
+            let (mut conn, server) = closing_server(1 << 20, last).await;
+            let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+            let mut id = Num::<u64>::new();
+            (0..8 << 20).for_each(|i| id.push(i)); // more than the sockets hold
+            let e = ins.write(&(&mut id,)).await.unwrap_err();
+            match &e {
+                Error::Server(x) if refused => assert_eq!(x.code, 469),
+                Error::Io(_) if !refused => {}
+                _ => panic!("{refused}: {e:?}"),
+            }
+            assert!(matches!(ins.finish().await, Err(Error::Broken)));
+            assert!(conn.is_broken());
+            server.await.unwrap();
+        }
+    }
+
+    /// The same when the write that fails is that of the end of the data.
+    #[tokio::test]
+    async fn exception_before_the_end_of_the_data() {
+        let (mut conn, server) = closing_server(1 << 20, refusal()).await;
+        let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+        let mut id = Num::<u64>::new();
+        (0..(1 << 17) + 1000).for_each(|i| id.push(i));
+        ins.write(&(&mut id,)).await.unwrap();
+        server.await.unwrap();
+        let e = ins.finish().await.unwrap_err();
+        assert!(matches!(&e, Error::Server(x) if x.code == 469), "{e:?}");
+        assert!(conn.is_broken());
+    }
+
     /// A server that rejects the insert while its blocks still arrive: the
     /// next `write` reads the exception without waiting and returns it; the
     /// connection, its protocol state unknown, is broken.
@@ -477,22 +545,7 @@ pub(crate) mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(&hello_and_header()).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut w = Vec::new();
-            put_uvarint(&mut w, srv::PROFILE_EVENTS);
-            put_string(&mut w, b"");
-            let none: Vec<crate::codec::column::AnyColumn> = Vec::new();
-            let o = BlockOpts {
-                revision: CLIENT_REVISION,
-                with_info: true,
-            };
-            encode_block(&mut w, o, &[], &none);
-            put_uvarint(&mut w, srv::EXCEPTION);
-            put_i32(&mut w, 469);
-            put_string(&mut w, b"DB::Exception");
-            put_string(&mut w, b"Constraint `c` is violated");
-            put_string(&mut w, b"");
-            put_u8(&mut w, 0);
-            sock.write_all(&w).await.unwrap();
+            sock.write_all(&refusal()).await.unwrap();
             let mut buf = [0; 4096];
             while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
         });
