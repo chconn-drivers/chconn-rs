@@ -623,9 +623,10 @@ async fn requests() {
 #[tokio::test]
 async fn http_path() {
     for (path, want) in [
-        ("/clickhouse", "/clickhouse/?"),
-        ("a/b/", "/a/b/?"),
-        ("/a b%3F", "/a%20b%3F/?"),
+        ("/clickhouse", "/clickhouse?"),
+        ("/clickhouse/", "/clickhouse/?"),
+        ("a/b", "/a/b?"),
+        ("/a b%3F", "/a%20b%3F?"),
         ("/", "/?"),
     ] {
         let yes = Do::Answer(ok(MARKS, b""));
@@ -866,12 +867,18 @@ async fn insert_answered_with_text() {
 /// A body that ends with the connection can be cut anywhere, and look whole.
 #[tokio::test]
 async fn answers_without_a_length() {
-    let mut b = format!("HTTP/1.1 200 OK\r\n{MARKS}\r\n").into_bytes();
-    let empty = b.clone();
-    b.extend(numbers(5));
-    for insert in [false, true] {
-        let answer = if insert { &empty } else { &b };
-        let (cfg, _got) = server(vec![Do::Last(answer.clone())]).await;
+    let headers = [
+        "",
+        // Not a length: the encoding goes before it.
+        "Content-Length: 1000\r\nTransfer-Encoding: identity\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+    ];
+    for (headers, insert) in headers.iter().flat_map(|h| [(h, false), (h, true)]) {
+        let mut answer = format!("HTTP/1.1 200 OK\r\n{MARKS}{headers}\r\n").into_bytes();
+        if !insert {
+            answer.extend(numbers(5));
+        }
+        let (cfg, _got) = server(vec![Do::Last(answer)]).await;
         let mut conn = Conn::connect(&cfg).await.unwrap();
         let e = if insert {
             let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();

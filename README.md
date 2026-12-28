@@ -72,7 +72,9 @@ scheme, or set `Config::http`; set it to `false` for a native protocol that list
 two ports.
 
 The path of the URL is the database. For a server behind a path, add `http_path` (or set
-`Config::http_path`): `https://host/mydb?http_path=/clickhouse`.
+`Config::http_path`): `https://host/mydb?http_path=/clickhouse`. It is used as written: no `/` is
+added at its end. The proxy must pass on the `X-ClickHouse-*` headers of the server: an answer
+without rows and without any of them is an error.
 
 The data is in the same format as over TCP. What is different:
 

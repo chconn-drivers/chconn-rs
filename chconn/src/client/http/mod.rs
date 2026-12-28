@@ -22,7 +22,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use hyper::body::Body as _;
 use hyper::client::conn::http1::{Builder, Connection, SendRequest};
-use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderMap, HeaderValue, USER_AGENT};
+use hyper::header::{AUTHORIZATION, HOST, HeaderMap, HeaderValue, TRANSFER_ENCODING, USER_AGENT};
 use hyper::{Request, Response, StatusCode};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -243,14 +243,12 @@ fn headers(cfg: &Config) -> Result<HeaderMap, String> {
     Ok(headers)
 }
 
-/// `http_path` as requests have it, with its `?`.
+/// `http_path` as requests have it, with its `?`. A `/` at its end is kept, and
+/// none is added: a proxy can tell the two apart.
 fn base_path(http_path: &str) -> String {
     let mut u = url::Url::parse("http://h").expect("a URL");
     u.set_path(http_path);
-    match u.path().trim_matches('/') {
-        "" => "/?".into(),
-        path => format!("/{path}/?"),
-    }
+    format!("/{}?", u.path().trim_start_matches('/'))
 }
 
 /// Refuses the names that a server does not read as settings in an address.
@@ -548,6 +546,7 @@ impl Http {
         early: bool,
     ) -> Result<Option<ServerException>> {
         let (head, body) = r.map_err(io_error)?.into_parts();
+        let sized = body.size_hint().exact().is_some();
         self.live()?.body = Some(body);
         let get = |name| head.headers.get(name).and_then(|v| v.to_str().ok());
         let a = &mut self.answer;
@@ -559,10 +558,14 @@ impl Http {
                 None => Err(foreign(head.status.as_u16(), &text)),
             };
         }
-        let has_end = head.headers.contains_key(CONTENT_LENGTH)
-            || get("transfer-encoding")
-                .is_some_and(|t| t.to_ascii_lowercase().ends_with("chunked"));
-        if !has_end {
+        // As `hyper` reads it: a last encoding other than chunked ends with the
+        // connection, whatever the length says.
+        let coding = head.headers.get_all(TRANSFER_ENCODING).iter().next_back();
+        let chunked = coding.is_some_and(|t| {
+            let last = t.as_bytes().rsplit(|&b| b == b',').next();
+            last.is_some_and(|l| l.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+        });
+        if !sized && !chunked {
             return Err(Error::Protocol(
                 "the answer has no length and is not chunked, so it can't be told whether it is whole"
                     .into(),

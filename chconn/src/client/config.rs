@@ -53,8 +53,8 @@ pub struct Config {
     /// needs it set back to `false`.
     pub http: bool,
     /// Where ClickHouse is on an HTTP server, such as `/clickhouse` behind a
-    /// proxy. Empty (the default) for its root, and always without
-    /// [`http`](Config::http).
+    /// proxy. It is used as written, with or without a `/` at its end. Empty
+    /// (the default) for the root, and always without [`http`](Config::http).
     pub http_path: String,
     /// Connect over TLS. `None` (the default) is plain TCP.
     #[cfg(feature = "tls")]
