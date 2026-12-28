@@ -233,7 +233,8 @@ enum Head {
 /// - a cancelled query that does not end within the drain timeout.
 ///
 /// A server exception ([`Error::Server`]) ends the query and leaves the
-/// connection usable, unless it came while an insert was sending its blocks.
+/// connection usable, unless it came while something was being sent, such as
+/// the blocks of an insert.
 /// [`Error::Usage`] and an insert block rejected by [`Insert::write`]'s schema
 /// check before anything is sent leave it usable too.
 pub struct Conn {
@@ -703,8 +704,11 @@ impl Conn {
     }
 
     /// The exception that the server sent before it closed the connection, if
-    /// any: a write that fails can be its first sign.
+    /// any: a write that fails can be its first sign. Waits no longer than the
+    /// query may take.
     async fn sent_exception(&mut self) -> Option<ServerException> {
+        let end = Instant::now() + EXPLAIN_TIME;
+        let end = self.deadline.map_or(end, |(at, _)| at.min(end));
         let read = async {
             loop {
                 match self.read_packet_inner(no_data, true).await {
@@ -714,7 +718,7 @@ impl Conn {
                 }
             }
         };
-        timeout(EXPLAIN_TIME, read).await.ok().flatten()
+        timeout_at(end, read).await.ok().flatten()
     }
 
     /// Reads one whole packet. A Data packet's block is decoded by `data`,
@@ -1177,6 +1181,26 @@ fn ends_with_format(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::insert::tests::{hello_and_block, reading_server, u64_header};
+    use crate::codec::column::Num;
+
+    /// The wait for the reason of a failed write ends with the query's time.
+    #[tokio::test]
+    async fn sent_exception_keeps_the_deadline() {
+        let header = [AnyColumn::U64(Num::new())].to_vec();
+        let hello = hello_and_block(&u64_header(1), &header, Compression::None);
+        let (port, _server) = reading_server(hello).await;
+        let url = format!("clickhouse://default@127.0.0.1:{port}/default");
+        let mut conn = Conn::connect(&Config::from_url(&url).unwrap())
+            .await
+            .unwrap();
+        let after = Duration::from_millis(50);
+        let q = conn.query("INSERT INTO t").timeout(after);
+        drop(q.insert().await.unwrap());
+        let start = Instant::now();
+        assert!(conn.sent_exception().await.is_none());
+        assert!(start.elapsed() < EXPLAIN_TIME, "{:?}", start.elapsed());
+    }
 
     #[cfg(feature = "tls")]
     #[test]
