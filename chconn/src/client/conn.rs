@@ -1110,7 +1110,7 @@ impl<'c> Query<'c> {
         let guard = Abandon(conn);
         let conn = &mut *guard.0;
         #[cfg(feature = "http")]
-        conn.http_any_format();
+        conn.http_exec(insert);
         // Over HTTP the server does not wait for data.
         let (mut table_columns, mut data_ended) = (false, conn.is_http());
         loop {

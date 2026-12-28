@@ -407,9 +407,10 @@ async fn wrong_columns_of_a_long_result() {
         let (cfg, _got) = server(vec![hang]).await;
         let mut conn = Conn::connect(&cfg).await.unwrap();
         let (mut a, mut b) = (Num::<u64>::new(), Num::<u64>::new());
-        let r = conn.query("SELECT").select((&mut a, &mut b)).await;
-        let e = tokio::time::timeout(Duration::from_secs(5), async { r.err() });
-        assert!(matches!(e.await, Ok(Some(Error::Schema { .. }))));
+        let select = conn.query("SELECT").select((&mut a, &mut b));
+        let r = tokio::time::timeout(Duration::from_secs(5), select).await;
+        let e = r.expect("it waits for the end").err();
+        assert!(matches!(e, Some(Error::Schema { .. })), "{e:?}");
     }
 }
 
@@ -533,6 +534,20 @@ async fn compressed_error_with_a_status() {
     for _ in 0..3 {
         let e = conn.exec("SELECT 1").await.unwrap_err();
         assert!(matches!(&e, Error::Server(e) if e.code == 395), "{e:?}");
+    }
+}
+
+/// Without compression the error is after the result as it is.
+#[tokio::test]
+async fn error_after_blocks_with_a_status() {
+    let body = [numbers(9), MESSAGE.into()].concat();
+    let todo = [MARKS, MARKS_NOT].map(|h| Do::Answer(response("500 Error", h, &body)));
+    let (cfg, _got) = server(todo.to_vec()).await;
+    let mut conn = Conn::connect(&cfg).await.unwrap();
+    for _ in 0..2 {
+        let e = conn.exec("SELECT 1").await.unwrap_err();
+        assert!(matches!(&e, Error::Server(e) if e.code == 395), "{e:?}");
+        assert!(!conn.is_broken());
     }
 }
 
@@ -934,6 +949,26 @@ async fn large_query_answered_early() {
     assert!(matches!(&e, Error::Server(e) if e.code == 395), "{e:?}");
     let next = tokio::time::timeout(Duration::from_secs(5), conn.exec("SELECT 1"));
     next.await.expect("it waits for the first query").unwrap();
+}
+
+/// An INSERT with its data in the query: a success that comes before the
+/// server has read all of it is none, nor is one with a text.
+#[tokio::test]
+async fn exec_of_an_insert() {
+    let (cfg, _got) = server(vec![Do::Early(10, ok(MARKS, b""))]).await;
+    let mut conn = Conn::connect(&cfg).await.unwrap();
+    let sql = format!("INSERT INTO t VALUES ('{}')", "x".repeat(64 << 20));
+    let e = conn.exec(&sql).await.unwrap_err();
+    assert!(matches!(&e, Error::Protocol(_)), "{e:?}");
+
+    let text = b"std::exception. Code: 1001, type: std::length_error";
+    for format in ["", "X-ClickHouse-Format: TabSeparated\r\n"] {
+        let headers = format!("{MARKS}{format}");
+        let (cfg, _got) = server(vec![Do::Answer(ok(&headers, text))]).await;
+        let mut conn = Conn::connect(&cfg).await.unwrap();
+        let e = conn.exec("INSERT INTO t VALUES (1)").await.unwrap_err();
+        assert!(e.to_string().contains("std::length_error"), "{e:?}");
+    }
 }
 
 /// The page of a proxy, or no answer, is not an insert that succeeded.

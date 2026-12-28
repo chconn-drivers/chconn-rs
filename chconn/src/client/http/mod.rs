@@ -604,13 +604,14 @@ impl Http {
     }
 
     /// The error in the body of an answer that is one. An error that comes
-    /// while the query runs is compressed, after what there was of the result.
+    /// while the query runs is after what there was of the result, and
+    /// compressed with it.
     fn find_error(&self, body: &[u8]) -> Option<ServerException> {
         if let Some(e) = text::server_error(body) {
             return Some(e);
         }
         if !self.compressed() {
-            return None;
+            return text::appended(body)?.ok();
         }
         let (mut frames, mut text) = (BytesMut::from(body), BytesMut::new());
         while text.len() < 8 * MAX_ERROR && take_frame(&mut frames, &mut text).ok()? {}
@@ -705,7 +706,7 @@ fn ends_with_error(text: String) -> Error {
 }
 
 fn answered_early() -> Error {
-    Error::Protocol("the server answered the insert before all of its data was sent".into())
+    Error::Protocol("the server answered before all of the request was sent".into())
 }
 
 /// An answer that is not from ClickHouse.
@@ -792,8 +793,7 @@ impl Answer {
     }
 
     /// The end of a body that is not blocks: the error in it, if any.
-    /// `sent_all` unset: the request was not sent to its end.
-    fn unread(&mut self, sent_all: bool) -> Result<Option<ServerException>> {
+    fn unread(&mut self) -> Result<Option<ServerException>> {
         if let Some(e) = text::appended(&self.tail) {
             return e.map(Some).map_err(ends_with_error);
         }
@@ -803,7 +803,6 @@ impl Answer {
                 "the server answered the insert with: {}",
                 String::from_utf8_lossy(&self.text)
             ))),
-            _ if self.early || (self.insert && !sent_all) => Err(answered_early()),
             _ => Ok(None),
         }
     }
@@ -875,10 +874,13 @@ impl Conn {
         }
     }
 
-    /// The result of the running query can have any format, as it is not read.
-    pub(super) fn http_any_format(&mut self) {
+    /// The result of the running query can have any format, as it is not read;
+    /// that of an `insert` is none.
+    pub(super) fn http_exec(&mut self, insert: bool) {
         if let Transport::Http(h) = &mut self.stream {
             h.answer.any_format = true;
+            h.answer.insert = insert;
+            h.answer.blocks = !insert;
         }
     }
 
@@ -986,8 +988,7 @@ impl Conn {
                 return exception(e?);
             }
             if !h.answer.blocks {
-                let sent_all = io::lock(&h.link).sent_all;
-                if let Some(e) = h.answer.unread(sent_all)? {
+                if let Some(e) = h.answer.unread()? {
                     return exception(e);
                 }
             } else if self.partial.is_some() || !self.dec.buffer_mut().is_empty() {
@@ -997,6 +998,9 @@ impl Conn {
             {
                 // Not a result without rows.
                 return Err(foreign(*status, head));
+            }
+            if h.answer.early || !io::lock(&h.link).sent_all {
+                return Err(answered_early());
             }
             return Ok(Incoming::Packet(match h.answer.progress.take() {
                 Some(p) => ServerPacket::Progress(p),
