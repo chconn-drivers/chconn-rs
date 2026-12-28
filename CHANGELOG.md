@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Added
 
@@ -16,6 +16,8 @@
 - A `clickhouse://` URL with port 8123 is now HTTP, and one with port 8443 is HTTPS: they are an error
   without the features `http` and `tls`. For a server that has the native protocol on one of these
   ports, set `Config::http` to `false` (and `secure=false` in the URL for port 8443).
+- An insert refuses a number that the `Enum8` or `Enum16` of the table does not have. ClickHouse
+  stored it, and then could not read the row (#10).
 
 ### Fixed
 
