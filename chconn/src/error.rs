@@ -97,6 +97,11 @@ pub enum Error {
         what: &'static str,
         after: std::time::Duration,
     },
+    /// Over HTTP, an answer that is not from ClickHouse, such as the page of a
+    /// proxy: `status` is that of HTTP and `body` the start of the answer. The
+    /// connection stays usable.
+    #[error("the answer is not from ClickHouse: HTTP status {status}: {body}")]
+    Http { status: u16, body: String },
     /// Bad URL or option.
     #[error("invalid configuration: {0}")]
     Config(String),

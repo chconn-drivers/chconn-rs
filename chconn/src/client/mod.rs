@@ -4,6 +4,8 @@
 mod chunked;
 mod config;
 pub(crate) mod conn;
+#[cfg(feature = "http")]
+mod http;
 mod insert;
 mod pool;
 mod row_insert;

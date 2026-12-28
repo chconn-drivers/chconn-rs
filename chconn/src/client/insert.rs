@@ -52,12 +52,21 @@ impl<'c> Insert<'c> {
                 }
             }
         }
-        Ok(Insert {
+        Ok(Insert::new(conn, schema.unwrap_or_default(), progress))
+    }
+
+    /// An insert of the columns `schema`, which the server is ready for.
+    pub(super) fn new(
+        conn: &'c mut Conn,
+        schema: Vec<ColumnHeader>,
+        progress: Option<ProgressFn<'c>>,
+    ) -> Insert<'c> {
+        Insert {
             conn,
-            schema: schema.unwrap_or_default(),
+            schema,
             sent_data: false,
             progress,
-        })
+        }
     }
 
     /// The columns the insert takes, from the server's insert header.
@@ -67,7 +76,7 @@ impl<'c> Insert<'c> {
 
     /// How the connection lays out `String` values.
     pub(crate) fn str_layout(&self) -> StrLayout {
-        self.conn.block_opts().str_layout()
+        self.conn.insert_opts().str_layout()
     }
 
     /// Sends `cols` as one block. They must match the schema in count and
@@ -181,8 +190,9 @@ impl<'c> Insert<'c> {
     /// likewise means those rows may already be stored.
     pub async fn finish(mut self) -> Result<()> {
         self.running()?;
-        self.conn.put_data(None);
-        self.conn.flush().await?;
+        if !self.conn.end_data(self.sent_data).await? {
+            return Ok(());
+        }
         let unknown = |e| Error::InsertOutcomeUnknown(Box::new(e));
         loop {
             let p = match self.conn.read_packet(no_data).await.map_err(unknown)? {
@@ -192,7 +202,7 @@ impl<'c> Insert<'c> {
             match self.conn.end_of_query(p, "an insert", &mut self.progress) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(e @ Error::Server(_)) if self.sent_data => {
+                Err(e @ Error::Server(_)) if self.sent_data && !self.conn.is_http() => {
                     self.sync_after_data_error().await;
                     return Err(e);
                 }
