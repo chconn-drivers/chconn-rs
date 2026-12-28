@@ -1062,6 +1062,13 @@ impl<'c> Query<'c> {
             },
             true,
         )?;
+        // The limits of results are not for the columns of the table.
+        settings.retain(|(name, _)| {
+            !matches!(
+                &**name,
+                "max_result_rows" | "max_result_bytes" | "limit" | "offset"
+            )
+        });
         for name in [
             "describe_compact_output",
             "print_pretty_type_names",

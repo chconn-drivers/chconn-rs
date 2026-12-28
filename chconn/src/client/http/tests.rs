@@ -634,6 +634,39 @@ async fn requests() {
     assert_eq!(q.conn, 0);
 }
 
+/// The limits of results are for the insert, not for the question for its columns.
+#[tokio::test]
+async fn insert_with_result_limits() {
+    let (mut cfg, mut got) = server(vec![Do::Answer(ok(MARKS, b""))]).await;
+    cfg.settings = vec![
+        ("max_result_rows".into(), "1".into()),
+        ("max_threads".into(), "2".into()),
+    ];
+    let mut conn = Conn::connect(&cfg).await.unwrap();
+    let mut ins = conn
+        .query("INSERT INTO t (c0) VALUES")
+        .setting("max_result_bytes", "1")
+        .setting("limit", "1")
+        .setting("offset", "2")
+        .insert()
+        .await
+        .unwrap();
+    ins.write(&(&mut column(3),)).await.unwrap();
+    ins.finish().await.unwrap();
+    let limits = [
+        "max_result_rows=1",
+        "max_result_bytes=1",
+        "limit=1",
+        "offset=2",
+    ];
+    let q = got.recv().await.unwrap();
+    assert_eq!(q.body, b"DESCRIBE TABLE t");
+    assert!(q.head.contains("&max_threads=2"));
+    assert!(limits.iter().all(|s| !q.head.contains(s)), "{}", q.head);
+    let q = got.recv().await.unwrap();
+    assert!(limits.iter().all(|s| q.head.contains(s)), "{}", q.head);
+}
+
 /// A server behind a path: every request goes to it, also those of an insert.
 #[tokio::test]
 async fn http_path() {
