@@ -1062,12 +1062,13 @@ impl<'c> Query<'c> {
             },
             true,
         )?;
-        // The limits of results are not for the columns of the table.
-        settings.retain(|(name, _)| {
+        // The limits of results are not for the columns of the table. A 0
+        // lifts the limit of a profile.
+        settings.retain(|(name, value)| {
             !matches!(
                 &**name,
                 "max_result_rows" | "max_result_bytes" | "limit" | "offset"
-            )
+            ) || value == "0"
         });
         for name in [
             "describe_compact_output",
