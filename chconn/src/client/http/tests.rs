@@ -641,7 +641,6 @@ async fn insert_with_result_limits() {
     cfg.settings = vec![
         ("max_result_rows".into(), "1".into()),
         ("max_threads".into(), "2".into()),
-        ("max_result_bytes".into(), "0".into()),
     ];
     let mut conn = Conn::connect(&cfg).await.unwrap();
     let mut ins = conn
@@ -663,9 +662,12 @@ async fn insert_with_result_limits() {
     let q = got.recv().await.unwrap();
     assert_eq!(q.body, b"DESCRIBE TABLE t");
     assert!(q.head.contains("&max_threads=2"));
-    // It lifts the limit of a profile.
-    assert!(q.head.contains("&max_result_bytes=0"), "{}", q.head);
-    assert!(limits.iter().all(|s| !q.head.contains(s)), "{}", q.head);
+    // Not left out, as those of the profile of the user would count then.
+    for s in limits {
+        let (name, _) = s.split_once('=').unwrap();
+        assert!(q.head.contains(&format!("&{name}=0")), "{}", q.head);
+        assert!(!q.head.contains(s), "{}", q.head);
+    }
     let q = got.recv().await.unwrap();
     assert!(limits.iter().all(|s| q.head.contains(s)), "{}", q.head);
 }
