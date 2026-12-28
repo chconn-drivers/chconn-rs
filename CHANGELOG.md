@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Over HTTP, an insert with a limit of results, such as `max_result_bytes`, `max_result_rows` or
+  `limit`, no longer fails when the columns of its table are more than that.
+
 ## 0.3.0
 
 ### Added
