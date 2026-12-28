@@ -148,13 +148,11 @@ struct Answer {
     error: Option<BytesMut>,
     /// Without a marker: the end of the body.
     tail: Vec<u8>,
-    /// Nothing says that it is from ClickHouse: its status and its start.
+    /// It has no header of ClickHouse: its status and its start.
     foreign: Option<(u16, Vec<u8>)>,
     /// It came before the end of the data of an insert.
     early: bool,
     progress: Option<Progress>,
-    /// Bytes read of a body that is not blocks.
-    read: usize,
     /// The body was read to its end, or can't be read further.
     over: bool,
     /// The body was read to the end that HTTP gives it.
@@ -550,7 +548,7 @@ impl Http {
         a.progress = get("x-clickhouse-summary").map(text::progress);
         if let Some(tag) = get("x-clickhouse-exception-tag").filter(|t| !t.is_empty()) {
             a.marker = Some(Box::new(Marker::new(tag)));
-        } else if get("x-clickhouse-query-id").is_none() {
+        } else if !(head.headers.keys()).any(|n| n.as_str().starts_with("x-clickhouse-")) {
             a.foreign = Some((head.status.as_u16(), Vec::new()));
         }
         if self.compressed() {
@@ -769,7 +767,7 @@ impl Answer {
             return e.map(Some).map_err(ends_with_error);
         }
         match &self.foreign {
-            Some((status, head)) if self.read > 0 => Err(foreign(*status, head)),
+            Some((status, head)) => Err(foreign(*status, head)),
             _ if self.early => Err(answered_early()),
             _ => Ok(None),
         }
@@ -905,7 +903,6 @@ impl Conn {
         let e = loop {
             let any = !self.dec.buffer_mut().is_empty();
             if !h.answer.blocks {
-                h.answer.read += self.dec.buffer_mut().len();
                 self.dec.buffer_mut().clear();
             } else if let (true, Some(f)) = (any, &h.answer.format) {
                 break Error::Usage(format!(
@@ -954,6 +951,11 @@ impl Conn {
                 }
             } else if self.partial.is_some() || !self.dec.buffer_mut().is_empty() {
                 break closed();
+            } else if let Some((status, head)) = &h.answer.foreign
+                && head.is_empty()
+            {
+                // Not a result without rows.
+                return Err(foreign(*status, head));
             }
             return Ok(Incoming::Packet(match h.answer.progress.take() {
                 Some(p) => ServerPacket::Progress(p),

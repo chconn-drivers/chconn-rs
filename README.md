@@ -82,7 +82,8 @@ The data is in the same format as over TCP. What is different:
 - An insert without rows sends nothing to the server.
 - Parameters, settings and the text of an `INSERT` are sent in the address of the request, which can
   have 64 KB. The text of other queries has no such limit.
-- An answer that is not from ClickHouse, such as the page of a proxy, is an `Error::Http`.
+- An answer that is not from ClickHouse, such as the page of a proxy or an empty one, is an
+  `Error::Http`.
 
 ## Columnar API
 

@@ -419,7 +419,7 @@ async fn foreign_answers() {
                 "Location: http://127.0.0.1:1/\r\n",
                 b"",
             )),
-            Do::Answer(ok("", b"")),
+            Do::Answer(ok("X-ClickHouse-Timezone: UTC\r\n", b"")),
         ])
         .await;
         cfg.compression = compression;
@@ -433,6 +433,46 @@ async fn foreign_answers() {
         assert!(matches!(e, Error::Http { status: 307, .. }), "{e:?}");
         assert!(!conn.is_broken());
         conn.exec("SELECT 1").await.unwrap();
+    }
+}
+
+/// An empty answer of a proxy is not an empty result, or an insert that is
+/// stored. Any header of ClickHouse says that it is from a server.
+#[tokio::test]
+async fn empty_foreign_answers() {
+    let compressions = [
+        Compression::None,
+        #[cfg(feature = "lz4")]
+        Compression::Lz4,
+    ];
+    for compression in compressions {
+        for ours in [false, true] {
+            let headers = if ours {
+                "X-ClickHouse-Server-Display-Name: x\r\n"
+            } else {
+                "Server: proxy\r\n"
+            };
+            let empty = Do::Answer(ok(headers, b""));
+            let (mut cfg, _got) = server(vec![empty; 3]).await;
+            cfg.compression = compression;
+            let mut conn = Conn::connect(&cfg).await.unwrap();
+            let exec = conn.exec("SELECT 1").await;
+            let select = count(&mut conn).await.map(|n| assert_eq!(n, 0));
+            assert!(!conn.is_broken());
+            let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
+            ins.write(&(&mut column(10),)).await.unwrap();
+            let insert = ins.finish().await.map_err(|e| match e {
+                Error::InsertOutcomeUnknown(e) => *e,
+                e => panic!("{e:?}"),
+            });
+            for r in [exec, select, insert] {
+                match r {
+                    Ok(()) if ours => {}
+                    Err(Error::Http { status: 200, .. }) if !ours => {}
+                    r => panic!("{compression:?} {ours}: {r:?}"),
+                }
+            }
+        }
     }
 }
 
@@ -619,7 +659,7 @@ async fn connections() {
 #[tokio::test]
 async fn unfinished_inserts_have_no_end() {
     let (cfg, mut got) = server(vec![Do::Answer(ok(MARKS, b""))]).await;
-    for case in 0..3 {
+    for case in 0..4 {
         let mut conn = Conn::connect(&cfg).await.unwrap();
         let mut ins = conn.query("INSERT INTO t").insert().await.unwrap();
         got.recv().await.unwrap(); // the DESCRIBE
@@ -631,6 +671,11 @@ async fn unfinished_inserts_have_no_end() {
                 drop(ins);
                 conn.settle().await.unwrap();
                 assert!(!conn.is_broken());
+            }
+            2 => {
+                // The insert still waits for a block when the connection goes.
+                std::mem::forget(ins);
+                drop(conn);
             }
             _ => {
                 // More than the socket takes at once.
