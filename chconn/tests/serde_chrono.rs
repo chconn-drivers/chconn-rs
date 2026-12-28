@@ -195,8 +195,11 @@ async fn helpers_of_another_precision_are_errors() {
             let e = e.to_string();
             assert!(e.contains(own) && e.contains(&own.replace('3', "6")), "{e}");
         };
+        conn.exec("DROP TABLE IF EXISTS serde_chrono_precision")
+            .await
+            .unwrap();
         conn.exec(&format!(
-            "CREATE TEMPORARY TABLE serde_chrono_precision (v {ty})"
+            "CREATE TABLE serde_chrono_precision (v {ty}) ENGINE = Memory"
         ))
         .await
         .unwrap();

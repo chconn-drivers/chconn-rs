@@ -1,5 +1,6 @@
 //! Integration tests against a live server named by `CHCONN_TEST_URL`
-//! (`clickhouse://default@127.0.0.1:<port>/default`). Skipped when it is unset.
+//! (`clickhouse://default@127.0.0.1:<port>/default`, or an `http://` address).
+//! Skipped when it is unset.
 
 use std::time::Duration;
 
@@ -13,6 +14,23 @@ async fn connect() -> Option<Conn> {
         return None;
     };
     let cfg = Config::from_url(&url).expect("CHCONN_TEST_URL");
+    Some(Conn::connect(&cfg).await.expect("connect"))
+}
+
+/// Whether the tests run over HTTP.
+fn over_http() -> bool {
+    std::env::var("CHCONN_TEST_URL").is_ok_and(|url| Config::from_url(&url).unwrap().http)
+}
+
+/// [`connect`] with each of `settings` that the server's version has set to 1.
+async fn connect_with(settings: &[&str]) -> Option<Conn> {
+    let mut conn = connect().await?;
+    let mut cfg = Config::from_url(&std::env::var("CHCONN_TEST_URL").unwrap()).unwrap();
+    for s in settings {
+        if conn.query("SELECT 1").setting(s, 1).exec().await.is_ok() {
+            cfg.settings.push((s.to_string(), "1".into()));
+        }
+    }
     Some(Conn::connect(&cfg).await.expect("connect"))
 }
 
@@ -474,6 +492,9 @@ async fn cancelled_select_next_then_reuse() {
         .select((&mut n,))
         .await
         .unwrap();
+    if over_http() {
+        return; // `select` has waited for the block already: there is no header before it
+    }
     let r = tokio::time::timeout(Duration::from_micros(1), sel.next()).await;
     assert!(r.is_err(), "next() finished within 1 µs");
     let e = sel.next().await.unwrap_err();
@@ -528,6 +549,9 @@ async fn drain_timeout_poisons() {
         return;
     };
     let mut cfg = Config::from_url(&url).unwrap();
+    if cfg.http {
+        return; // the connection of a dropped query is closed, not drained
+    }
     cfg.drain_timeout = Duration::from_millis(1);
     let mut conn = Conn::connect(&cfg).await.unwrap();
     let mut n = Num::<u8>::new();
@@ -644,6 +668,69 @@ fn config_default_then_fields() {
     assert_eq!(c.host, "127.0.0.1");
 }
 
+/// The addresses that are HTTP: by their scheme, or by the port.
+#[test]
+fn config_from_url_http() {
+    let c = Config::from_url("clickhouse://h:9000").unwrap();
+    assert!(!c.http);
+    // Whatever the features: a native port with that number can be told.
+    let mut c = Config::from_url("clickhouse://h:8123/db?a=1").unwrap();
+    assert!(c.http);
+    assert_eq!((c.port, &*c.database, c.settings.len()), (8123, "db", 1));
+    let pool = chconn::Pool::new(c.clone(), chconn::PoolOptions::default());
+    if cfg!(feature = "http") {
+        pool.unwrap();
+    } else {
+        let e = pool.err().unwrap().to_string();
+        assert!(e.contains("`http` feature"), "{e}");
+    }
+    c.http = false;
+    chconn::Pool::new(c, chconn::PoolOptions::default()).unwrap();
+    let c = Config::from_url("clickhouse://h:8443?secure=false").unwrap();
+    assert!(c.http);
+
+    let config_error = |url: &str, names: &str| match Config::from_url(url) {
+        Err(Error::Config(m)) if m.contains(names) => {}
+        r => panic!("{url}: {r:?}"),
+    };
+    if !cfg!(feature = "http") {
+        config_error("http://h", "`http` feature");
+        config_error("https://h", "`http` feature");
+        return;
+    }
+    for (url, port) in [
+        ("http://u:p@h/db?a=1", 8123),
+        ("http://u:p@h:80/db/?a=1", 80),
+        ("http://u:p@h:9000/db?a=1", 9000),
+    ] {
+        let c = Config::from_url(url).unwrap();
+        assert_eq!((c.http, c.port, &*c.host), (true, port, "h"), "{url}");
+        assert_eq!((&*c.user, &*c.password, &*c.database), ("u", "p", "db"));
+        assert_eq!(c.settings, [("a".to_string(), "1".to_string())]);
+    }
+    assert_eq!(Config::from_url("http://h/").unwrap().database, "default");
+    config_error("http://h/some/path", "");
+    config_error("http://h?secure=true", "secure");
+    for (url, port) in [
+        ("https://h", 8443),
+        ("https://h:443", 443),
+        ("clickhouse://h:8443", 8443),
+        ("clickhouse://h:8123?secure=true", 8123),
+    ] {
+        #[cfg(feature = "tls")]
+        {
+            let c = Config::from_url(url).unwrap();
+            assert!(c.http && c.tls.is_some(), "{url}");
+            assert_eq!(c.port, port);
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = port;
+            config_error(url, "`tls` feature");
+        }
+    }
+}
+
 #[test]
 fn config_from_url_defaults() {
     let c = Config::from_url("clickhouse://127.0.0.1").unwrap();
@@ -674,7 +761,7 @@ fn config_from_url_defaults() {
     assert!(!dbg.contains("p@ss"), "{dbg}");
 
     assert!(matches!(
-        Config::from_url("http://127.0.0.1:8123"),
+        Config::from_url("tcp://127.0.0.1:9000"),
         Err(Error::Config(_))
     ));
     assert!(matches!(
@@ -870,7 +957,11 @@ async fn progress_callback_sums_rows() {
         while s.next().await.unwrap() {}
     }
     assert_eq!(rows, 5_000_000);
-    assert!(calls > 1, "{calls} progress packets");
+    if over_http() {
+        assert_eq!(calls, 1);
+    } else {
+        assert!(calls > 1, "{calls} progress packets");
+    }
 }
 
 #[cfg(feature = "derive")]
@@ -894,7 +985,12 @@ async fn progress_callback_in_fetch_and_exec() {
             .unwrap();
         while c.next().await.unwrap().is_some() {}
     }
-    assert_eq!(rows, 300_000);
+    if over_http() {
+        // What was read when the answer started.
+        assert!(rows <= 300_000);
+    } else {
+        assert_eq!(rows, 300_000);
+    }
 
     let mut rows = 0u64;
     conn.query("SELECT count() FROM numbers(300000)")
@@ -1411,14 +1507,13 @@ async fn map_unclosed_row_insert_is_usage() {
 #[tokio::test]
 async fn variant_type_order_matches_server() {
     use chconn::codec::types::parse;
-    let Some(mut conn) = connect().await else {
+    let allow = [
+        "allow_suspicious_variant_types",
+        "allow_experimental_variant_type",
+    ];
+    let Some(mut conn) = connect_with(&allow).await else {
         return;
     };
-    conn.exec("SET allow_suspicious_variant_types = 1")
-        .await
-        .unwrap();
-    // Not every version has it.
-    let _ = conn.exec("SET allow_experimental_variant_type = 1").await;
     conn.exec("DROP TABLE IF EXISTS chconn_test_variant_order")
         .await
         .unwrap();
@@ -2007,11 +2102,9 @@ async fn json_roundtrip() {
 async fn shared_decimal_tag_follows_its_precision() {
     use chconn::codec::column::{DynValue, decode_shared};
     use chconn::codec::types::ChType;
-    let Some(mut conn) = connect().await else {
+    let Some(mut conn) = connect_with(&["allow_experimental_dynamic_type"]).await else {
         return;
     };
-    // Not every version has it.
-    let _ = conn.exec("SET allow_experimental_dynamic_type = 1").await;
     for (p, tag) in [
         (2, 0x19),
         (9, 0x19),
@@ -2142,7 +2235,9 @@ async fn settle_cancels_dropped_select_now() {
         .unwrap();
     assert!(sel.next().await.unwrap());
     drop(sel);
-    assert_eq!(running(&mut other, &id).await, 1);
+    if !over_http() {
+        assert_eq!(running(&mut other, &id).await, 1);
+    }
     conn.settle().await.unwrap();
     assert!(!conn.is_broken());
     // The server unregisters a cancelled query shortly after its end.
@@ -2225,18 +2320,14 @@ async fn variant_members_keep_the_server_order() {
             c => panic!("member {c:?}"),
         }
     }
-    let Some(mut conn) = connect().await else {
+    let allow = [
+        "allow_suspicious_variant_types",
+        "allow_experimental_variant_type",
+        "allow_experimental_dynamic_type",
+    ];
+    let Some(mut conn) = connect_with(&allow).await else {
         return;
     };
-    conn.exec("SET allow_suspicious_variant_types = 1")
-        .await
-        .unwrap();
-    // Not every version has these.
-    for name in ["variant", "dynamic"] {
-        let _ = conn
-            .exec(&format!("SET allow_experimental_{name}_type = 1"))
-            .await;
-    }
     let cases: [&[&str]; 3] = [
         &["Tuple(a UInt8)", "Tuple(`table` UInt8)"],
         &[
@@ -2371,15 +2462,13 @@ async fn dynamic_types_that_versions_order_differently() {
             c => panic!("{c:?}"),
         }
     }
-    let Some(mut conn) = connect().await else {
+    let allow = [
+        "allow_experimental_variant_type",
+        "allow_experimental_dynamic_type",
+    ];
+    let Some(mut conn) = connect_with(&allow).await else {
         return;
     };
-    // Not every version has these.
-    for name in ["variant", "dynamic"] {
-        let _ = conn
-            .exec(&format!("SET allow_experimental_{name}_type = 1"))
-            .await;
-    }
     let cases: [&[&str]; 6] = [
         &["Tuple(from UInt8)", "Tuple(a UInt8)"],
         &["Tuple(a UInt8)", "Tuple(from UInt8)"],
@@ -2651,4 +2740,126 @@ async fn numbers_an_enum_does_not_have_are_refused() {
         assert_eq!(got, rows, "{ty}");
     }
     conn.exec(&format!("DROP TABLE {table}")).await.unwrap();
+}
+
+/// The ways to write an INSERT: names in quotes, comments, a list of columns,
+/// settings and parameters.
+#[tokio::test]
+async fn insert_statements() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let name = "chconn_test_statements";
+    conn.exec(&format!("DROP TABLE IF EXISTS {name}"))
+        .await
+        .unwrap();
+    conn.exec(&format!(
+        "CREATE TABLE {name} (`VALUES` UInt64, `it``s` UInt64, n Nested(k UInt64), \
+         m UInt64 MATERIALIZED 1, a UInt64 ALIAS 2) ENGINE = Memory"
+    ))
+    .await
+    .unwrap();
+    let mut n = Num::<u64>::new();
+    n.push(7);
+    for sql in [
+        format!("insert into {name} (`VALUES`)values"),
+        format!("/* INSERT */ INSERT INTO\n `{name}` (\n\"it`s\" -- VALUES )\n) VALUES "),
+        format!(
+            "INSERT INTO TABLE default . {name} (`it``s`) \
+             SETTINGS max_threads = 1, log_comment = 'VALUES (1)' VALUES"
+        ),
+        "INSERT INTO {t:Identifier} (`VALUES`) VALUES".to_string(),
+    ] {
+        let q = conn.query(&sql).param("t", name);
+        let mut ins = q.insert().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        ins.write(&(&mut n,)).await.unwrap();
+        ins.finish().await.unwrap();
+    }
+    let mut list = Array::new(Num::<u64>::new());
+    list.push_with(|c| {
+        c.push(1);
+        c.push(2);
+    });
+    let sql = format!("INSERT INTO {name} (n.k) VALUES");
+    let mut ins = conn.query(&sql).insert().await.unwrap();
+    ins.write(&(&mut list,)).await.unwrap();
+    ins.finish().await.unwrap();
+    // Without a list, the columns are those that an insert can fill.
+    let mut three = Num::<u64>::new();
+    three.push(3);
+    let mut ins = conn
+        .query(&format!("INSERT INTO {name}"))
+        .insert()
+        .await
+        .unwrap();
+    ins.write(&(&mut n, &mut three, &mut list)).await.unwrap();
+    ins.finish().await.unwrap();
+
+    let (mut rows, mut sum) = (Num::<u64>::new(), Num::<u64>::new());
+    let sql = format!("SELECT count(), sum(`VALUES` + `it``s` + length(n.k)) FROM {name}");
+    let mut sel = conn
+        .query(&sql)
+        .select((&mut rows, &mut sum))
+        .await
+        .unwrap();
+    assert!(sel.next().await.unwrap());
+    assert_eq!(sel.columns().0.values(), &[6]);
+    assert_eq!(sel.columns().1.values(), &[4 * 7 + 2 + 7 + 3 + 2]);
+    drop(sel);
+    let sql = format!("INSERT INTO {name} (no_such_column)");
+    let e = conn.query(&sql).insert().await.err().unwrap();
+    assert!(
+        matches!(e, Error::Server(_) | Error::Schema { .. }),
+        "{e:?}"
+    );
+    let e = conn
+        .query("INSERT INTO chconn_no_such_table")
+        .insert()
+        .await;
+    assert!(matches!(e.err(), Some(Error::Server(e)) if e.code == 60));
+    conn.exec(&format!("DROP TABLE {name}")).await.unwrap();
+}
+
+/// The server refuses a block while more of them are sent. Over HTTP it reads
+/// all of them before it says so; over TCP it closes the connection, which a
+/// write can notice before the error is read.
+#[tokio::test]
+async fn insert_refused_midway() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    if !over_http() {
+        return;
+    }
+    let name = "chconn_test_refused_midway";
+    conn.exec(&format!("DROP TABLE IF EXISTS {name}"))
+        .await
+        .unwrap();
+    conn.exec(&format!(
+        "CREATE TABLE {name} (a UInt64, CONSTRAINT small CHECK a < 1000000) ENGINE = Memory"
+    ))
+    .await
+    .unwrap();
+    let sql = format!("INSERT INTO {name}");
+    let q = conn.query(&sql).setting("min_insert_block_size_rows", 1000);
+    let mut ins = q.insert().await.unwrap();
+    let mut a = Num::<u64>::new();
+    let mut r = Ok(());
+    for block in 0..2000u64 {
+        a.clear();
+        (0..10_000).for_each(|i| a.push(block * 10_000 + i));
+        r = ins.write(&(&mut a,)).await;
+        if r.is_err() {
+            break;
+        }
+    }
+    if r.is_ok() {
+        r = ins.finish().await;
+    }
+    assert!(
+        matches!(&r, Err(Error::Server(e)) if e.code == 469),
+        "{r:?}"
+    );
+    let mut conn = connect().await.unwrap();
+    conn.exec(&format!("DROP TABLE {name}")).await.unwrap();
 }

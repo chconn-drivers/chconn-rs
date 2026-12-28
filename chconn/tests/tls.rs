@@ -206,7 +206,9 @@ async fn tls_compressed_and_timeout_reuse() {
     assert!(!s.next().await.unwrap());
     drop(s);
     assert!(!conn.is_broken());
-    assert_eq!(p.upstream.load(Ordering::SeqCst), 1);
+    // HTTP closes the connection of the abandoned query instead.
+    let opened = if cfg.http { 2 } else { 1 };
+    assert_eq!(p.upstream.load(Ordering::SeqCst), opened);
 }
 
 #[tokio::test]
