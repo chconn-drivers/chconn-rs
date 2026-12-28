@@ -97,13 +97,19 @@ pub(in crate::client) fn inserts(sql: &str) -> bool {
     if !t.is("INSERT") && !t.is("WITH") {
         return false;
     }
+    // `insert` can be a name in a WITH: the keyword comes after a whole item.
+    let mut item = true;
     while !t.token.is_empty() && !t.is("SELECT") {
-        if t.is("INSERT") {
+        if item && t.is("INSERT") {
             return true;
         }
         if t.token == "(" {
             t.parentheses();
+            item = true;
         } else {
+            item = !t.is("WITH")
+                && !t.is("AS")
+                && (t.token.starts_with(is_word) || quoted(t.token) > 0);
             t.next();
         }
     }
@@ -388,6 +394,11 @@ mod tests {
             ("/* c */ WITH 1 AS x INSERT INTO t SELECT x", true),
             ("WITH a AS (SELECT 1) SELECT * FROM a", false),
             ("SELECT 'INSERT'", false),
+            ("WITH a AS (SELECT 1) INSERT INTO t SELECT 1", true),
+            ("/* a /* b */ c */ INSERT INTO t SELECT 1", true),
+            ("WITH 1 AS insert SELECT insert", false),
+            ("WITH insert AS (SELECT 1) SELECT 1", false),
+            ("WITH 1 AS a, insert AS b SELECT 1", false),
             ("WITH 'INSERT' AS x SELECT x", false),
             ("", false),
         ] {
