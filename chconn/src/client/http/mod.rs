@@ -1062,13 +1062,16 @@ impl<'c> Query<'c> {
             },
             true,
         )?;
-        // The limits of results are not for the columns of the table.
-        settings.retain(|(name, _)| {
-            !matches!(
+        // The limits of results are not for the columns of the table. Without
+        // them those of the profile of the user would count, so they are 0.
+        for (name, value) in &mut settings {
+            if matches!(
                 &**name,
                 "max_result_rows" | "max_result_bytes" | "limit" | "offset"
-            )
-        });
+            ) {
+                *value = "0".into();
+            }
+        }
         for name in [
             "describe_compact_output",
             "print_pretty_type_names",
