@@ -617,8 +617,11 @@ impl<'a> Serializer for Cell<'a> {
     /// without names; or an object, which a `Variant`, `Dynamic` or `JSON`
     /// column takes.
     #[inline]
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<StructSer<'a>, SerError> {
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<StructSer<'a>, SerError> {
         match self.col {
+            col if name == JSON_NUMBER => {
+                Ok(StructSer::Value(Captured::new(col, self.scratch, true)))
+            }
             AnyColumn::Tuple(col) => Ok(StructSer::Tuple {
                 row: col.len(),
                 col,
@@ -1619,6 +1622,29 @@ impl SerializeTupleStruct for ValueSeq {
     }
 }
 
+/// The struct, and its only field, that a `serde_json::Number` is written as,
+/// with its text, when a crate of the program turns on `arbitrary_precision`.
+const JSON_NUMBER: &str = "$serde_json::private::Number";
+/// As [`JSON_NUMBER`], for a `serde_json::value::RawValue`.
+const JSON_RAW: &str = "$serde_json::private::RawValue";
+
+/// The number that a [`JSON_NUMBER`] has the text of, as `serde_json` writes it
+/// without that feature. An integer that no type holds is an error.
+fn json_number(text: &str) -> Result<Value, SerError> {
+    let integer = text.bytes().all(|b| b.is_ascii_digit() || b == b'-') && text != "-0";
+    let value = if integer {
+        let small = text.parse().map(Value::I64).ok();
+        small
+            .or_else(|| text.parse().map(Value::U64).ok())
+            .or_else(|| text.parse().map(Value::I128).ok())
+            .or_else(|| text.parse().map(Value::U128).ok())
+    } else {
+        let float = text.parse().ok().filter(|v: &f64| v.is_finite());
+        float.map(Value::F64)
+    };
+    value.ok_or_else(|| out_of_range(text))
+}
+
 /// A map [`Value`] being collected; an object for a struct.
 struct ValueMap {
     entries: Vec<(Value, Value)>,
@@ -1687,6 +1713,19 @@ impl SerializeStruct for ValueMap {
     }
 
     fn end(self) -> Result<Value, SerError> {
+        if let [(Value::String(name), Value::String(text))] = &self.entries[..] {
+            match name.as_str() {
+                JSON_NUMBER => return json_number(text),
+                JSON_RAW => {
+                    return Err(SerError::Value(
+                        "a `serde_json::value::RawValue` is JSON text: parse it to a \
+                         `serde_json::Value`"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
         SerializeMap::end(self)
     }
 }
@@ -2416,6 +2455,94 @@ mod tests {
             AnyColumn::LowCardinality(c) => c.keys(),
             _ => panic!("not LowCardinality"),
         }
+    }
+
+    /// A `serde_json::Number` with the feature `arbitrary_precision`.
+    #[derive(Serialize)]
+    #[serde(rename = "$serde_json::private::Number")]
+    struct TextNumber {
+        #[serde(rename = "$serde_json::private::Number")]
+        text: &'static str,
+    }
+
+    #[test]
+    fn a_json_number_with_its_text_is_a_number() {
+        #[derive(Serialize)]
+        struct In<T> {
+            v: T,
+        }
+        #[derive(Serialize)]
+        struct R<T> {
+            j: In<Vec<T>>,
+            k: In<T>,
+            d: T,
+        }
+        fn row<T>(v: impl Fn() -> T) -> R<T> {
+            R {
+                j: In { v: vec![v(), v()] },
+                k: In { v: v() },
+                d: v(),
+            }
+        }
+        fn check<T: Serialize>(text: &'static str, plain: impl Fn() -> T, own: &str) {
+            let types = [
+                ("j", "JSON"),
+                ("k", "JSON(max_dynamic_paths=0)"),
+                ("d", "Dynamic"),
+            ];
+            let (mut got, mut want) = (Block::new(&types), Block::new(&types));
+            got.append(&row(|| TextNumber { text })).unwrap();
+            want.append(&row(plain)).unwrap();
+            assert_eq!(got.encoded(), want.encoded(), "{text}");
+            let (mut got, mut want) = (Block::new(&[("v", own)]), Block::new(&[("v", own)]));
+            got.append(&In {
+                v: TextNumber { text },
+            })
+            .unwrap();
+            want.append(&In {
+                v: serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            })
+            .unwrap();
+            assert_eq!(got.encoded(), want.encoded(), "{text} in {own}");
+        }
+        check("7", || 7i64, "Int64");
+        check("-7", || -7i64, "Int8");
+        check("18446744073709551615", || u64::MAX, "UInt64");
+        check("1.5", || 1.5f64, "Float64");
+        check("-0", || -0.0f64, "Float64");
+        check("1e30", || 1e30f64, "Float64");
+    }
+
+    #[test]
+    fn a_json_number_that_no_type_holds_is_refused() {
+        #[derive(Serialize)]
+        #[serde(rename = "$serde_json::private::RawValue")]
+        struct RawText {
+            #[serde(rename = "$serde_json::private::RawValue")]
+            text: &'static str,
+        }
+        #[derive(Serialize)]
+        struct In<T> {
+            v: T,
+        }
+        #[derive(Serialize)]
+        struct R<T> {
+            j: In<T>,
+        }
+        fn error<T: Serialize>(v: T) -> String {
+            let mut b = Block::new(&[("j", "JSON")]);
+            b.append(&R { j: In { v } }).unwrap_err().to_string()
+        }
+        for text in [
+            "1267650600228229401496703205376",
+            "1e999",
+            "9".repeat(60).leak(),
+        ] {
+            let e = error(TextNumber { text });
+            assert!(e.contains(text) && e.contains("out of"), "{e}");
+        }
+        let e = error(RawText { text: "1" });
+        assert!(e.contains("RawValue"), "{e}");
     }
 
     /// A `LowCardinality(Nullable(String))` column's rows.

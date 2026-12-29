@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When a crate of the program turned on the feature `arbitrary_precision` of `serde_json`, the numbers
+  of a `serde_json::Value` were stored in a `JSON`, `Dynamic` or `Variant` column as objects with a
+  `$serde_json::private::Number`. They are numbers now, and an integer that needs more than 64 bits is
+  refused there. A `serde_json::value::RawValue`, which was stored that way too, is refused.
+
 ## 0.3.1
 
 - Over HTTP, an insert with a limit of results, such as `max_result_bytes`, `max_result_rows` or
