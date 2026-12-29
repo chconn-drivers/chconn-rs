@@ -308,7 +308,7 @@ fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
         AnyColumn::U128(c) => fit!(c),
         AnyColumn::I256(c) => c.push(I256::from(v)),
         AnyColumn::U256(c) => c.push(U256::from(u128::try_from(v).map_err(|_| out_of_range(v))?)),
-        AnyColumn::LowCardinality(c) => return c.push_one(|c| push_int(c, v)),
+        AnyColumn::LowCardinality(c) => return int_in_dict(c, v),
         _ => return Err(SerError::Mismatch),
     }
     Ok(())
@@ -317,6 +317,7 @@ fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
 /// Appends `v` to a `String`, `FixedString` (zero-padded), `UUID` (16
 /// bytes), `Int256` or `UInt256` (32 bytes, little-endian) column, or a
 /// `LowCardinality` of one.
+#[inline]
 fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
     match col {
         AnyColumn::Str(c) => c.push(v),
@@ -333,7 +334,7 @@ fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
         AnyColumn::U256(c) => c.push(U256(wide_bytes(v)?)),
         AnyColumn::LowCardinality(c) => {
             if !c.push_bytes(v) {
-                return c.push_one(|c| push_bytes(c, v));
+                return bytes_in_dict(c, v);
             }
         }
         _ => return Err(SerError::Mismatch),
@@ -357,7 +358,38 @@ fn value_column(col: &AnyColumn) -> &AnyColumn {
     }
 }
 
+// These are kept out of line: they lead back to the functions that call them,
+// which would then not be inlined for plain columns, and rows got slower.
+#[cold]
+#[inline(never)]
+fn int_in_dict(c: &mut LowCardinality<AnyColumn>, v: i128) -> Result<(), SerError> {
+    c.push_one(|c| push_int(c, v))
+}
+
+#[cold]
+#[inline(never)]
+fn bytes_in_dict(c: &mut LowCardinality<AnyColumn>, v: &[u8]) -> Result<(), SerError> {
+    c.push_one(|c| push_bytes(c, v))
+}
+
+#[inline(never)]
+fn str_in_dict(c: &mut LowCardinality<AnyColumn>, v: &str) -> Result<(), SerError> {
+    if c.push_bytes(v.as_bytes()) {
+        return Ok(());
+    }
+    let dict = match c.dict() {
+        AnyColumn::Nullable(d) => d.inner(),
+        d => d,
+    };
+    if !matches!(dict, AnyColumn::FixedStr(_)) {
+        return Err(SerError::Mismatch);
+    }
+    bytes_in_dict(c, v.as_bytes())
+}
+
 /// Appends `v` to a `LowCardinality` column, as its dictionary's type takes it.
+#[cold]
+#[inline(never)]
 fn in_dict<T: ?Sized + Serialize>(
     c: &mut LowCardinality<AnyColumn>,
     scratch: &mut Vec<u8>,
@@ -532,12 +564,7 @@ impl<'a> Serializer for Cell<'a> {
         match self.col {
             // A UUID and a wide integer take their bytes, not text.
             AnyColumn::Uuid(_) | AnyColumn::I256(_) | AnyColumn::U256(_) => Err(SerError::Mismatch),
-            AnyColumn::LowCardinality(c) => {
-                if c.push_bytes(v.as_bytes()) {
-                    return Ok(());
-                }
-                in_dict(c, self.scratch, v)
-            }
+            AnyColumn::LowCardinality(c) => str_in_dict(c, v),
             col => push_bytes(col, v.as_bytes()),
         }
     }
