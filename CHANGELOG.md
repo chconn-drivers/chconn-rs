@@ -3,9 +3,11 @@
 ## Unreleased
 
 - When a crate of the program turned on the feature `arbitrary_precision` of `serde_json`, the numbers
-  of a `serde_json::Value` were stored in a `JSON`, `Dynamic` or `Variant` column as objects with a
-  `$serde_json::private::Number`. They are numbers now, and an integer that needs more than 64 bits is
-  refused there. A `serde_json::value::RawValue`, which was stored that way too, is refused.
+  of a `serde_json::Value`, and floats of a `chconn::Value` read from JSON text, were stored in a
+  `JSON`, `Dynamic` or `Variant` column as objects with a `$serde_json::private::Number`. They are
+  numbers now, also in other columns, which did not take them. An integer beyond 64 bits is not made
+  a float: a `JSON` or `Dynamic` column refuses it. A `serde_json::value::RawValue`, which was stored
+  as an object too, is refused.
 
 ## 0.3.1
 

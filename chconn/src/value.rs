@@ -15,6 +15,28 @@ use crate::types::{I256, U256};
 /// [`U256_NAME`] holding its bytes, where any other field reads the bytes
 /// alone. Any other deserializer reads it as the value inside.
 pub(crate) const VALUE_NAME: &str = "\0chconn::Value";
+/// The struct, and its only field, that a `serde_json::Number` is written as,
+/// and some numbers read as, with its text, when a crate of the program turns
+/// on `arbitrary_precision`.
+pub(crate) const JSON_NUMBER: &str = "$serde_json::private::Number";
+/// As [`JSON_NUMBER`], for a `serde_json::value::RawValue`.
+pub(crate) const JSON_RAW: &str = "$serde_json::private::RawValue";
+
+/// The number that a [`JSON_NUMBER`] has the text of, of the type that
+/// `serde_json` gives it without that feature; but an integer beyond 64 bits is
+/// one of 128 bits and not a float. `None` when no type holds it.
+pub(crate) fn json_number(text: &str) -> Option<Value> {
+    if text == "-0" || text.contains(['.', 'e', 'E']) {
+        let float = text.parse().ok().filter(|v: &f64| v.is_finite());
+        return float.map(Value::F64);
+    }
+    let unsigned = text.parse().map(Value::U64).ok();
+    unsigned
+        .or_else(|| text.parse().map(Value::I64).ok())
+        .or_else(|| text.parse().map(Value::I128).ok())
+        .or_else(|| text.parse().map(Value::U128).ok())
+}
+
 /// The newtype struct [`Value::I256`] is written as (around its bytes), and
 /// the enum variant it is read from.
 pub(crate) const I256_NAME: &str = "\0chconn::I256";
@@ -374,6 +396,12 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let mut v: Vec<(Value, Value)> = Vec::new();
         while let Some(e) = a.next_entry()? {
             v.push(e);
+        }
+        if let [(Value::String(name), Value::String(text))] = &v[..]
+            && name == JSON_NUMBER
+        {
+            return json_number(text)
+                .ok_or_else(|| de::Error::custom(format_args!("{text} is out of range")));
         }
         if v.iter().all(|(k, _)| matches!(k, Value::String(_))) {
             let object = v.into_iter().map(|(k, x)| match k {

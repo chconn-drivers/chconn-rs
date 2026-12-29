@@ -22,7 +22,8 @@ use crate::codec::types::ChType;
 use crate::error::Error;
 use crate::types::{Bf16, I256, U256};
 use crate::value::{
-    I256_NAME, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, Unit, Written, origin,
+    I256_NAME, JSON_NUMBER, JSON_RAW, OBJECT_NAME, PARTIAL_NAME, STRUCT_NAME, U256_NAME, Unit,
+    Written, json_number, origin,
 };
 
 /// Why a value was not appended.
@@ -1622,29 +1623,6 @@ impl SerializeTupleStruct for ValueSeq {
     }
 }
 
-/// The struct, and its only field, that a `serde_json::Number` is written as,
-/// with its text, when a crate of the program turns on `arbitrary_precision`.
-const JSON_NUMBER: &str = "$serde_json::private::Number";
-/// As [`JSON_NUMBER`], for a `serde_json::value::RawValue`.
-const JSON_RAW: &str = "$serde_json::private::RawValue";
-
-/// The number that a [`JSON_NUMBER`] has the text of, as `serde_json` writes it
-/// without that feature. An integer that no type holds is an error.
-fn json_number(text: &str) -> Result<Value, SerError> {
-    let integer = text.bytes().all(|b| b.is_ascii_digit() || b == b'-') && text != "-0";
-    let value = if integer {
-        let small = text.parse().map(Value::I64).ok();
-        small
-            .or_else(|| text.parse().map(Value::U64).ok())
-            .or_else(|| text.parse().map(Value::I128).ok())
-            .or_else(|| text.parse().map(Value::U128).ok())
-    } else {
-        let float = text.parse().ok().filter(|v: &f64| v.is_finite());
-        float.map(Value::F64)
-    };
-    value.ok_or_else(|| out_of_range(text))
-}
-
 /// A map [`Value`] being collected; an object for a struct.
 struct ValueMap {
     entries: Vec<(Value, Value)>,
@@ -1715,7 +1693,7 @@ impl SerializeStruct for ValueMap {
     fn end(self) -> Result<Value, SerError> {
         if let [(Value::String(name), Value::String(text))] = &self.entries[..] {
             match name.as_str() {
-                JSON_NUMBER => return json_number(text),
+                JSON_NUMBER => return json_number(text).ok_or_else(|| out_of_range(text)),
                 JSON_RAW => {
                     return Err(SerError::Value(
                         "a `serde_json::value::RawValue` is JSON text: parse it to a \
@@ -2505,12 +2483,33 @@ mod tests {
             .unwrap();
             assert_eq!(got.encoded(), want.encoded(), "{text} in {own}");
         }
-        check("7", || 7i64, "Int64");
+        check("7", || 7u64, "Int64");
+        check("7", || 7u64, "Variant(Int64, UInt64)");
+        check("7", || 7u64, "Variant(Int32, UInt64)");
+        check("-7", || -7i64, "Variant(Int64, UInt64)");
         check("-7", || -7i64, "Int8");
         check("18446744073709551615", || u64::MAX, "UInt64");
         check("1.5", || 1.5f64, "Float64");
         check("-0", || -0.0f64, "Float64");
         check("1e30", || 1e30f64, "Float64");
+    }
+
+    /// `serde_json` reads some numbers as a map of their text with that feature.
+    #[test]
+    fn a_value_reads_a_json_number_with_its_text() {
+        let read = |text: &str| {
+            let json = serde_json::json!([{ "$serde_json::private::Number": text }]);
+            serde_json::from_str::<Value>(&json.to_string())
+        };
+        for (text, want) in [
+            ("1.50", Value::F64(1.5)),
+            ("7", Value::U64(7)),
+            ("-7", Value::I64(-7)),
+            ("18446744073709551616", Value::I128(1 << 64)),
+        ] {
+            assert_eq!(read(text).unwrap(), Value::Array(vec![want]));
+        }
+        assert!(read("1e999").is_err());
     }
 
     #[test]
