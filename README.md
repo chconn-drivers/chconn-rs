@@ -11,6 +11,32 @@ In our benchmarks the columnar API had the lowest median time of the Rust ClickH
 every workload, and the row API was faster than or level with the rest
 ([benchmarks](#benchmarks)).
 
+## Benchmarks
+
+Against the other Rust clients, all uncompressed, on one machine with ClickHouse 26.8 in Docker and
+`Memory` tables. Times are the median of 5 runs, in milliseconds; lower is better. The machine was
+not idle during the run, so treat small gaps as noise.
+
+| Workload | chconn columns | chconn rows | `clickhouse` (official, HTTP) | `clickhouse-arrow` | `klickhouse` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| select, 5M rows × 4 columns | **78** | 90 | 105 | 243 | 763 |
+| insert, 5M rows × 4 columns | **157** | 258 | 262 | 396 | 1972 |
+| select, 100k rows × 200 columns | **120** | 252 | 292 | 410 | 2208 |
+| insert, 100k rows × 200 columns | **388** | 606 | 740 | 671 | 3678 |
+
+The `clickhouse` column is the official client with validation turned off (`with_validation(false)`),
+which is its fastest mode for selects. Its two other modes, in milliseconds:
+
+| Workload | Validation on (default) | Native format |
+| --- | ---: | ---: |
+| select, 5M rows × 4 columns | 160 | 274 |
+| insert, 5M rows × 4 columns | 270 | 319 |
+| select, 100k rows × 200 columns | 450 | 560 |
+| insert, 100k rows × 200 columns | 706 | 646 |
+
+The full results, peak memory, CPU time, setup and how to rerun them are in
+[bench/competitors/RESULTS.md](bench/competitors/RESULTS.md).
+
 ## Install
 
 ```toml
@@ -227,32 +253,6 @@ JSON.
 | `time` | no | serde helpers for the `time` crate's types (`chconn::serde::time`) |
 | `chrono` | no | serde helpers for `chrono`'s types (`chconn::serde::chrono`) |
 | `uuid` | no | serde helpers for `uuid::Uuid` (`chconn::serde::uuid`) |
-
-## Benchmarks
-
-Against the other Rust clients, all uncompressed, on one machine with ClickHouse 26.8 in Docker and
-`Memory` tables. Times are the median of 5 runs, in milliseconds; lower is better. The machine was
-not idle during the run, so treat small gaps as noise.
-
-| Workload | chconn columns | chconn rows | `clickhouse` (official, HTTP) | `clickhouse-arrow` | `klickhouse` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| select, 5M rows × 4 columns | **78** | 90 | 105 | 243 | 763 |
-| insert, 5M rows × 4 columns | **157** | 258 | 262 | 396 | 1972 |
-| select, 100k rows × 200 columns | **120** | 252 | 292 | 410 | 2208 |
-| insert, 100k rows × 200 columns | **388** | 606 | 740 | 671 | 3678 |
-
-The `clickhouse` column is the official client with validation turned off (`with_validation(false)`),
-which is its fastest mode for selects. Its two other modes, in milliseconds:
-
-| Workload | Validation on (default) | Native format |
-| --- | ---: | ---: |
-| select, 5M rows × 4 columns | 160 | 274 |
-| insert, 5M rows × 4 columns | 270 | 319 |
-| select, 100k rows × 200 columns | 450 | 560 |
-| insert, 100k rows × 200 columns | 706 | 646 |
-
-The full results, peak memory, CPU time, setup and how to rerun them are in
-[bench/competitors/RESULTS.md](bench/competitors/RESULTS.md).
 
 ## License
 
