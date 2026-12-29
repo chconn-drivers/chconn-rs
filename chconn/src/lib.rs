@@ -9,6 +9,7 @@ extern crate self as chconn;
 mod client;
 pub mod codec;
 mod error;
+mod native;
 mod protocol;
 mod row;
 #[path = "serde_helpers/mod.rs"]
@@ -27,6 +28,7 @@ pub use client::{TlsConfig, TlsRoots};
 pub use codec::block::ColumnHeader;
 pub use codec::compress::Compression;
 pub use error::{Error, Result, ServerException};
+pub use native::NativeReader;
 pub use protocol::{Progress, ServerInfo};
 pub use row::{Row, RowRead, RowWrite};
 pub use value::Value;

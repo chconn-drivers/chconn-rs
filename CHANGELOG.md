@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New `NativeReader`, which reads data in the `Native` format from memory: a file, or what
+  `clickhouse-local` or chDB give for a query.
 - `insert_rows` takes the values of a `LowCardinality` column of any type, such as
   `LowCardinality(FixedString(4))` or `LowCardinality(Date)`. It only took those of a `String`.
 

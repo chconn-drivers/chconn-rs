@@ -142,6 +142,22 @@ ins.finish().await?;
 When you don't know the result's types ahead of time, `select_any()` builds the columns from the
 result's header.
 
+`NativeReader` reads data in the `Native` format from memory the same way, without a server: a file
+written with `INTO OUTFILE ... FORMAT Native`, or what `clickhouse-local` or chDB give for a query.
+
+```rust,no_run
+use chconn::NativeReader;
+
+# fn run() -> Result<(), Box<dyn std::error::Error>> {
+let data = std::fs::read("trades.native")?;
+let mut blocks = NativeReader::new(&data);
+while blocks.next()? {
+    println!("{} columns", blocks.columns().len());
+}
+# Ok(())
+# }
+```
+
 ## Row API
 
 ```rust,no_run
