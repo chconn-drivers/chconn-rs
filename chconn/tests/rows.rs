@@ -805,8 +805,7 @@ async fn insert_rows_low_cardinality_of_other_types() {
         d: u16,
         f: [u8; 4],
         a: Vec<f64>,
-        #[serde(with = "chconn::serde::uuid")]
-        u: uuid_crate::Uuid,
+        u: (u64, u64), // a UUID
     }
     let Some(mut c) = connect().await else { return };
     c.exec("DROP TABLE IF EXISTS chconn_lc_types")
@@ -829,7 +828,7 @@ async fn insert_rows_low_cardinality_of_other_types() {
             d: (i % 400) as u16,
             f: *[b"abcd", b"efgh"][i as usize % 2],
             a: vec![f64::from(i % 4) / 2.0; i as usize % 3],
-            u: uuid_crate::Uuid::from_u128(u128::from(i % 300) << 90 | 7),
+            u: (u64::from(i % 300) << 26, 7),
         })
         .collect();
     let mut ins = c
