@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - New `NativeReader`, which reads data in the `Native` format from memory: a file, or what
   `clickhouse-local` or chDB give for a query.
