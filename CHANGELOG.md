@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - When a crate of the program turned on the feature `arbitrary_precision` of `serde_json`, the numbers
   of a `serde_json::Value`, and floats of a `chconn::Value` read from JSON text, were stored in a
