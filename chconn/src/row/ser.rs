@@ -605,7 +605,7 @@ impl<'a> Serializer for Cell<'a> {
                 keys: 0,
                 values: 0,
             })),
-            col if captures(col) => Ok(MapSer::Value(Captured::new(col, self.scratch, false))),
+            col if captures(col) => Ok(MapSer::Value(Captured::new(col, self.scratch, None))),
             AnyColumn::Tuple(_) => Err(SerError::Value(
                 "a Tuple does not take a map or a struct with `#[serde(flatten)]`".into(),
             )),
@@ -620,9 +620,11 @@ impl<'a> Serializer for Cell<'a> {
     #[inline]
     fn serialize_struct(self, name: &'static str, _: usize) -> Result<StructSer<'a>, SerError> {
         match self.col {
-            col if name == JSON_NUMBER => {
-                Ok(StructSer::Value(Captured::new(col, self.scratch, true)))
-            }
+            col if name == JSON_NUMBER => Ok(StructSer::Value(Captured::new(
+                col,
+                self.scratch,
+                Some(name),
+            ))),
             AnyColumn::Tuple(col) => Ok(StructSer::Tuple {
                 row: col.len(),
                 col,
@@ -630,7 +632,11 @@ impl<'a> Serializer for Cell<'a> {
                 pos: 0,
                 unknown: Vec::new(),
             }),
-            col if captures(col) => Ok(StructSer::Value(Captured::new(col, self.scratch, true))),
+            col if captures(col) => Ok(StructSer::Value(Captured::new(
+                col,
+                self.scratch,
+                Some(name),
+            ))),
             _ => Err(SerError::Mismatch),
         }
     }
@@ -1183,7 +1189,7 @@ struct Captured<'a> {
 }
 
 impl<'a> Captured<'a> {
-    fn new(col: &'a mut AnyColumn, scratch: &'a mut Vec<u8>, object: bool) -> Self {
+    fn new(col: &'a mut AnyColumn, scratch: &'a mut Vec<u8>, object: Option<&'static str>) -> Self {
         Captured {
             col,
             scratch,
@@ -1525,11 +1531,11 @@ impl Serializer for ValueSer {
     }
 
     fn serialize_map(self, _: Option<usize>) -> Result<ValueMap, SerError> {
-        Ok(ValueMap::new(false))
+        Ok(ValueMap::new(None))
     }
 
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<ValueMap, SerError> {
-        Ok(ValueMap::new(true))
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<ValueMap, SerError> {
+        Ok(ValueMap::new(Some(name)))
     }
 
     fn serialize_unit_struct(self, _: &'static str) -> Result<Value, SerError> {
@@ -1629,14 +1635,18 @@ struct ValueMap {
     key: Option<Value>,
     /// For a struct, [`STRUCT_NAME`] or [`PARTIAL_NAME`].
     object: Option<&'static str>,
+    /// The name of a struct.
+    name: &'static str,
 }
 
 impl ValueMap {
-    fn new(object: bool) -> Self {
+    /// `name` is that of a struct, or `None` for a map.
+    fn new(name: Option<&'static str>) -> Self {
         ValueMap {
             entries: Vec::new(),
             key: None,
-            object: object.then_some(STRUCT_NAME),
+            object: name.map(|_| STRUCT_NAME),
+            name: name.unwrap_or_default(),
         }
     }
 }
@@ -1691,8 +1701,10 @@ impl SerializeStruct for ValueMap {
     }
 
     fn end(self) -> Result<Value, SerError> {
-        if let [(Value::String(name), Value::String(text))] = &self.entries[..] {
-            match name.as_str() {
+        if let [(Value::String(field), Value::String(text))] = &self.entries[..]
+            && field == self.name
+        {
+            match self.name {
                 JSON_NUMBER => return json_number(text).ok_or_else(|| out_of_range(text)),
                 JSON_RAW => {
                     return Err(SerError::Value(
@@ -2492,6 +2504,45 @@ mod tests {
         check("1.5", || 1.5f64, "Float64");
         check("-0", || -0.0f64, "Float64");
         check("1e30", || 1e30f64, "Float64");
+    }
+
+    /// Only the struct of `serde_json` is a number, not another with such a field,
+    /// nor a `Map` row with such a key.
+    #[test]
+    fn a_struct_or_map_with_the_name_of_a_json_number_stays_one() {
+        #[derive(Serialize)]
+        struct Own {
+            #[serde(rename = "$serde_json::private::Number")]
+            text: &'static str,
+        }
+        #[derive(Serialize)]
+        struct R {
+            v: Own,
+        }
+        #[derive(Serialize)]
+        struct M {
+            v: std::collections::BTreeMap<&'static str, &'static str>,
+        }
+        let key = "$serde_json::private::Number";
+        let want = Value::Object(vec![(key.into(), Value::String("7".into()))]);
+        let mut b = Block::new(&[("v", "JSON")]);
+        b.append(&R {
+            v: Own { text: "7" },
+        })
+        .unwrap();
+        assert_eq!(
+            crate::row::fast::cell::<Value>(&b.cols[0], 0, "v").unwrap(),
+            want
+        );
+        let mut b = Block::new(&[("v", "Map(String, String)")]);
+        b.append(&M {
+            v: [(key, "7")].into(),
+        })
+        .unwrap();
+        assert_eq!(
+            crate::row::fast::cell::<Value>(&b.cols[0], 0, "v").unwrap(),
+            want
+        );
     }
 
     /// `serde_json` reads some numbers as a map of their text with that feature.

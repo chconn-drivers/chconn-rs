@@ -269,11 +269,15 @@ impl Serialize for NotNull<'_> {
 
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_newtype_struct(VALUE_NAME, ValueVisitor)
+        let text = d.is_human_readable();
+        d.deserialize_newtype_struct(VALUE_NAME, ValueVisitor { text })
     }
 }
 
-struct ValueVisitor;
+struct ValueVisitor {
+    /// The value comes from text, such as JSON, and not from a column.
+    text: bool,
+}
 
 impl<'de> Visitor<'de> for ValueVisitor {
     type Value = Value;
@@ -367,7 +371,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(ValueVisitor)
+        d.deserialize_any(self)
     }
 
     /// An `Int256` or `UInt256` value (see [`VALUE_NAME`]).
@@ -398,6 +402,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
             v.push(e);
         }
         if let [(Value::String(name), Value::String(text))] = &v[..]
+            && self.text
             && name == JSON_NUMBER
         {
             return json_number(text)
