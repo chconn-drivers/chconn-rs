@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- When a crate of the program turned on the feature `arbitrary_precision` of `serde_json`, the numbers
+  of a `serde_json::Value`, and floats of a `chconn::Value` read from JSON text, were stored in a
+  `JSON`, `Dynamic` or `Variant` column as objects with a `$serde_json::private::Number`. They are
+  numbers now, also in other columns, which did not take them. An integer beyond 64 bits is not made
+  a float: a `JSON` or `Dynamic` column refuses it. A `serde_json::value::RawValue`, which was stored
+  as an object too, is refused.
+
 ## 0.3.1
 
 - Over HTTP, an insert with a limit of results, such as `max_result_bytes`, `max_result_rows` or
