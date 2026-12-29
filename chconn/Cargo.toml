@@ -1,6 +1,6 @@
 [package]
 name = "chconn"
-version = "0.3.2"
+version = "0.3.3"
 description = "Fast ClickHouse client over the native TCP protocol or HTTP, with columnar and row APIs"
 edition.workspace = true
 rust-version.workspace = true
