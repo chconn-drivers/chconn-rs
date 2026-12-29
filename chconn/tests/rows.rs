@@ -795,6 +795,75 @@ async fn insert_rows_roundtrip() {
     conn.exec("DROP TABLE row_insert_roundtrip").await.unwrap();
 }
 
+/// Rows go into a `LowCardinality` of other types than `String`.
+#[tokio::test]
+async fn insert_rows_low_cardinality_of_other_types() {
+    #[derive(Row, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct R {
+        n: i64,
+        o: Option<u32>,
+        d: u16,
+        f: [u8; 4],
+        a: Vec<f64>,
+        u: (u64, u64), // a UUID
+    }
+    let Some(mut c) = connect().await else { return };
+    c.exec("DROP TABLE IF EXISTS chconn_lc_types")
+        .await
+        .unwrap();
+    c.query(
+        "CREATE TABLE chconn_lc_types (n LowCardinality(Int64), \
+         o LowCardinality(Nullable(UInt32)), d LowCardinality(Date), \
+         f LowCardinality(FixedString(4)), a Array(LowCardinality(Float64)), \
+         u LowCardinality(UUID)) ENGINE = Memory",
+    )
+    .setting("allow_suspicious_low_cardinality_types", 1)
+    .exec()
+    .await
+    .unwrap();
+    let rows: Vec<R> = (0..1000u32)
+        .map(|i| R {
+            n: i64::from(i % 7) - 3,
+            o: (i % 3 > 0).then_some(i % 5),
+            d: (i % 400) as u16,
+            f: *[b"abcd", b"efgh"][i as usize % 2],
+            a: vec![f64::from(i % 4) / 2.0; i as usize % 3],
+            u: (u64::from(i % 300) << 26, 7),
+        })
+        .collect();
+    let mut ins = c
+        .query("INSERT INTO chconn_lc_types")
+        .insert_rows::<R>()
+        .await
+        .unwrap();
+    for r in &rows {
+        ins.write(r).await.unwrap();
+    }
+    ins.end().await.unwrap();
+    let mut got = Vec::new();
+    let mut cur = c
+        .query("SELECT * FROM chconn_lc_types")
+        .fetch::<R>()
+        .await
+        .unwrap();
+    while let Some(r) = cur.next().await.unwrap() {
+        got.push(r);
+    }
+    drop(cur);
+    assert_eq!(got, rows);
+    let text = "SELECT toString((n, o, d, f, a, u)) AS s FROM chconn_lc_types LIMIT 1";
+    let mut s = Str::new();
+    let mut q = c.query(text).select((&mut s,)).await.unwrap();
+    assert!(q.next().await.unwrap());
+    drop(q);
+    assert!(
+        s.get_str(0)
+            .unwrap()
+            .starts_with("(-3,NULL,'1970-01-01','abcd',[],'00000000-0000-")
+    );
+    c.exec("DROP TABLE chconn_lc_types").await.unwrap();
+}
+
 #[tokio::test]
 async fn raw_identifier_field_is_fetched_by_its_plain_name() {
     let Some(mut conn) = connect().await else {

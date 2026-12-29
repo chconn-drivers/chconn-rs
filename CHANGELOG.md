@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `insert_rows` takes the values of a `LowCardinality` column of any type, such as
+  `LowCardinality(FixedString(4))` or `LowCardinality(Date)`. It only took those of a `String`.
+
 ## 0.3.2
 
 - When a crate of the program turned on the feature `arbitrary_precision` of `serde_json`, the numbers

@@ -89,17 +89,22 @@ impl<C: Column> LowCardinality<C> {
         if let Some(&k) = self.index.get(v) {
             return Some(k);
         }
-        let n = self.dict.len();
-        if self.indexed == n {
+        if self.indexed == self.dict.len() {
             return None;
         }
+        self.index_rest();
+        self.index.get(v).copied()
+    }
+
+    /// Indexes the entries not indexed yet.
+    fn index_rest(&mut self) {
+        let n = self.dict.len();
         for k in self.indexed..n {
             if let Some(v) = self.dict.dict_bytes(k) {
                 self.index.entry(v.to_vec()).or_insert(k as u32);
             }
         }
         self.indexed = n;
-        self.index.get(v).copied()
     }
 
     /// How many entries are indexed.
@@ -146,6 +151,56 @@ fn has_str_dict(dict: &AnyColumn) -> bool {
 }
 
 impl LowCardinality<AnyColumn> {
+    /// [`push_value`](Self::push_value) for an `f` that pushes one value, which
+    /// is added to the dictionary the first time it is seen.
+    pub(crate) fn push_one<E>(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let last = self.push_to_dict(f)?;
+        let first = |c: &Self| c.index.get(c.dict.dict_bytes(last)?).copied();
+        let k = first(self).or_else(|| {
+            self.index_rest();
+            first(self)
+        });
+        match k {
+            Some(k) if (k as usize) < last => {
+                self.dict.truncate(last);
+                self.indexed = self.indexed.min(last);
+                self.keys.push(k);
+            }
+            _ => {
+                let k = self.add_last();
+                self.keys.push(k);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends the value `f` pushes to the dictionary, for a `Nullable` one to
+    /// its inner column, and returns its entry. On an error nothing is appended.
+    fn push_to_dict<E>(
+        &mut self,
+        f: impl FnOnce(&mut AnyColumn) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let dict = Rollback {
+            rows: self.dict.len(),
+            col: &mut self.dict,
+        };
+        match &mut *dict.col {
+            AnyColumn::Nullable(n) => {
+                // Key 0 of a Nullable dictionary is NULL.
+                if n.is_empty() {
+                    n.push_null();
+                }
+                n.try_push_with(f)
+            }
+            d => f(d),
+        }?;
+        std::mem::forget(dict);
+        Ok(self.dict.len() - 1)
+    }
+
     /// Appends a `String` row, or a non-NULL row when the dictionary is
     /// `Nullable(String)`, adding `v` to the dictionary the first time it is
     /// seen.
@@ -197,40 +252,17 @@ impl LowCardinality<AnyColumn> {
         &mut self,
         f: impl FnOnce(&mut AnyColumn) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let before = self.dict.len();
-        let dict = Rollback {
-            col: &mut self.dict,
-            rows: before,
-        };
-        match &mut *dict.col {
-            AnyColumn::Nullable(n) => {
-                // Key 0 of a Nullable dictionary is NULL.
-                if n.is_empty() {
-                    n.push_null();
-                }
-                let inner = n.inner().len();
-                n.try_push_with(|c| {
-                    f(c)?;
-                    if c.len() == inner + 1 {
-                        Ok(())
-                    } else {
-                        Err(Error::Usage(
-                            "push_value must push exactly one value".into(),
-                        ))
-                    }
-                })
+        self.push_to_dict(|c| {
+            let before = c.len();
+            f(c)?;
+            if c.len() == before + 1 {
+                Ok(())
+            } else {
+                Err(Error::Usage(
+                    "push_value must push exactly one value".into(),
+                ))
             }
-            d => f(d).and_then(|()| {
-                if d.len() == before + 1 {
-                    Ok(())
-                } else {
-                    Err(Error::Usage(
-                        "push_value must push exactly one value".into(),
-                    ))
-                }
-            }),
-        }?;
-        std::mem::forget(dict);
+        })?;
         let k = self.add_last();
         self.keys.push(k);
         Ok(())
