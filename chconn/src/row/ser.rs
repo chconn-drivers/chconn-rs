@@ -345,15 +345,15 @@ fn wide_bytes(v: &[u8]) -> Result<[u8; 32], SerError> {
     <[u8; 32]>::try_from(v).map_err(|_| SerError::Value(format!("{} bytes, not 32", v.len())))
 }
 
-/// Whether the column is one of `UUID`s, or a `LowCardinality` of them.
-fn takes_uuid(col: &AnyColumn) -> bool {
+/// The column a single value goes into: the dictionary of a `LowCardinality`
+/// one, without its `Nullable`.
+fn value_column(col: &AnyColumn) -> &AnyColumn {
     match col {
-        AnyColumn::Uuid(_) => true,
         AnyColumn::LowCardinality(c) => match c.dict() {
-            AnyColumn::Nullable(c) => matches!(c.inner(), AnyColumn::Uuid(_)),
-            c => matches!(c, AnyColumn::Uuid(_)),
+            AnyColumn::Nullable(c) => c.inner(),
+            c => c,
         },
-        _ => false,
+        c => c,
     }
 }
 
@@ -391,10 +391,11 @@ impl<'a> Cell<'a> {
                 scratch,
                 len: 0,
             }),
-            col @ (AnyColumn::Str(_)
-            | AnyColumn::FixedStr(_)
-            | AnyColumn::Uuid(_)
-            | AnyColumn::LowCardinality(_)) => {
+            col if matches!(
+                value_column(col),
+                AnyColumn::Str(_) | AnyColumn::FixedStr(_) | AnyColumn::Uuid(_)
+            ) =>
+            {
                 scratch.clear();
                 Ok(Seq::Bytes { col, buf: scratch })
             }
@@ -612,7 +613,7 @@ impl<'a> Serializer for Cell<'a> {
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Seq<'a>, SerError> {
-        if len != 2 || !takes_uuid(self.col) {
+        if len != 2 || !matches!(value_column(self.col), AnyColumn::Uuid(_)) {
             return self.seq(true);
         }
         Ok(Seq::Words {
@@ -2773,6 +2774,17 @@ mod tests {
         let e = b.append(&Row { v: 256, last: 0 }).unwrap_err();
         assert!(e.to_string().contains("256 is out of range"), "{e}");
         assert!(b.append(&Row { v: "x", last: 0 }).is_err());
+
+        // A sequence of bytes is no number, as in a plain column.
+        for ty in [
+            "Int256",
+            "LowCardinality(Int256)",
+            "LowCardinality(Nullable(UInt256))",
+        ] {
+            let mut b = Block::new(&[("v", ty), ("last", "UInt8")]);
+            let v = [1u8; 32];
+            assert!(b.append(&Row { v, last: 0 }).is_err(), "{ty}");
+        }
     }
 
     /// A value that fails inside an array, after some of its elements were
