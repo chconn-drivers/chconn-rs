@@ -620,7 +620,7 @@ impl<'a> Serializer for Cell<'a> {
     #[inline]
     fn serialize_struct(self, name: &'static str, _: usize) -> Result<StructSer<'a>, SerError> {
         match self.col {
-            col if name == JSON_NUMBER => Ok(StructSer::Value(Captured::new(
+            col if name == JSON_NUMBER || name == JSON_RAW => Ok(StructSer::Value(Captured::new(
                 col,
                 self.scratch,
                 Some(name),
@@ -2593,6 +2593,14 @@ mod tests {
         }
         let e = error(RawText { text: "1" });
         assert!(e.contains("RawValue"), "{e}");
+        for ty in ["Tuple(String)", "String"] {
+            let mut b = Block::new(&[("v", ty)]);
+            let row = In {
+                v: RawText { text: "1" },
+            };
+            let e = b.append(&row).unwrap_err().to_string();
+            assert!(e.contains("RawValue"), "{ty}: {e}");
+        }
     }
 
     /// A `LowCardinality(Nullable(String))` column's rows.
