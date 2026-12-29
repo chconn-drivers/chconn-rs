@@ -133,7 +133,8 @@ pub trait Column: Send + Sync {
         self.write(w);
     }
 
-    /// The bytes of entry `k` of a dictionary of strings, unless it is NULL.
+    /// The bytes of entry `k` of a dictionary, unless it is NULL or not of strings
+    /// or fixed-size values.
     #[doc(hidden)]
     fn dict_bytes(&self, _k: usize) -> Option<&[u8]> {
         None

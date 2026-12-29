@@ -246,6 +246,10 @@ impl<T: FixedWidth> Column for Num<T> {
         self.v.push(T::zeroed());
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        Some(bytemuck::bytes_of(&self.v[k]))
+    }
+
     fn len(&self) -> usize {
         self.v.len()
     }

@@ -55,6 +55,10 @@ impl Column for Uuid {
         self.v.push([0; 16]);
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        Some(&self.v[k])
+    }
+
     fn len(&self) -> usize {
         self.v.len()
     }

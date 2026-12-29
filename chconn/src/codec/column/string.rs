@@ -814,6 +814,10 @@ impl Column for FixedStr {
         self.rows += 1;
     }
 
+    fn dict_bytes(&self, k: usize) -> Option<&[u8]> {
+        Some(self.get(k))
+    }
+
     fn len(&self) -> usize {
         self.rows
     }

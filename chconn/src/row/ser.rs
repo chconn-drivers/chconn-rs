@@ -16,7 +16,7 @@ use serde::ser::{
 use crate::Value;
 use crate::codec::block::ColumnHeader;
 use crate::codec::column::{
-    AnyColumn, Array, Column, Dynamic, Json, JsonRow, Map, Tuple, Uuid, Variant, by_name,
+    AnyColumn, Array, Column, Dynamic, Json, JsonRow, LowCardinality, Map, Tuple, Variant, by_name,
 };
 use crate::codec::types::ChType;
 use crate::error::Error;
@@ -308,14 +308,15 @@ fn push_int(col: &mut AnyColumn, v: i128) -> Result<(), SerError> {
         AnyColumn::U128(c) => fit!(c),
         AnyColumn::I256(c) => c.push(I256::from(v)),
         AnyColumn::U256(c) => c.push(U256::from(u128::try_from(v).map_err(|_| out_of_range(v))?)),
+        AnyColumn::LowCardinality(c) => return c.push_one(|c| push_int(c, v)),
         _ => return Err(SerError::Mismatch),
     }
     Ok(())
 }
 
 /// Appends `v` to a `String`, `FixedString` (zero-padded), `UUID` (16
-/// bytes), `Int256` or `UInt256` (32 bytes, little-endian) or
-/// `LowCardinality(String)` column.
+/// bytes), `Int256` or `UInt256` (32 bytes, little-endian) column, or a
+/// `LowCardinality` of one.
 fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
     match col {
         AnyColumn::Str(c) => c.push(v),
@@ -332,7 +333,7 @@ fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
         AnyColumn::U256(c) => c.push(U256(wide_bytes(v)?)),
         AnyColumn::LowCardinality(c) => {
             if !c.push_bytes(v) {
-                return Err(SerError::Mismatch);
+                return c.push_one(|c| push_bytes(c, v));
             }
         }
         _ => return Err(SerError::Mismatch),
@@ -342,6 +343,27 @@ fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
 
 fn wide_bytes(v: &[u8]) -> Result<[u8; 32], SerError> {
     <[u8; 32]>::try_from(v).map_err(|_| SerError::Value(format!("{} bytes, not 32", v.len())))
+}
+
+/// Whether the column is one of `UUID`s, or a `LowCardinality` of them.
+fn takes_uuid(col: &AnyColumn) -> bool {
+    match col {
+        AnyColumn::Uuid(_) => true,
+        AnyColumn::LowCardinality(c) => match c.dict() {
+            AnyColumn::Nullable(c) => matches!(c.inner(), AnyColumn::Uuid(_)),
+            c => matches!(c, AnyColumn::Uuid(_)),
+        },
+        _ => false,
+    }
+}
+
+/// Appends `v` to a `LowCardinality` column, as its dictionary's type takes it.
+fn in_dict<T: ?Sized + Serialize>(
+    c: &mut LowCardinality<AnyColumn>,
+    scratch: &mut Vec<u8>,
+    v: &T,
+) -> Result<(), SerError> {
+    c.push_one(|col| v.serialize(Cell { col, scratch }))
 }
 
 impl<'a> Cell<'a> {
@@ -400,6 +422,7 @@ impl<'a> Serializer for Cell<'a> {
         capture!(self, Value::Bool(v));
         match self.col {
             AnyColumn::U8(c) | AnyColumn::Bool(c) => c.push(u8::from(v)),
+            AnyColumn::LowCardinality(c) => return in_dict(c, self.scratch, &v),
             _ => return Err(SerError::Mismatch),
         }
         Ok(())
@@ -465,6 +488,7 @@ impl<'a> Serializer for Cell<'a> {
             (AnyColumn::U128(c), _) => c.push(v),
             (AnyColumn::U256(c), _) => c.push(U256::from(v)),
             (AnyColumn::I256(c), _) => c.push(I256(U256::from(v).0)),
+            (AnyColumn::LowCardinality(c), _) => return in_dict(c, self.scratch, &v),
             (col, Ok(v)) => return push_int(col, v),
             (_, Err(_)) => return Err(out_of_range(v)),
         }
@@ -477,6 +501,7 @@ impl<'a> Serializer for Cell<'a> {
             AnyColumn::F32(c) => c.push(v),
             AnyColumn::F64(c) => c.push(v.into()),
             AnyColumn::Bf16(c) => c.push(Bf16::from_f32(v)),
+            AnyColumn::LowCardinality(c) => return in_dict(c, self.scratch, &v),
             _ => return Err(SerError::Mismatch),
         }
         Ok(())
@@ -490,6 +515,7 @@ impl<'a> Serializer for Cell<'a> {
         match self.col {
             AnyColumn::F64(c) => c.push(v),
             AnyColumn::Bf16(c) => c.push(Bf16::from_f32(v as f32)),
+            AnyColumn::LowCardinality(c) => return in_dict(c, self.scratch, &v),
             _ => return Err(SerError::Mismatch),
         }
         Ok(())
@@ -505,6 +531,12 @@ impl<'a> Serializer for Cell<'a> {
         match self.col {
             // A UUID and a wide integer take their bytes, not text.
             AnyColumn::Uuid(_) | AnyColumn::I256(_) | AnyColumn::U256(_) => Err(SerError::Mismatch),
+            AnyColumn::LowCardinality(c) => {
+                if c.push_bytes(v.as_bytes()) {
+                    return Ok(());
+                }
+                in_dict(c, self.scratch, v)
+            }
             col => push_bytes(col, v.as_bytes()),
         }
     }
@@ -580,14 +612,11 @@ impl<'a> Serializer for Cell<'a> {
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Seq<'a>, SerError> {
-        if len != 2 || !matches!(self.col, AnyColumn::Uuid(_)) {
+        if len != 2 || !takes_uuid(self.col) {
             return self.seq(true);
         }
-        let AnyColumn::Uuid(col) = self.col else {
-            return Err(SerError::Mismatch);
-        };
         Ok(Seq::Words {
-            col,
+            col: self.col,
             words: [0; 2],
             pos: 0,
         })
@@ -685,7 +714,7 @@ enum Seq<'a> {
     },
     /// A `UUID` row written as two `u64`, high then low.
     Words {
-        col: &'a mut Uuid,
+        col: &'a mut AnyColumn,
         words: [u64; 2],
         pos: usize,
     },
@@ -766,8 +795,7 @@ impl SerializeSeq for Seq<'_> {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&words[0].to_be_bytes());
                 id[8..].copy_from_slice(&words[1].to_be_bytes());
-                col.push(id);
-                Ok(())
+                push_bytes(col, &id)
             }
             Seq::Value {
                 col,
@@ -2677,6 +2705,74 @@ mod tests {
             }
         }
         assert_eq!(want.encoded(), got.encoded());
+    }
+
+    /// A `LowCardinality` of any type takes what the type itself takes, with
+    /// one dictionary entry for equal values, and keeps none of a refused row.
+    #[test]
+    fn low_cardinality_of_every_type() {
+        #[derive(Serialize)]
+        struct Row<T> {
+            v: T,
+            last: u32,
+        }
+        fn check<T: Serialize>(ty: &str, vals: [T; 2], want: [Value; 2]) {
+            for ty in [ty.to_string(), format!("Nullable({ty})")] {
+                let lc = format!("LowCardinality({ty})");
+                let mut b = Block::new(&[("v", &lc), ("last", "UInt8")]);
+                for (i, last) in [(1, 256), (0, 1), (1, 256), (1, 1), (0, 1), (1, 1)] {
+                    let r = b.append(&Row { v: &vals[i], last });
+                    assert_eq!(r.is_ok(), last == 1, "{lc}: {r:?}");
+                }
+                let AnyColumn::LowCardinality(c) = &b.cols[0] else {
+                    panic!("{lc}")
+                };
+                let null = u32::from(ty.starts_with("Nullable"));
+                assert_eq!(c.keys(), [null, null + 1, null, null + 1], "{lc}");
+                assert_eq!(c.dict().len(), 2 + null as usize, "{lc}");
+                let cell = |i| crate::row::fast::cell::<Value>(&b.cols[0], i, "v").unwrap();
+                assert_eq!([cell(0), cell(1)], want, "{lc}");
+            }
+        }
+        check("Int64", [5i64, -6], [Value::I64(5), Value::I64(-6)]);
+        check("Int64", [5u8, 6], [Value::I64(5), Value::I64(6)]);
+        let max = u128::MAX;
+        check("UInt128", [max, 1], [Value::U128(max), Value::U128(1)]);
+        check("Float64", [1.5f64, 2.0], [Value::F64(1.5), Value::F64(2.0)]);
+        check("Float32", [1.5f32, 2.0], [Value::F32(1.5), Value::F32(2.0)]);
+        check(
+            "Bool",
+            [true, false],
+            [Value::Bool(true), Value::Bool(false)],
+        );
+        check("Date", [3u16, 4], [Value::U16(3), Value::U16(4)]);
+        let bytes = |v: &[u8]| Value::Bytes(v.to_vec());
+        check("FixedString(2)", ["a", "bc"], [bytes(b"a\0"), bytes(b"bc")]);
+        check(
+            "FixedString(2)",
+            [b"ab", b"bc"],
+            [bytes(b"ab"), bytes(b"bc")],
+        );
+
+        let id = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdefu128;
+        let words = |id: u128| ((id >> 64) as u64, id as u64);
+        let mut b = Block::new(&[("v", "LowCardinality(UUID)"), ("last", "UInt8")]);
+        for v in [id, 1, id] {
+            let (v, last) = (words(v), 0);
+            b.append(&Row { v, last }).unwrap();
+        }
+        let AnyColumn::LowCardinality(c) = &b.cols[0] else {
+            panic!()
+        };
+        let AnyColumn::Uuid(ids) = c.dict() else {
+            panic!()
+        };
+        assert_eq!((c.keys(), ids.get(0)), (&[0, 1, 0][..], id.to_be_bytes()));
+
+        let mut b = Block::new(&[("v", "LowCardinality(UInt8)"), ("last", "UInt8")]);
+        let e = b.append(&Row { v: 256, last: 0 }).unwrap_err();
+        assert!(e.to_string().contains("256 is out of range"), "{e}");
+        assert!(b.append(&Row { v: "x", last: 0 }).is_err());
     }
 
     /// A value that fails inside an array, after some of its elements were
