@@ -64,6 +64,8 @@ impl<'a> NativeReader<'a> {
         Ok(false)
     }
 
+    /// The block that [`next`](Self::next) moved to. Only of use after it
+    /// returned `true`.
     pub fn columns(&self) -> &[AnyColumn] {
         &self.cols
     }
