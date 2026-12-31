@@ -1,4 +1,6 @@
 # chconn
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-rs.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-rs?ref=badge_shield)
+
 
 A fast ClickHouse client for Rust over the native TCP protocol, or over HTTP, with two APIs:
 
@@ -273,3 +275,6 @@ JSON.
 ## License
 
 MIT
+
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-rs.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-rs?ref=badge_large)
