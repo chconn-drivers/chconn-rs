@@ -195,9 +195,11 @@ while blocks.next()? {
 ```
 
 Reading chDB's `Native` output this way is about as fast as its columnar Arrow output and faster than
-parsing its text formats, with no extra dependency: 5M rows of an integer and a string took about
-190 ms here, against about 210 ms for `Arrow` (via the `arrow` crate) and 290 ms for `CSV`. chDB is
-not a dependency of chconn; add `chdb-rust` yourself.
+parsing its text formats: 5M rows of an integer and a string took about 190 ms here, against about
+210 ms for `Arrow` (via the `arrow` crate) and 290 ms for `CSV`, and it needs no Arrow crate of your
+own. chDB is not a dependency of chconn; add `chdb-rust` yourself — with
+`chdb-rust = { version = "2.2", default-features = false }` to drop the `arrow` feature it enables by
+default, which the example above does not use.
 
 ## Row API
 
