@@ -201,6 +201,10 @@ own. chDB is not a dependency of chconn; add `chdb-rust` yourself — with
 `chdb-rust = { version = "2.2", default-features = false }` to drop the `arrow` feature it enables by
 default, which the example above does not use.
 
+Prefer it to Arrow when you want chconn's own columns — the same types a live query returns — and
+exact ClickHouse types: `LowCardinality`, `Enum`, `Decimal`, `UUID`, `Map`, `Tuple` and `Nested`
+round-trip unchanged, where Arrow flattens some of them.
+
 ## Row API
 
 ```rust,no_run
