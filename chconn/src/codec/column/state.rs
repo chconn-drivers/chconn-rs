@@ -24,6 +24,12 @@ pub struct AggregateState {
     data: Vec<u8>,
     /// Each row's end in `data`.
     ends: Vec<u64>,
+    /// The ends of the rows a read found before its input ran out:
+    /// [`read_more`](Column::read_more) goes on after them.
+    found: Vec<u64>,
+    /// The bytes of a whole column that
+    /// [`clear_for_more`](Column::clear_for_more) put aside.
+    found_data: Vec<u8>,
 }
 
 /// How long a state is.
@@ -147,6 +153,8 @@ impl AggregateState {
             size: Size::of(args),
             data: Vec::new(),
             ends: Vec::new(),
+            found: Vec::new(),
+            found_data: Vec::new(),
         })
     }
 
@@ -178,15 +186,8 @@ impl AggregateState {
         Ok(())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.len()).map(|i| self.get(i))
-    }
-}
-
-#[allow(private_interfaces)]
-impl Column for AggregateState {
-    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
-        self.clear();
+    /// Reads the rows after those in `ends`, and the bytes of all.
+    fn read_rows(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
         if rows == 0 {
             return Ok(());
         }
@@ -198,20 +199,22 @@ impl Column for AggregateState {
             )));
         };
         let src = r.rest();
+        let mut end = self.ends.last().map_or(0, |&end| end as usize);
         // Every state takes at least a byte.
-        if rows > src.len() {
-            return Err(DecodeError::NeedMore(rows - src.len()));
+        let least = end.saturating_add(rows - self.ends.len());
+        if least > src.len() {
+            self.found = std::mem::take(&mut self.ends);
+            return Err(DecodeError::NeedMore(least - src.len()));
         }
-        fit(&mut self.ends, rows);
-        let mut end = 0;
-        for left in (0..rows).rev() {
+        self.ends.reserve_exact(rows - self.ends.len());
+        for left in (0..rows - self.ends.len()).rev() {
             let Some(n) = size.in_bytes(&src[end..]) else {
                 self.ends.clear();
                 return Err(DecodeError::Corrupt(format!("not a state of {}", self.ty)));
             };
-            let need = end.saturating_add(n).saturating_add(left);
-            if need > src.len() {
-                self.ends.clear();
+            if end.saturating_add(n) > src.len() {
+                let need = end.saturating_add(n).saturating_add(left);
+                self.found = std::mem::take(&mut self.ends);
                 return Err(DecodeError::NeedMore(need - src.len()));
             }
             end += n;
@@ -220,6 +223,45 @@ impl Column for AggregateState {
         fit(&mut self.data, end);
         self.data.extend_from_slice(r.bytes(end)?);
         Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(|i| self.get(i))
+    }
+}
+
+#[allow(private_interfaces)]
+impl Column for AggregateState {
+    fn read(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.data.clear();
+        fit(&mut self.ends, rows);
+        self.forget_more();
+        self.read_rows(r, rows)
+    }
+
+    fn read_more(&mut self, r: &mut Reader<'_>, rows: usize) -> Result<(), DecodeError> {
+        self.clear();
+        self.ends = std::mem::take(&mut self.found);
+        if !self.found_data.is_empty() {
+            // The whole column, read before.
+            r.bytes(self.found_data.len())?;
+            self.data = std::mem::take(&mut self.found_data);
+            return Ok(());
+        }
+        self.read_rows(r, rows)
+    }
+
+    fn forget_more(&mut self) {
+        self.found = Vec::new();
+        self.found_data = Vec::new();
+    }
+
+    fn clear_for_more(&mut self) {
+        // With no rows, `found` has those of a read that ran out.
+        if !self.ends.is_empty() {
+            self.found = std::mem::take(&mut self.ends);
+            self.found_data = std::mem::take(&mut self.data);
+        }
     }
 
     fn write(&self, w: &mut Vec<u8>) {
@@ -371,8 +413,29 @@ mod tests {
                 };
                 assert!(more > 0 && n + more <= wire.len(), "{args} {n} {more}");
             }
+            // The same with what the reads before found, a byte at a time.
+            let mut col = column(args);
+            for n in 0..wire.len() {
+                let got = col.read_more(&mut Reader::new(&wire[..n]), states.len());
+                assert!(matches!(got, Err(DecodeError::NeedMore(_))), "{args} {n}");
+                assert!(col.is_empty());
+                col.clear_for_more();
+            }
+            let AnyColumn::AggregateState(c) = &col else {
+                panic!("not of states")
+            };
+            assert_eq!(c.found.len(), states.len() - 1, "{args}");
             let end = wire.len();
             wire.push(7);
+            for _ in 0..2 {
+                let mut r = Reader::new(&wire);
+                col.read_more(&mut r, states.len()).unwrap();
+                assert_eq!(rows(&col), states, "{args}");
+                assert_eq!(r.remaining(), 1);
+                // A column after it ran out of input.
+                col.clear_for_more();
+                assert!(col.is_empty());
+            }
             let mut r = Reader::new(&wire);
             col.read(&mut r, states.len()).unwrap();
             assert_eq!(rows(&col), states, "{args}");
