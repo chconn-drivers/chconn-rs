@@ -426,6 +426,7 @@ mod tests {
                 .unwrap();
             }
             AnyColumn::Json(c) => c.push_row(|_| Ok(())).unwrap(),
+            AnyColumn::AggregateState(c) => c.push(b"a").unwrap(),
         }
     }
 

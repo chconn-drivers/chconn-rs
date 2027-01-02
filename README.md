@@ -276,8 +276,41 @@ broken and a pool replaces it.
 Int8 to Int256, UInt8 to UInt256, Float32, Float64, BFloat16, Bool, String, FixedString, Date,
 Date32, DateTime, DateTime64, Time, Time64, Decimal (all sizes), UUID, IPv4, IPv6, Enum8, Enum16,
 Interval, Nullable, LowCardinality, Array, Tuple (named or not), Map, Nested,
-SimpleAggregateFunction, the geo types (Point, Ring, Polygon and the rest), Variant, Dynamic and
-JSON.
+SimpleAggregateFunction, AggregateFunction (its states, as bytes), the geo types (Point, Ring,
+Polygon and the rest), Variant, Dynamic and JSON.
+
+An `AggregateState` column, or a field of bytes (`Vec<u8>`) in a row, holds the states of an
+`AggregateFunction` column as `CAST(state AS String)` gives them, so states can be copied and
+inserted again:
+
+```rust,no_run
+use chconn::codec::column::{AggregateState, Column, Str};
+
+# async fn run(from: &mut chconn::Conn, to: &mut chconn::Conn) -> chconn::Result<()> {
+let mut states = Str::new();
+let mut rows = from
+    .query("SELECT CAST(users AS String) FROM daily")
+    .select((&mut states,))
+    .await?;
+let mut insert = to.query("INSERT INTO daily_copy (users) VALUES").insert().await?;
+let mut users = AggregateState::new("AggregateFunction(uniq, UInt64)")?;
+while rows.next().await? {
+    users.clear();
+    for state in rows.columns().0.iter() {
+        users.push(state)?;
+    }
+    insert.write(&(&mut users,)).await?;
+}
+insert.finish().await?;
+# Ok(())
+# }
+```
+
+The server sends states without their lengths. A select of the column itself works for `count`,
+`sum`, `avg`, `min`, `max`, `any` and `anyLast` of numbers, dates and strings. For any other function
+it is an `Error::Unsupported`: select `CAST(state AS String)` for the state, or
+`finalizeAggregation(state)` for its result. Only insert states that came from the same function and
+types: the server can't check them.
 
 ## Features
 

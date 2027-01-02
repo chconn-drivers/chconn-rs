@@ -11,6 +11,7 @@ mod nothing;
 mod nullable;
 mod num;
 mod shared;
+mod state;
 mod string;
 mod tuple;
 mod uuid;
@@ -26,6 +27,7 @@ pub use nothing::Nothing;
 pub use nullable::Nullable;
 pub use num::{FixedWidth, Num};
 pub use shared::decode_shared;
+pub use state::AggregateState;
 #[cfg(test)]
 pub(crate) use string::SCANNED;
 pub use string::{FixedStr, Str};
