@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4
+
+- New column `AggregateState`, which holds the states of an `AggregateFunction` column as bytes, those
+  `CAST(state AS String)` gives. States of any function can be inserted. A select of the column itself
+  works for `count`, `sum`, `avg`, `min`, `max`, `any` and `anyLast` of numbers, dates and strings; for
+  another function, select `CAST(state AS String)` or `finalizeAggregation(state)`.
+
 ## 0.3.3
 
 - New `NativeReader`, which reads data in the `Native` format from memory: a file, or what
