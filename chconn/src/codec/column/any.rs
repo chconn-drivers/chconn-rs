@@ -2,8 +2,8 @@
 
 use super::kinds::{Budget, Kinds, Pick};
 use super::{
-    Array, BadEnum, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing, Nullable, Num,
-    Str, StrLayout, Tuple, Uuid, Variant,
+    AggregateState, Array, BadEnum, Column, Dynamic, FixedStr, Json, LowCardinality, Map, Nothing,
+    Nullable, Num, Str, StrLayout, Tuple, Uuid, Variant,
 };
 use crate::codec::reader::Reader;
 use crate::codec::types::ChType;
@@ -45,6 +45,7 @@ pub enum AnyColumn {
     Variant(Box<Variant>),
     Dynamic(Box<Dynamic>),
     Json(Box<Json>),
+    AggregateState(AggregateState),
 }
 
 impl AnyColumn {
@@ -100,6 +101,9 @@ impl AnyColumn {
             T::Variant(members) => Self::Variant(Box::new(Variant::new(members)?)),
             T::Dynamic { max_types } => Self::Dynamic(Box::new(Dynamic::new(*max_types))),
             T::Json(p) => Self::Json(Box::new(Json::new(p)?)),
+            T::Other(s) if s.starts_with("AggregateFunction(") => {
+                Self::AggregateState(AggregateState::new(s)?)
+            }
             other => return Err(Error::Unsupported(other.to_string())),
         })
     }
@@ -196,6 +200,7 @@ macro_rules! each {
             AnyColumn::Variant($c) => $body,
             AnyColumn::Dynamic($c) => $body,
             AnyColumn::Json($c) => $body,
+            AnyColumn::AggregateState($c) => $body,
         }
     };
 }

@@ -326,6 +326,9 @@ fn push_bytes(col: &mut AnyColumn, v: &[u8]) -> Result<(), SerError> {
                 return Err(SerError::Value(format!("{} bytes is too long", v.len())));
             }
         }
+        AnyColumn::AggregateState(c) => {
+            return c.push(v).map_err(|e| SerError::Value(e.to_string()));
+        }
         AnyColumn::Uuid(c) => match <[u8; 16]>::try_from(v) {
             Ok(id) => c.push(id),
             Err(_) => return Err(SerError::Value(format!("{} bytes, not 16", v.len()))),
@@ -425,7 +428,10 @@ impl<'a> Cell<'a> {
             }),
             col if matches!(
                 value_column(col),
-                AnyColumn::Str(_) | AnyColumn::FixedStr(_) | AnyColumn::Uuid(_)
+                AnyColumn::Str(_)
+                    | AnyColumn::FixedStr(_)
+                    | AnyColumn::Uuid(_)
+                    | AnyColumn::AggregateState(_)
             ) =>
             {
                 scratch.clear();

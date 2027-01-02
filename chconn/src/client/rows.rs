@@ -311,7 +311,8 @@ where
     }
 }
 
-#[cfg(test)]
+// With a derived row.
+#[cfg(all(test, feature = "derive"))]
 mod tests {
     use crate::client::insert::tests::{data_packet, hello_and_block, reading_server, u64_header};
     use crate::codec::column::{AnyColumn, Num};

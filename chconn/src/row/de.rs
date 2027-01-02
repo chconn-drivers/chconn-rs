@@ -296,6 +296,7 @@ impl<'de> Cell<'de> {
             AnyColumn::F64(c) => v.visit_f64(c.values()[i]),
             AnyColumn::Str(c) => v.visit_borrowed_str(str_at(c, i)?),
             AnyColumn::FixedStr(c) => v.visit_borrowed_bytes(c.get(i)),
+            AnyColumn::AggregateState(c) => v.visit_borrowed_bytes(c.get(i)),
             AnyColumn::Uuid(c) => v.visit_bytes(&c.get(i)),
             AnyColumn::Nothing(_) => v.visit_unit(),
             AnyColumn::Map(c) => v.visit_map(Entries {
@@ -369,13 +370,14 @@ impl<'de> Deserializer<'de> for Cell<'de> {
         self.deserialize_bytes(v)
     }
 
-    /// A `Vec<u8>` field reads a `String` or `FixedString` as its bytes,
+    /// A `Vec<u8>` field reads a `String`, `FixedString` or `AggregateFunction` as its bytes,
     /// without a UTF-8 check; a `Vec<(K, V)>` reads a `Map`'s entries.
     fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
         inner_first!(self, v, deserialize_seq());
         match self.col {
             AnyColumn::Str(c) => v.visit_seq(Bytes(c.get(self.row).iter())),
             AnyColumn::FixedStr(c) => v.visit_seq(Bytes(c.get(self.row).iter())),
+            AnyColumn::AggregateState(c) => v.visit_seq(Bytes(c.get(self.row).iter())),
             AnyColumn::Map(c) => v.visit_seq(Pairs {
                 keys: c.keys(),
                 values: c.values(),
