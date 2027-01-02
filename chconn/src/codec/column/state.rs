@@ -71,24 +71,30 @@ impl Size {
     }
 
     /// How many bytes the state that `b` starts with has at least; all of
-    /// them when that many are in `b`.
-    fn in_bytes(&self, b: &[u8]) -> usize {
-        match self {
+    /// them when that many are in `b`. `None` when `b` starts with no state.
+    fn in_bytes(&self, b: &[u8]) -> Option<usize> {
+        Some(match self {
+            // The tenth byte has the last of 64 bits.
+            Size::Uvarint
+                if b.get(9).is_some_and(|&x| x > 1) && b[..9].iter().all(|&x| x >= 0x80) =>
+            {
+                return None;
+            }
             Size::Uvarint => {
-                let end = b.iter().take(10).position(|&x| x < 0x80);
-                end.map_or((b.len() + 1).min(10), |i| i + 1)
+                let end = b.iter().position(|&x| x < 0x80);
+                end.map_or(b.len() + 1, |i| i + 1)
             }
             Size::Fixed(n) => *n,
-            Size::FixedUvarint(n) => n + Size::Uvarint.in_bytes(b.get(*n..).unwrap_or_default()),
+            Size::FixedUvarint(n) => n + Size::Uvarint.in_bytes(b.get(*n..).unwrap_or_default())?,
             Size::Str => match b.first_chunk::<4>() {
                 Some(n) => 4 + usize::try_from(i32::from_le_bytes(*n)).unwrap_or(0),
                 None => 4,
             },
             Size::Flag(rest) => match b.split_first() {
                 None | Some((0, _)) => 1,
-                Some((_, b)) => 1 + rest.in_bytes(b),
+                Some((_, b)) => 1 + rest.in_bytes(b)?,
             },
-        }
+        })
     }
 }
 
@@ -117,7 +123,8 @@ fn value_size(t: &ChType) -> Option<usize> {
             19..=38 => 16,
             _ => 32,
         },
-        T::FixedString(n) => *n,
+        // The largest a server has, so that no sum with it overflows.
+        T::FixedString(n) if *n <= 0xFF_FFFF => *n,
         _ => return None,
     })
 }
@@ -158,7 +165,9 @@ impl AggregateState {
             return bad("an empty state".into());
         }
         if let Some(size) = &self.size {
-            let n = size.in_bytes(state);
+            let Some(n) = size.in_bytes(state) else {
+                return bad("bytes that are not a state".into());
+            };
             if n != state.len() {
                 let least = if n > state.len() { "at least " } else { "" };
                 return bad(format!("a state of {} bytes, not {least}{n},", state.len()));
@@ -196,7 +205,10 @@ impl Column for AggregateState {
         fit(&mut self.ends, rows);
         let mut end = 0;
         for left in (0..rows).rev() {
-            let n = size.in_bytes(&src[end..]);
+            let Some(n) = size.in_bytes(&src[end..]) else {
+                self.ends.clear();
+                return Err(DecodeError::Corrupt(format!("not a state of {}", self.ty)));
+            };
             let need = end.saturating_add(n).saturating_add(left);
             if need > src.len() {
                 self.ends.clear();
@@ -390,6 +402,36 @@ mod tests {
         col.push_default();
         assert!(col.check_write(None).is_err());
         assert!(AggregateState::new("UInt8").is_err());
+    }
+
+    #[test]
+    fn corrupt_states() {
+        let long = "80".repeat(10);
+        let over = format!("{}02", "ff".repeat(9));
+        let zeros = "00".repeat(8);
+        for (args, state) in [
+            ("count", &long),
+            ("count", &over),
+            ("avg, UInt64", &format!("{zeros}{long}")),
+            ("avg, Nullable(UInt64)", &format!("01{zeros}{over}")),
+        ] {
+            let state = hex(state);
+            assert!(pushed(args, &[&state]).is_err(), "{args}");
+            let got = column(args).read(&mut Reader::new(&state), 1);
+            assert!(
+                matches!(got, Err(DecodeError::Corrupt(_))),
+                "{args} {got:?}"
+            );
+        }
+        pushed("count", &[&hex(&format!("{}01", "ff".repeat(9)))]).unwrap();
+        for n in ["16777216", "18446744073709551615"] {
+            let got =
+                column(&format!("min, FixedString({n})")).read(&mut Reader::new(b"\x01ab"), 1);
+            assert!(
+                matches!(got, Err(DecodeError::Unsupported(_))),
+                "{n} {got:?}"
+            );
+        }
     }
 
     #[test]
